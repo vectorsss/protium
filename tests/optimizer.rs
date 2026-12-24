@@ -1138,60 +1138,6 @@ fn optimize_datetime_with_timezone() {
 }
 
 // ---------------------------------------------------------------------------
-// Global zstd level (OptimizerConfig.zstd_level)
-// ---------------------------------------------------------------------------
-
-/// Collect every `zstd` CoderSpec across a column's (flattened) encodings.
-fn zstd_specs(spec: &ColumnSpec) -> Vec<&CoderSpec> {
-    spec.encodings
-        .iter()
-        .flatten()
-        .filter(|c| c.id == "zstd")
-        .collect()
-}
-
-#[test]
-fn optimize_zstd_level_default_is_parameter_free() {
-    // A Utf8 column's data leaf terminates in zstd.
-    let lt = LogicalType::Utf8;
-    let lc = LogicalColumn::utf8((0..500).map(|i| format!("row-{i}"))).unwrap();
-
-    let schema = Optimizer::new()
-        .optimize(vec![("s".into(), lt, lc)])
-        .unwrap();
-
-    let specs = zstd_specs(&schema.columns[0]);
-    assert!(!specs.is_empty(), "expected at least one zstd terminal");
-    for c in &specs {
-        assert!(
-            c.params.get("level").is_none(),
-            "default optimizer should leave zstd parameter-free (coder default 3)"
-        );
-    }
-}
-
-#[test]
-fn optimize_zstd_level_global_override() {
-    let lt = LogicalType::Utf8;
-    let lc = LogicalColumn::utf8((0..500).map(|i| format!("row-{i}"))).unwrap();
-
-    let schema = Optimizer::new()
-        .with_zstd_level(19)
-        .optimize(vec![("s".into(), lt, lc)])
-        .unwrap();
-
-    let specs = zstd_specs(&schema.columns[0]);
-    assert!(!specs.is_empty(), "expected at least one zstd terminal");
-    for c in &specs {
-        assert_eq!(
-            c.params.get("level").and_then(|v| v.as_i64()),
-            Some(19),
-            "global zstd_level must stamp every zstd terminal"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Automatic dictionary promotion
 // ---------------------------------------------------------------------------
 
@@ -1676,4 +1622,63 @@ fn files_must_have_the_same_columns() {
             .columns
             .is_empty()
     );
+}
+
+/// Text that repeats at a distance gets a higher zstd level, and noise does not.
+#[test]
+fn zstd_level_only_where_it_pays() {
+    let mut state = 1u64;
+    let mut random = move |below: u64| {
+        state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+        (state >> 33) % below
+    };
+    let words: Vec<String> = (0..3000)
+        .map(|_| format!("{:x}", random(1 << 30)))
+        .collect();
+    let path = |i: usize| {
+        format!(
+            "https://example.com/{}/{}",
+            words[i % 3000],
+            words[i * 7 % 3000]
+        )
+    };
+    let mut text = Vec::new();
+    for _ in 0..20_000 {
+        text.push(format!(
+            "{}?q={}",
+            path(random(1 << 20) as usize),
+            random(1 << 40)
+        ));
+    }
+    let noise: Vec<Vec<u8>> = (0..20_000)
+        .map(|_| (0..20).map(|_| random(256) as u8).collect())
+        .collect();
+    let columns = || {
+        vec![
+            (
+                "text".to_string(),
+                LogicalType::Utf8,
+                LogicalColumn::utf8(&text).unwrap(),
+            ),
+            (
+                "noise".to_string(),
+                LogicalType::Binary,
+                LogicalColumn::binary(&noise).unwrap(),
+            ),
+        ]
+    };
+    let data = |schema: &Schema, name: &str| schema.column(name).unwrap().encodings[1].clone();
+    let zstd = CoderSpec::new("zstd");
+    let level = |level: i32| CoderSpec::new("zstd").with_param("level", level);
+
+    let schema = Optimizer::new().optimize(columns()).unwrap();
+    assert_eq!(data(&schema, "text"), [level(7)]);
+    assert_eq!(data(&schema, "noise"), [zstd]);
+    // A level that the caller wants is for all columns.
+    let schema = Optimizer::new()
+        .with_zstd_level(5)
+        .optimize(columns())
+        .unwrap();
+    assert_eq!(data(&schema, "text"), [level(5)]);
+    assert_eq!(data(&schema, "noise"), [level(5)]);
 }

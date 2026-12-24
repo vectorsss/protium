@@ -886,9 +886,9 @@ const DEFAULT_SAMPLE_ROWS: usize = 100_000;
 ///     Readers can skip stripes, and read a file stripe by stripe. With 0 the
 ///     whole table is one stripe.
 /// zstd_level : int, optional
-///     Global zstd compression level (1–22) for the chosen pipelines. Omitted
-///     uses the zstd default (3). The level is a single global setting, not
-///     picked per column. Only takes effect when the optimizer runs (the
+///     zstd compression level (1–22) for all columns. Without it, the level is 3, or 7
+///     for columns that get more than 3 % smaller with it. Higher levels take longer to
+///     write, but not to read. Only takes effect when the optimizer runs (the
 ///     default-encoding path always uses level 3).
 /// bloom_filters : list[str], optional
 ///     Columns to write Bloom filters for, so that equality predicates can skip

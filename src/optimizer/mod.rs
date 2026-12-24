@@ -165,11 +165,9 @@ pub struct OptimizerConfig {
     /// Terminal block compressor (`"zstd"`, `"lz4"`, or `"snappy"`).
     /// Default: `"zstd"`.
     pub terminal: String,
-    /// Global zstd compression level, applied to every `zstd` terminal the
-    /// optimizer emits. The level is a single global setting — it is **not**
-    /// searched per column. `None` leaves the terminal parameter-free, which
-    /// the coder reads as the zstd default (3). Ignored when `terminal` is not
-    /// `"zstd"`.
+    /// The zstd level of every `zstd` terminal. `None` lets the optimizer choose for
+    /// every leaf between the usual level 3 and level 7, which is used where it saves
+    /// more than 3 %: mostly for text. Ignored when `terminal` is not `"zstd"`.
     pub zstd_level: Option<i32>,
 }
 
@@ -248,11 +246,9 @@ impl Optimizer {
         }
     }
 
-    /// Set the global zstd compression level (1–22; the zstd default is 3).
-    ///
-    /// The level is applied to every `zstd` terminal the optimizer emits; it is
-    /// a single global knob, not searched per column. No effect unless the
-    /// terminal compressor is `zstd`.
+    /// Use this zstd level (1–22) for all columns, instead of choosing one for each. Higher
+    /// levels take longer to write, but not to read. No effect unless the terminal compressor
+    /// is `zstd`. See [`OptimizerConfig::zstd_level`].
     pub fn with_zstd_level(mut self, level: i32) -> Self {
         self.config.zstd_level = Some(level);
         self

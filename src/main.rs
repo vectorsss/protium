@@ -255,9 +255,9 @@ enum Commands {
         /// The types always fit all rows.
         #[arg(long, value_name = "N", default_value_t = cli::optimize_schema::SAMPLE_ROWS)]
         sample_rows: usize,
-        /// Global zstd compression level for the emitted schema (1–22).
-        /// Omitted = the zstd default (3). Applies to every zstd stage; the
-        /// optimizer does not pick the level per column.
+        /// zstd compression level for all columns (1–22). Without it, the level is 3, or
+        /// 7 for columns that get more than 3 % smaller with it. Higher levels take longer
+        /// to write, but not to read.
         #[arg(long, value_name = "LEVEL")]
         zstd_level: Option<i32>,
     },

@@ -134,9 +134,38 @@ pub fn pick_best_leaf(
         role,
         "lengths" | "present" | "tag" | "indices" | "data" | "dict_data" | "uuid"
     );
-    if is_structural {
-        pick_best_structural(role, data, terminal, registry, context)
+    let coders = if is_structural {
+        pick_best_structural(role, data.clone(), terminal, registry, context)?
     } else {
-        pick_best_data(data, terminal, registry, context)
+        pick_best_data(data.clone(), terminal, registry, context)?
+    };
+    pick_zstd_level(coders, data, registry)
+}
+
+/// The higher level to consider for zstd. Beyond it, text gets only a little smaller for
+/// much more work. How fast it is to read does not depend on the level.
+const HIGHER_LEVEL: i32 = 7;
+
+/// Use a higher level of zstd where it saves more than 1/32, because it takes about three
+/// times as long to write: worth it for most text, but not for most numbers.
+fn pick_zstd_level(
+    coders: Vec<CoderSpec>,
+    data: ColumnData,
+    registry: &CoderRegistry,
+) -> Result<Vec<CoderSpec>> {
+    let mut higher = coders.clone();
+    match higher.last_mut() {
+        Some(last) if last.id == "zstd" && last.params.is_empty() => {
+            *last = CoderSpec::new("zstd").with_param("level", HIGHER_LEVEL);
+        }
+        _ => return Ok(coders),
     }
+    let input_type = data.data_type();
+    let size = measure_pipeline(input_type, &coders, data.clone(), registry)?;
+    let smaller = measure_pipeline(input_type, &higher, data, registry)?;
+    Ok(if smaller < size - size / 32 {
+        higher
+    } else {
+        coders
+    })
 }

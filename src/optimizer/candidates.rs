@@ -288,9 +288,7 @@ fn data_candidates_for(data: &ColumnData, terminal: &CoderSpec) -> Vec<LeafCandi
 
 /// Candidates for a raw `Bytes` leaf (string data, binary data).
 ///
-/// The terminal compressor (and its level) is a global setting on the
-/// optimizer config — it is not searched per-leaf, so there is a single
-/// candidate here.
+/// The terminal compressor is a setting of the optimizer, so there is a single candidate.
 fn bytes_candidates(terminal: &CoderSpec) -> Vec<LeafCandidate> {
     vec![LeafCandidate::new(
         format!("bytes:{}", terminal.id),
