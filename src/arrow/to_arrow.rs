@@ -26,6 +26,7 @@ use arrow::error::ArrowError;
 use super::schema::logical_type_to_arrow_field;
 use crate::core::coder::ColumnData;
 use crate::core::error::{ProtiumError, Result};
+use crate::core::rows::{can_group, take_rows};
 use crate::core::schema::{LogicalColumn, LogicalType, TimeUnit, validate_offsets};
 use crate::core::slices::{Slice, SliceColumn};
 
@@ -36,12 +37,47 @@ pub fn to_arrow_array_as(
     lt: &LogicalType,
     target: &DataType,
 ) -> Result<ArrayRef> {
-    let array = to_arrow_array(column, lt)?;
+    let wanted = matches!(target, DataType::Dictionary(..));
+    let array = match (column, lt) {
+        // Not through an Arrow dictionary, which takes longer.
+        (LogicalColumn::Nullable { present, value }, LogicalType::Nullable { inner })
+            if !wanted && matches!(**inner, LogicalType::Dictionary { .. }) =>
+        {
+            let (value, inner) = decode_dictionary(*value, inner)?;
+            let inner = Box::new(inner.clone());
+            let value = Box::new(value);
+            let column = LogicalColumn::Nullable { present, value };
+            to_arrow_array(column, &LogicalType::Nullable { inner })?
+        }
+        (column, lt) if !wanted => {
+            let (column, lt) = decode_dictionary(column, lt)?;
+            to_arrow_array(column, lt)?
+        }
+        (column, lt) => to_arrow_array(column, lt)?,
+    };
     if array.data_type() == target {
         return Ok(array);
     }
     arrow::compute::cast(&array, target)
         .map_err(|e| ProtiumError::Format(format!("decoding dictionary: {e}")))
+}
+
+/// The values that a dictionary column stands for, and their type. Leaves other columns, and
+/// dictionaries with nested values, as they are.
+fn decode_dictionary(
+    column: LogicalColumn,
+    lt: &LogicalType,
+) -> Result<(LogicalColumn, &LogicalType)> {
+    match (column, lt) {
+        (
+            LogicalColumn::Dictionary {
+                dictionary,
+                indices,
+            },
+            LogicalType::Dictionary { inner },
+        ) if can_group(inner) => Ok((take_rows(&dictionary, &indices)?, inner)),
+        (column, lt) => Ok((column, lt)),
+    }
 }
 
 /// Convert a Protium [`LogicalColumn`] of type `lt` to an Arrow [`ArrayRef`].
@@ -456,6 +492,7 @@ fn variant_name(column: &LogicalColumn) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FieldSpec;
     use arrow::array::{Array, Int64Array, StringArray};
 
     #[test]
@@ -517,5 +554,55 @@ mod tests {
         assert_eq!(list_arr.value_length(0), 2); // row 0 has 2 elements
         assert_eq!(list_arr.value_length(1), 0); // row 1 is empty
         assert_eq!(list_arr.value_length(2), 1); // row 2 has 1 element
+    }
+
+    /// Dictionaries give the same values with and without an Arrow dictionary in between.
+    #[test]
+    fn decoded_dictionaries() {
+        let nullable = |inner| LogicalType::Nullable {
+            inner: Box::new(inner),
+        };
+        let dictionary = |inner| LogicalType::Dictionary {
+            inner: Box::new(inner),
+        };
+        let texts = || LogicalColumn::utf8(["one", "", "three"]).unwrap();
+        let with_null = LogicalColumn::Nullable {
+            present: vec![true, false, true],
+            value: Box::new(LogicalColumn::utf8(["one", "three"]).unwrap()),
+        };
+        let pair = LogicalColumn::Struct {
+            fields: vec![("text".into(), texts())],
+        };
+        let pair_type = LogicalType::Struct {
+            fields: vec![FieldSpec::new("text", LogicalType::Utf8, vec![])],
+        };
+        for (values, lt) in [
+            (texts(), LogicalType::Utf8),
+            (with_null, nullable(LogicalType::Utf8)),
+            (pair, pair_type),
+        ] {
+            let column = |indices: &[u32]| LogicalColumn::Dictionary {
+                dictionary: Box::new(values.clone()),
+                indices: indices.to_vec(),
+            };
+            let with_nulls = LogicalColumn::Nullable {
+                present: vec![false, true, true, false, true],
+                value: Box::new(column(&[2, 0, 1])),
+            };
+            for (column, lt) in [
+                (column(&[1, 1, 0, 2]), dictionary(lt.clone())),
+                (with_nulls, nullable(dictionary(lt.clone()))),
+            ] {
+                let encoded = to_arrow_array(column.clone(), &lt).unwrap();
+                let DataType::Dictionary(_, plain) = encoded.data_type() else {
+                    panic!("not a dictionary");
+                };
+                let expected = arrow::compute::cast(&encoded, plain).unwrap();
+                let decoded = to_arrow_array_as(column.clone(), &lt, plain).unwrap();
+                assert_eq!(&decoded, &expected);
+                let same = to_arrow_array_as(column, &lt, encoded.data_type()).unwrap();
+                assert_eq!(&same, &encoded);
+            }
+        }
     }
 }
