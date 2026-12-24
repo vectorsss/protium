@@ -10,10 +10,14 @@
 //!    [`crate::ProtiumWriter`] at write time to build these structures from
 //!    [`crate::LogicalColumn`] data before it is encoded.
 
+use std::hash::Hash;
+
 use foldhash::HashSet;
+use half::f16;
 use serde::{Deserialize, Serialize};
 
 use super::coder::ColumnData;
+use super::float_order::{TotalOrder, finite_bounds};
 use super::int256::I256;
 use super::schema::{DateUnit, LogicalColumn, LogicalType, TimeUnit};
 
@@ -242,11 +246,16 @@ impl PhysicalColumnStats {
 /// `None` for leaves that are not floats.
 pub(super) fn leaf_has_non_finite(part: &ColumnData) -> Option<bool> {
     match part {
-        ColumnData::F16(v) => Some(v.iter().any(|x| !x.is_finite())),
-        ColumnData::F32(v) => Some(v.iter().any(|x| !x.is_finite())),
-        ColumnData::F64(v) => Some(v.iter().any(|x| !x.is_finite())),
+        ColumnData::F16(v) => Some(any_not_finite(v)),
+        ColumnData::F32(v) => Some(any_not_finite(v)),
+        ColumnData::F64(v) => Some(any_not_finite(v)),
         _ => None,
     }
+}
+
+fn any_not_finite<F: TotalOrder>(values: &[F]) -> bool {
+    // Without stopping early, so that the compiler can check many values at once.
+    values.iter().fold(false, |any, x| any | !x.finite())
 }
 
 // ---------------------------------------------------------------------------
@@ -470,37 +479,68 @@ pub fn filter_might_contain_mmv(filter: &ContainmentFilter, value: &MinMaxValue)
 ///
 /// Few distinct values give an exact set. More give a Bloom filter if `bloom` is
 /// set, and otherwise nothing, in which case the rest of `values` is not read.
-fn build_filter(
-    mut values: impl Iterator<Item = MinMaxValue>,
+///
+/// `K` is what the values are compared by. `text_len` tells how many bytes a value
+/// takes in a set, beyond a fixed size.
+fn build_filter<K: Copy + Eq + Hash>(
+    mut values: impl Iterator<Item = K>,
+    text_len: impl Fn(K) -> usize,
+    to_value: impl Fn(K) -> MinMaxValue,
     bloom: bool,
 ) -> Option<ContainmentFilter> {
-    let mut set: HashSet<MinMaxValue> = HashSet::default();
+    let mut set: HashSet<K> = HashSet::default();
     let mut text_bytes = 0;
+    let mut last = None;
     while let Some(v) = values.next() {
-        let len = match &v {
-            MinMaxValue::Utf8(s) | MinMaxValue::Binary(s) => s.len(),
-            _ => 0,
-        };
-        if set.insert(v) {
-            text_bytes += len;
+        // Most values are the same as the one before.
+        if last == Some(v) {
+            continue;
         }
+        last = Some(v);
+        if !set.insert(v) {
+            continue;
+        }
+        text_bytes += text_len(v);
         if set.len() > MAX_DISTINCT_SET_SIZE || text_bytes > MAX_DISTINCT_SET_BYTES {
             if !bloom {
                 return None;
             }
-            let hash = |v: &MinMaxValue| murmur64(&min_max_value_to_hash_bytes(v));
-            let mut hashes: HashSet<u64> = set.iter().map(hash).collect();
-            hashes.extend(values.map(|v| hash(&v)));
+            let hash = |v: K| murmur64(&min_max_value_to_hash_bytes(&to_value(v)));
+            let mut hashes: HashSet<u64> = set.into_iter().map(hash).collect();
+            hashes.extend(values.map(hash));
             return Some(build_bloom(&hashes));
         }
     }
     if set.is_empty() {
         return None;
     }
-    let mut sorted: Vec<MinMaxValue> = set.into_iter().collect();
-    // Sort for deterministic serialisation (easier to compare in tests).
+    let mut sorted: Vec<MinMaxValue> = set.into_iter().map(to_value).collect();
+    // Equal data must give equal files.
     sorted.sort_by(mmv_cmp);
     Some(ContainmentFilter::DistinctSet(sorted))
+}
+
+/// [`build_filter`] for numbers and other values of a fixed size.
+fn build_number_filter<K: Copy + Eq + Hash>(
+    values: impl Iterator<Item = K>,
+    to_value: impl Fn(K) -> MinMaxValue,
+    bloom: bool,
+) -> Option<ContainmentFilter> {
+    build_filter(values, |_| 0, to_value, bloom)
+}
+
+/// [`build_filter`] for floats, told apart by their bits. NaN and infinities are left
+/// out: JSON cannot represent them, and readers do not ask filters about them.
+fn build_float_filter<F: TotalOrder>(
+    values: &[F],
+    to_value: impl Fn(F) -> MinMaxValue,
+    bloom: bool,
+) -> Option<ContainmentFilter> {
+    build_number_filter(
+        values.iter().filter(|x| x.finite()).map(|x| x.to_key()),
+        |key| to_value(F::from_key(key)),
+        bloom,
+    )
 }
 
 /// The physical leaf that holds a column's values, for types with at most one
@@ -578,10 +618,8 @@ pub(super) fn mmv_cmp(a: &MinMaxValue, b: &MinMaxValue) -> std::cmp::Ordering {
         (U32(x), U32(y)) => x.cmp(y),
         (U64(x), U64(y)) => x.cmp(y),
         (Bool(x), Bool(y)) => x.cmp(y),
-        (F16(x), F16(y)) | (F32(x), F32(y)) => {
-            x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
-        }
-        (F64(x), F64(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
+        (F16(x), F16(y)) | (F32(x), F32(y)) => x.total_cmp(y),
+        (F64(x), F64(y)) => x.total_cmp(y),
         (Utf8(x), Utf8(y)) => x.cmp(y),
         (Binary(x), Binary(y)) => x.cmp(y),
         // Decimal128: same precision/scale → compare reconstructed i128.
@@ -651,69 +689,6 @@ pub(super) fn mmv_cmp(a: &MinMaxValue, b: &MinMaxValue) -> std::cmp::Ordering {
     }
 }
 
-// `MinMaxValue` needs to implement `Eq` and `Hash` for use in a `HashSet`.
-impl Eq for MinMaxValue {}
-
-impl std::hash::Hash for MinMaxValue {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(self).hash(state);
-        match self {
-            MinMaxValue::I8(v) => v.hash(state),
-            MinMaxValue::I16(v) => v.hash(state),
-            MinMaxValue::I32(v) => v.hash(state),
-            MinMaxValue::I64(v) => v.hash(state),
-            MinMaxValue::U8(v) => v.hash(state),
-            MinMaxValue::U16(v) => v.hash(state),
-            MinMaxValue::U32(v) => v.hash(state),
-            MinMaxValue::U64(v) => v.hash(state),
-            MinMaxValue::Bool(v) => v.hash(state),
-            // For floats: use bit representation so NaN==NaN and -0==+0 are distinct.
-            MinMaxValue::F16(v) | MinMaxValue::F32(v) => v.to_bits().hash(state),
-            MinMaxValue::F64(v) => v.to_bits().hash(state),
-            MinMaxValue::Utf8(s) => s.hash(state),
-            MinMaxValue::Binary(s) => s.hash(state),
-            MinMaxValue::Decimal128 {
-                high,
-                low,
-                precision,
-                scale,
-            } => {
-                high.hash(state);
-                low.hash(state);
-                precision.hash(state);
-                scale.hash(state);
-            }
-            MinMaxValue::Date { value, unit } => {
-                value.hash(state);
-                unit.hash(state);
-            }
-            MinMaxValue::Datetime {
-                value,
-                unit,
-                timezone,
-            } => {
-                value.hash(state);
-                unit.hash(state);
-                timezone.hash(state);
-            }
-            MinMaxValue::Time { value, unit } | MinMaxValue::Duration { value, unit } => {
-                value.hash(state);
-                unit.hash(state);
-            }
-            MinMaxValue::Decimal256 {
-                value,
-                precision,
-                scale,
-            } => {
-                value.hash(state);
-                precision.hash(state);
-                scale.hash(state);
-            }
-            MinMaxValue::Uuid(v) => v.hash(state),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Filter computation
 // ---------------------------------------------------------------------------
@@ -721,36 +696,20 @@ impl std::hash::Hash for MinMaxValue {
 /// Compute a `ContainmentFilter` from a `ColumnData` leaf.
 ///
 /// Returns `None` for `Bytes` leaves (no typed values to hash) or empty slices.
-/// NaN and infinities are left out: JSON cannot represent them, and readers do
-/// not ask filters about them.
 fn compute_filter_for_column_data(data: &ColumnData, bloom: bool) -> Option<ContainmentFilter> {
+    use MinMaxValue as V;
     match data {
-        ColumnData::I8(v) => build_filter(v.iter().map(|&x| MinMaxValue::I8(x)), bloom),
-        ColumnData::I16(v) => build_filter(v.iter().map(|&x| MinMaxValue::I16(x)), bloom),
-        ColumnData::I32(v) => build_filter(v.iter().map(|&x| MinMaxValue::I32(x)), bloom),
-        ColumnData::I64(v) => build_filter(v.iter().map(|&x| MinMaxValue::I64(x)), bloom),
-        ColumnData::U8(v) => build_filter(v.iter().map(|&x| MinMaxValue::U8(x)), bloom),
-        ColumnData::U16(v) => build_filter(v.iter().map(|&x| MinMaxValue::U16(x)), bloom),
-        ColumnData::U32(v) => build_filter(v.iter().map(|&x| MinMaxValue::U32(x)), bloom),
-        ColumnData::U64(v) => build_filter(v.iter().map(|&x| MinMaxValue::U64(x)), bloom),
-        ColumnData::F16(v) => build_filter(
-            v.iter()
-                .filter(|x| x.is_finite())
-                .map(|x| MinMaxValue::F16(x.to_f32())),
-            bloom,
-        ),
-        ColumnData::F32(v) => build_filter(
-            v.iter()
-                .filter(|x| x.is_finite())
-                .map(|&x| MinMaxValue::F32(x)),
-            bloom,
-        ),
-        ColumnData::F64(v) => build_filter(
-            v.iter()
-                .filter(|x| x.is_finite())
-                .map(|&x| MinMaxValue::F64(x)),
-            bloom,
-        ),
+        ColumnData::I8(v) => build_number_filter(v.iter().copied(), V::I8, bloom),
+        ColumnData::I16(v) => build_number_filter(v.iter().copied(), V::I16, bloom),
+        ColumnData::I32(v) => build_number_filter(v.iter().copied(), V::I32, bloom),
+        ColumnData::I64(v) => build_number_filter(v.iter().copied(), V::I64, bloom),
+        ColumnData::U8(v) => build_number_filter(v.iter().copied(), V::U8, bloom),
+        ColumnData::U16(v) => build_number_filter(v.iter().copied(), V::U16, bloom),
+        ColumnData::U32(v) => build_number_filter(v.iter().copied(), V::U32, bloom),
+        ColumnData::U64(v) => build_number_filter(v.iter().copied(), V::U64, bloom),
+        ColumnData::F16(v) => build_float_filter(v, |x| V::F16(x.to_f32()), bloom),
+        ColumnData::F32(v) => build_float_filter(v, V::F32, bloom),
+        ColumnData::F64(v) => build_float_filter(v, V::F64, bloom),
         ColumnData::Bytes(_) => None,
     }
 }
@@ -774,16 +733,24 @@ pub(super) fn compute_filters_for_logical_column(
         // --- Utf8 ---
         (LogicalColumn::Utf8(strings), LogicalType::Utf8) => {
             // offsets leaf: no filter
-            let values = strings.iter().map(|s| MinMaxValue::Utf8(s.clone()));
-            vec![None, build_filter(values, bloom)]
+            let filter = build_filter(
+                strings.iter().map(String::as_str),
+                str::len,
+                |s| MinMaxValue::Utf8(s.to_owned()),
+                bloom,
+            );
+            vec![None, filter]
         }
         // --- Binary ---
         (LogicalColumn::Binary(blobs), LogicalType::Binary) => {
             // offsets leaf: no filter; data leaf: Binary
-            let values = blobs
-                .iter()
-                .map(|b| MinMaxValue::Binary(encode_binary_stat(b)));
-            vec![None, build_filter(values, bloom)]
+            let filter = build_filter(
+                blobs.iter().map(|b| truncate_bytes(b)),
+                |b| base64_len(b.len()),
+                |b| MinMaxValue::Binary(encode_binary_stat(b)),
+                bloom,
+            );
+            vec![None, filter]
         }
         // --- Dictionary{inner} ---
         (LogicalColumn::Dictionary { dictionary, .. }, LogicalType::Dictionary { inner }) => {
@@ -853,17 +820,13 @@ pub(super) fn compute_filters_for_logical_column(
         }
         // --- Date32 ---
         (LogicalColumn::Date32 { values }, _) => {
-            vec![compute_filter_for_column_data(
-                &ColumnData::I32(values.clone()),
-                bloom,
-            )]
+            let values = values.iter().copied();
+            vec![build_number_filter(values, MinMaxValue::I32, bloom)]
         }
         // --- Date64 ---
         (LogicalColumn::Date64 { values }, _) => {
-            vec![compute_filter_for_column_data(
-                &ColumnData::I64(values.clone()),
-                bloom,
-            )]
+            let values = values.iter().copied();
+            vec![build_number_filter(values, MinMaxValue::I64, bloom)]
         }
         // --- Datetime ---
         (
@@ -872,14 +835,12 @@ pub(super) fn compute_filters_for_logical_column(
             | LogicalColumn::Duration { values },
             _,
         ) => {
-            vec![compute_filter_for_column_data(
-                &ColumnData::I64(values.clone()),
-                bloom,
-            )]
+            let values = values.iter().copied();
+            vec![build_number_filter(values, MinMaxValue::I64, bloom)]
         }
         (LogicalColumn::Uuid(values), _) => {
-            let values = values.iter().map(|&v| MinMaxValue::Uuid(v));
-            vec![build_filter(values, bloom)]
+            let values = values.iter().copied();
+            vec![build_number_filter(values, MinMaxValue::Uuid, bloom)]
         }
         // Fallback: no filters.
         _ => lt.physical_fields().iter().map(|_| None).collect(),
@@ -913,38 +874,22 @@ fn compute_min_max(part: &ColumnData) -> (Option<MinMaxValue>, Option<MinMaxValu
         };
     }
     int_min_max!(I8, I16, I32, I64, U8, U16, U32, U64);
-    match part {
-        ColumnData::F16(v) => {
-            let finite = || v.iter().filter(|x| x.is_finite()).map(|x| x.to_f32());
-            (
-                finite().min_by(f32::total_cmp).map(MinMaxValue::F16),
-                finite().max_by(f32::total_cmp).map(MinMaxValue::F16),
-            )
-        }
-        ColumnData::F32(v) => {
-            // JSON cannot represent NaN or infinity, so they are left out here
-            // and reported by `leaf_has_non_finite` instead. `total_cmp` orders
-            // -0.0 before 0.0, as Arrow's comparison kernels do.
-            let finite = || v.iter().copied().filter(|x| x.is_finite());
-            (
-                finite().min_by(f32::total_cmp).map(MinMaxValue::F32),
-                finite().max_by(f32::total_cmp).map(MinMaxValue::F32),
-            )
-        }
-        ColumnData::F64(v) => {
-            // JSON cannot represent NaN or infinity, so they are left out here
-            // and reported by `leaf_has_non_finite` instead. `total_cmp` orders
-            // -0.0 before 0.0, as Arrow's comparison kernels do.
-            let finite = || v.iter().copied().filter(|x| x.is_finite());
-            (
-                finite().min_by(f64::total_cmp).map(MinMaxValue::F64),
-                finite().max_by(f64::total_cmp).map(MinMaxValue::F64),
-            )
-        }
+    // JSON cannot represent NaN or infinity, so they are left out here and reported by
+    // `leaf_has_non_finite` instead. -0.0 is before 0.0, as in Arrow's comparisons.
+    macro_rules! float_min_max {
+        ($values:expr, $to_value:expr) => {
+            finite_bounds($values).map(|(min, max)| ($to_value(min), $to_value(max)))
+        };
+    }
+    let bounds = match part {
+        ColumnData::F16(v) => float_min_max!(v, |x: f16| MinMaxValue::F16(x.to_f32())),
+        ColumnData::F32(v) => float_min_max!(v, MinMaxValue::F32),
+        ColumnData::F64(v) => float_min_max!(v, MinMaxValue::F64),
         // Integer variants returned early above; only `Bytes` remains here and
         // carries no orderable min/max.
-        _ => (None, None),
-    }
+        _ => None,
+    };
+    bounds.unzip()
 }
 
 /// Truncate a string to at most `STATS_TRUNCATE_BYTES` bytes, respecting
@@ -962,17 +907,23 @@ fn truncate_str(s: &str) -> String {
     }
 }
 
+/// The part of a binary value that statistics keep.
+fn truncate_bytes(b: &[u8]) -> &[u8] {
+    &b[..b.len().min(STATS_TRUNCATE_BYTES)]
+}
+
+/// How many characters base64 needs for `len` bytes.
+fn base64_len(len: usize) -> usize {
+    len.div_ceil(3) * 4
+}
+
 /// Encode binary data for storage: truncate then base64.
 pub(crate) fn encode_binary_stat(b: &[u8]) -> String {
     use std::fmt::Write as FmtWrite;
-    let slice = if b.len() > STATS_TRUNCATE_BYTES {
-        &b[..STATS_TRUNCATE_BYTES]
-    } else {
-        b
-    };
+    let slice = truncate_bytes(b);
     // Simple base64 encoding without an external dep.
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(slice.len().div_ceil(3) * 4);
+    let mut out = String::with_capacity(base64_len(slice.len()));
     for chunk in slice.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };

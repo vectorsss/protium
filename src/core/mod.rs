@@ -11,6 +11,7 @@ pub mod coder;
 pub mod error;
 /// [`ProtiumWriter`] and [`ProtiumReader`] — the `.protium` file format.
 pub mod file;
+mod float_order;
 /// Per-stripe column statistics (`MinMaxValue`, `PhysicalColumnStats`) and
 /// containment filters (`ContainmentFilter`) stored in the `.protium` footer.
 pub mod footer_stats;

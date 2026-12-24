@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use super::coder::{ColumnData, DataType};
 use super::error::{ProtiumError, Result};
+use super::float_order::TotalOrder;
 use super::int256::I256;
 use super::pipeline::Pipeline;
 use super::registry::{CoderRegistry, CoderSpec};
@@ -1601,19 +1602,6 @@ impl LogicalColumn {
             }
             (distinct.into_iter().map(|(_, x, _)| x).collect(), indices)
         }
-        // Integers that order like `total_cmp` on the floats.
-        let f32_key = |x: f32| {
-            let bits = x.to_bits() as i32;
-            bits ^ (((bits >> 31) as u32) >> 1) as i32
-        };
-        let f16_key = |x: half::f16| {
-            let bits = x.to_bits() as i16;
-            bits ^ (((bits >> 15) as u16) >> 1) as i16
-        };
-        let f64_key = |x: f64| {
-            let bits = x.to_bits() as i64;
-            bits ^ (((bits >> 63) as u64) >> 1) as i64
-        };
         macro_rules! encode_as {
             ($variant:ident, $xs:expr, $key:expr) => {{
                 let (dictionary, indices) = encode(&$xs, $key);
@@ -1629,9 +1617,9 @@ impl LogicalColumn {
             ColumnData::U16(xs) => encode_as!(U16, xs, |x| x),
             ColumnData::U32(xs) => encode_as!(U32, xs, |x| x),
             ColumnData::U64(xs) => encode_as!(U64, xs, |x| x),
-            ColumnData::F16(xs) => encode_as!(F16, xs, f16_key),
-            ColumnData::F32(xs) => encode_as!(F32, xs, f32_key),
-            ColumnData::F64(xs) => encode_as!(F64, xs, f64_key),
+            ColumnData::F16(xs) => encode_as!(F16, xs, TotalOrder::to_key),
+            ColumnData::F32(xs) => encode_as!(F32, xs, TotalOrder::to_key),
+            ColumnData::F64(xs) => encode_as!(F64, xs, TotalOrder::to_key),
             ColumnData::Bytes(_) => {
                 return Err(schema_error("dict_encode_primitive only supports numbers"));
             }
