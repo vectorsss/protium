@@ -137,7 +137,7 @@ fn date_days_schema_json() {
     // Wire-format: "kind":"date" (snake_case via rename_all on LogicalType);
     // DateUnit variant names are PascalCase (no rename_all on DateUnit).
     assert!(json.contains(r#""kind":"date""#), "JSON: {json}");
-    assert!(json.contains(r#""unit":"Days""#), "JSON: {json}");
+    assert!(json.contains(r#""unit":"days""#), "JSON: {json}");
     let parsed: Schema = serde_json::from_str(&json).unwrap();
     assert_eq!(
         parsed.columns[0].logical_type,
@@ -153,7 +153,7 @@ fn date_millis_schema_json() {
     let schema = Schema::new(vec![spec]);
     let json = serde_json::to_string(&schema).unwrap();
     assert!(json.contains(r#""kind":"date""#), "JSON: {json}");
-    assert!(json.contains(r#""unit":"Millis""#), "JSON: {json}");
+    assert!(json.contains(r#""unit":"millis""#), "JSON: {json}");
     let parsed: Schema = serde_json::from_str(&json).unwrap();
     assert_eq!(
         parsed.columns[0].logical_type,
@@ -175,7 +175,7 @@ fn datetime_millis_utc_schema_json() {
     let json = serde_json::to_string(&schema).unwrap();
     assert!(json.contains(r#""kind":"datetime""#), "JSON: {json}");
     // TimeUnit variants are PascalCase (no rename_all on TimeUnit).
-    assert!(json.contains(r#""unit":"Millis""#), "JSON: {json}");
+    assert!(json.contains(r#""unit":"millis""#), "JSON: {json}");
     assert!(json.contains(r#""timezone":"UTC""#), "JSON: {json}");
     let parsed: Schema = serde_json::from_str(&json).unwrap();
     assert_eq!(
@@ -193,7 +193,7 @@ fn datetime_no_timezone_schema_json() {
     let schema = Schema::new(vec![spec]);
     let json = serde_json::to_string(&schema).unwrap();
     assert!(json.contains(r#""kind":"datetime""#), "JSON: {json}");
-    assert!(json.contains(r#""unit":"Micros""#), "JSON: {json}");
+    assert!(json.contains(r#""unit":"micros""#), "JSON: {json}");
     // timezone is null — just verify round-trip.
     let parsed: Schema = serde_json::from_str(&json).unwrap();
     assert_eq!(

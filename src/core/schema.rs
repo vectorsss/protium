@@ -38,11 +38,12 @@ use super::slices::{BytesColumn, Slice, SliceColumn, StringColumn};
 
 /// Unit for [`LogicalType::Date`] values.
 ///
-/// The `"kind"` discriminant values (`Days`, `Millis`) and the physical integer
+/// The names in JSON (`"days"`, `"millis"`) and the physical integer
 /// backing are **wire-format-frozen** — they appear in every `.protium` schema JSON
 /// that uses a `Date` column.  Do not rename or repurpose these variants;
 /// add new variants with new names if a different backing is needed.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
 pub enum DateUnit {
     /// `i32` days since 1970-01-01 (matches Arrow `Date32`).
     Days,
@@ -53,10 +54,11 @@ pub enum DateUnit {
 /// Unit for [`LogicalType::Datetime`], [`LogicalType::Time`] and
 /// [`LogicalType::Duration`] values.
 ///
-/// The discriminant strings (`Seconds`, `Millis`, `Micros`, `Nanos`) are
+/// The names in JSON (`"seconds"`, `"millis"`, `"micros"`, `"nanos"`) are
 /// **wire-format-frozen**.  All values are backed by an `i64`
 /// regardless of unit.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
 pub enum TimeUnit {
     /// Seconds.
     Seconds,
@@ -298,7 +300,7 @@ pub enum LogicalType {
     /// - `Days` → `i32` days since 1970-01-01 (Arrow `Date32`)
     /// - `Millis` → `i64` milliseconds since 1970-01-01 (Arrow `Date64`)
     ///
-    /// **Wire-format-frozen**: on-disk JSON `{"kind":"Date","unit":"Days"}` etc.
+    /// **Wire-format-frozen**: on-disk JSON `{"kind":"date","unit":"days"}` etc.
     ///
     /// Physical leaves: `[values: I32]` for `Days`, `[values: I64]` for `Millis`.
     Date {
@@ -315,7 +317,7 @@ pub enum LogicalType {
     /// timestamp columns without explicit timezone).
     ///
     /// **Wire-format-frozen**: on-disk JSON
-    /// `{"kind":"Datetime","unit":"Millis","timezone":"UTC"}` etc.
+    /// `{"kind":"datetime","unit":"millis","timezone":"UTC"}` etc.
     ///
     /// Physical leaf: `[values: I64]` (one `i64` per row regardless of unit).
     Datetime {
@@ -328,7 +330,7 @@ pub enum LogicalType {
 
     /// Time of day, without a date or timezone, counted from midnight.
     ///
-    /// **Wire-format-frozen**: on-disk JSON `{"kind":"time","unit":"Micros"}` etc.
+    /// **Wire-format-frozen**: on-disk JSON `{"kind":"time","unit":"micros"}` etc.
     ///
     /// Physical leaf: `[values: I64]`.
     Time {
@@ -338,7 +340,7 @@ pub enum LogicalType {
 
     /// Length of time. It may be negative.
     ///
-    /// **Wire-format-frozen**: on-disk JSON `{"kind":"duration","unit":"Micros"}` etc.
+    /// **Wire-format-frozen**: on-disk JSON `{"kind":"duration","unit":"micros"}` etc.
     ///
     /// Physical leaf: `[values: I64]`.
     Duration {
