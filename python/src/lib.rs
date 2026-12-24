@@ -11,7 +11,7 @@
 //! Arrow / pandas interop (full recursive type set — nullable, nested, semantic):
 //! - `write_table(path, table_or_df, optimize=True, stripe_rows=None, ...) -> None`
 //! - `optimize_schema(table_or_df) -> str`
-//! - `read_table(path, columns=None, stripe_range=None) -> pyarrow.Table`
+//! - `read_table(path, columns=None, stripe_range=None, row_range=None) -> pyarrow.Table`
 //!
 //! The Arrow path reuses Protium's `arrow` bridge (`LogicalColumn` <-> `ArrayRef`),
 //! moving arrays across the FFI boundary via the Arrow C Data Interface, so it
@@ -20,6 +20,7 @@
 
 use std::fs::File;
 use std::io::BufReader;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayData, ArrayRef, RecordBatch, RecordBatchOptions, make_array};
@@ -1009,8 +1010,7 @@ fn plan_stripes(batches: &[RecordBatch], stripe_rows: Option<usize>) -> Vec<(usi
     plan
 }
 
-/// Read a ``.protium`` file into a pyarrow Table, with optional projection and
-/// stripe-range selection for bounded-memory reads.
+/// Read a ``.protium`` file into a pyarrow Table: all of it, or only some columns and rows.
 ///
 /// Parameters
 /// ----------
@@ -1022,6 +1022,10 @@ fn plan_stripes(batches: &[RecordBatch], stripe_rows: Option<usize>) -> Vec<(usi
 /// stripe_range : tuple[int, int], optional
 ///     ``(start, end)`` half-open stripe index range. When given, only stripes
 ///     ``start..end`` are read. Defaults to all stripes.
+/// row_range : tuple[int, int], optional
+///     ``(start, end)`` half-open range of rows, counted from the start of the file. Only
+///     the pages with these rows are decoded, so a few rows take far less time than a
+///     stripe. Not together with ``stripe_range``.
 ///
 /// Returns
 /// -------
@@ -1029,12 +1033,13 @@ fn plan_stripes(batches: &[RecordBatch], stripe_rows: Option<usize>) -> Vec<(usi
 ///     A table with one chunk per stripe. Nullable, nested, and semantic
 ///     columns are reconstructed via Protium's Arrow bridge.
 #[pyfunction]
-#[pyo3(signature = (path, columns=None, stripe_range=None))]
+#[pyo3(signature = (path, columns=None, stripe_range=None, row_range=None))]
 fn read_table(
     py: Python<'_>,
     path: &str,
     columns: Option<Vec<String>>,
     stripe_range: Option<(usize, usize)>,
+    row_range: Option<(u64, u64)>,
 ) -> PyResult<PyObject> {
     let file = File::open(path).map_err(|e| PyValueError::new_err(format!("{e}")))?;
     let reader = BufReader::new(file);
@@ -1042,7 +1047,6 @@ fn read_table(
     let mut protium_reader = ProtiumReader::new(reader, &registry).map_err(protium_err)?;
 
     let full_schema = protium_reader.schema().clone();
-    let stripe_count = protium_reader.stripe_count();
 
     // Resolve the projected column specs (preserving requested order).
     let projected: Vec<ColumnSpec> = match &columns {
@@ -1071,26 +1075,16 @@ fn read_table(
         true
     }));
 
-    // Resolve the stripe range.
-    let (start, end) = match stripe_range {
-        None => (0usize, stripe_count),
-        Some((s, e)) => {
-            if s > e || e > stripe_count {
-                return Err(PyValueError::new_err(format!(
-                    "stripe_range ({s}, {e}) out of bounds; file has {stripe_count} stripes"
-                )));
-            }
-            (s, e)
-        }
-    };
+    let batch_rows = chosen_rows(&protium_reader.stripe_row_counts(), stripe_range, row_range)
+        .map_err(PyValueError::new_err)?;
 
-    // Read each stripe as a RecordBatch over the projected columns only.
-    let mut batches: Vec<RecordBatch> = Vec::new();
-    for stripe_idx in start..end {
+    // Read the rows of each stripe as a RecordBatch over the projected columns only.
+    let mut batches: Vec<RecordBatch> = Vec::with_capacity(batch_rows.len());
+    for rows in batch_rows {
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(projected.len());
         for (spec, field) in projected.iter().zip(arrow_schema.fields()) {
             let col = protium_reader
-                .read_column_at_stripe(&spec.name, stripe_idx)
+                .read_rows(&spec.name, rows.clone())
                 .map_err(protium_err)?;
             let arr = to_arrow_array_as(col, &spec.logical_type, field.data_type())
                 .map_err(protium_err)?;
@@ -1114,6 +1108,42 @@ fn read_table(
     kwargs.set_item("schema", py_schema)?;
     let table = table_cls.call_method("from_batches", (py_batches,), Some(&kwargs))?;
     Ok(table.into())
+}
+
+/// The rows to read from each stripe that has any, counted from the start of the file.
+fn chosen_rows(
+    stripe_rows: &[u64],
+    stripe_range: Option<(usize, usize)>,
+    row_range: Option<(u64, u64)>,
+) -> Result<Vec<Range<u64>>, String> {
+    let mut end = 0;
+    let stripes = stripe_rows.iter().map(|count| {
+        end += count;
+        end - count..end
+    });
+    let mut stripes: Vec<Range<u64>> = stripes.collect();
+    match (stripe_range, row_range) {
+        (Some(_), Some(_)) => return Err("give either stripe_range or row_range".into()),
+        (Some((s, e)), None) => {
+            stripes = stripes.get(s..e).map(<[_]>::to_vec).ok_or_else(|| {
+                let count = stripe_rows.len();
+                format!("stripe_range ({s}, {e}) out of bounds; file has {count} stripes")
+            })?;
+        }
+        (None, Some((s, e))) => {
+            if s > e || e > end {
+                return Err(format!(
+                    "row_range ({s}, {e}) out of bounds; file has {end} rows"
+                ));
+            }
+            for rows in &mut stripes {
+                *rows = rows.start.max(s)..rows.end.min(e);
+            }
+            stripes.retain(|rows| rows.start < rows.end);
+        }
+        (None, None) => {}
+    }
+    Ok(stripes)
 }
 
 /// Convert a Rust Arrow schema to a pyarrow Schema object.

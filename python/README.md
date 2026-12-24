@@ -137,6 +137,9 @@ subset = pyprotium.read_table("big.protium", columns=["id", "label"])
 
 # Stripe-range read: stripes [2, 5) only.
 window = pyprotium.read_table("big.protium", stripe_range=(2, 5))
+
+# A few rows: decodes only the pages that hold them, not whole stripes.
+rows = pyprotium.read_table("big.protium", row_range=(1_000_000, 1_000_100))
 ```
 
 `read_table` returns a Table with one chunk per stripe.

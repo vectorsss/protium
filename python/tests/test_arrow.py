@@ -431,6 +431,28 @@ def test_stripe_range_out_of_bounds(tmp_path):
         pyprotium.read_table(path, stripe_range=(0, 99))
 
 
+def test_row_range(tmp_path):
+    n = 50_000
+    tab = pa.table({
+        "x": pa.array(np.arange(n, dtype=np.int64)),
+        "s": pa.array([None if i % 7 == 0 else f"row {i}" for i in range(n)]),
+    })
+    path = str(tmp_path / "rows.protium")
+    pyprotium.write_table(path, tab, stripe_rows=20_000)
+
+    for start, end in [(0, 1), (19_999, 20_001), (17_000, 45_000), (0, n), (n, n), (5, 5)]:
+        part = pyprotium.read_table(path, row_range=(start, end))
+        assert part.combine_chunks().equals(tab.slice(start, end - start).combine_chunks())
+    only_s = pyprotium.read_table(path, columns=["s"], row_range=(30_000, 30_002))
+    assert only_s.column("s").to_pylist() == tab.column("s").to_pylist()[30_000:30_002]
+
+    for bad in [(0, n + 1), (2, 1)]:
+        with pytest.raises(ValueError, match="row_range"):
+            pyprotium.read_table(path, row_range=bad)
+    with pytest.raises(ValueError, match="either"):
+        pyprotium.read_table(path, stripe_range=(0, 1), row_range=(0, 1))
+
+
 # ---------------------------------------------------------------------------
 # Encoding control: optimize=True should be no larger than optimize=False
 # ---------------------------------------------------------------------------
