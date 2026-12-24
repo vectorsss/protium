@@ -21,7 +21,9 @@
 //! call `serde_json::to_vec` on a `Schema` (couples the hash to serde_json's
 //! struct-field internal ordering).
 
-use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
 use super::error::{ProtiumError, Result};
@@ -52,24 +54,25 @@ pub fn schema_hash(schema: &Schema) -> Result<blake3::Hash> {
 pub fn canonicalize_json(input: &[u8]) -> serde_json::Result<Vec<u8>> {
     let value: Value = serde_json::from_slice(input)?;
     let canonical = canonicalize_value(value);
-    // serde_json emits object keys in BTreeMap (alphabetical) order and no
-    // insignificant whitespace by default — both required by the contract.
+    // serde_json writes no insignificant whitespace, as the contract requires.
     serde_json::to_vec(&canonical)
 }
 
-/// Recursively canonicalize a parsed `Value` in-place: NFC-normalize object
-/// keys and re-collect into a fresh `Map` so the keys are sorted.
+/// Recursively canonicalize a parsed `Value`: normalize the object keys to NFC and
+/// sort them.
 fn canonicalize_value(v: Value) -> Value {
     match v {
         Value::Object(obj) => {
-            // Re-collect into a BTreeMap-backed Map so keys end up sorted
-            // when serialized. Apply NFC to each key.
-            let mut sorted: Map<String, Value> = Map::new();
-            for (k, child) in obj {
-                let key_nfc: String = k.nfc().collect();
-                sorted.insert(key_nfc, canonicalize_value(child));
-            }
-            Value::Object(sorted)
+            // `Map` only sorts its keys if no crate in the program turns on the feature
+            // `preserve_order` of serde_json. Otherwise it keeps the order in which they
+            // are added, so they are added in the right one.
+            let mut entries: Vec<(String, Value)> = obj.into_iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            let sorted: BTreeMap<String, Value> = entries
+                .into_iter()
+                .map(|(key, value)| (key.nfc().collect(), canonicalize_value(value)))
+                .collect();
+            Value::Object(sorted.into_iter().collect())
         }
         Value::Array(arr) => Value::Array(arr.into_iter().map(canonicalize_value).collect()),
         // Numbers: serde_json::Number serializes integers as exact decimal and

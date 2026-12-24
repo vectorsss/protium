@@ -90,6 +90,8 @@ parquet = { version = "58", default-features = false, features = ["snap", "zstd"
 tempfile = "3"
 assert_cmd = "2"
 predicates = "3"
+# Another crate in a program can turn this feature on. Schema hashes must not depend on it.
+serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 

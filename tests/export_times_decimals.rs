@@ -339,10 +339,22 @@ fn nested_values_have_the_unit_and_scale_of_their_field() {
     );
     let mut json = Vec::new();
     protium::schema::json::write_json(&schema, &columns, &mut json).unwrap();
+    // The order of the keys does not matter.
+    let json: Vec<serde_json::Value> = String::from_utf8(json)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let value = serde_json::json!({
+        "at": "2024-05-01T00:00:00Z",
+        "all": ["1970-01-01T00:00:00Z", "1970-01-01T00:00:00.000001Z"],
+    });
     assert_eq!(
-        String::from_utf8(json).unwrap(),
-        "{\"v\":null}\n{\"v\":{\"all\":[\"1970-01-01T00:00:00Z\",\"1970-01-01T00:00:00.000001Z\"],\
-         \"at\":\"2024-05-01T00:00:00Z\"}}\n"
+        json,
+        [
+            serde_json::json!({ "v": null }),
+            serde_json::json!({ "v": value })
+        ]
     );
 }
 
