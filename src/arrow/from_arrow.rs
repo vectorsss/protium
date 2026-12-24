@@ -1018,13 +1018,21 @@ mod tests {
         let nested = LT::Struct {
             fields: vec![FieldSpec::new("all", all.clone(), vec![])],
         };
-        for present in [
-            vec![true, false, true, true, false],
-            vec![false, false],
-            vec![false, true],
-            vec![true, true],
-            vec![],
-        ] {
+        // Also longer than a block of 64 rows, with and without rows of both kinds in it.
+        let patterns: [fn(usize) -> bool; 5] = [
+            |row| row % 3 != 1,
+            |row| row % 5 == 4,
+            |row| (row / 70) % 2 == 0,
+            |_| false,
+            |_| true,
+        ];
+        let lengths = [0, 1, 2, 5, 8, 63, 64, 65, 300];
+        let nulls = lengths.iter().flat_map(|&n| {
+            let rows = move |pattern: fn(usize) -> bool| (0..n).map(pattern).collect();
+            patterns.map(rows)
+        });
+        for present in nulls {
+            let present: Vec<bool> = present;
             let count = present.iter().filter(|&&p| p).count();
             let column = LC::Nullable {
                 present: present.clone(),

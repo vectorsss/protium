@@ -246,12 +246,14 @@ pub(crate) fn take_rows(column: &LogicalColumn, rows: &[u32]) -> Result<LogicalC
                 position += u32::from(p);
             }
             let present = take(present, rows);
-            let of_values: Vec<u32> = rows
-                .iter()
-                .zip(&present)
-                .filter(|&(_, &p)| p)
-                .map(|(&row, _)| positions[row as usize])
-                .collect();
+            // Without branches: a null writes a position that the next value overwrites.
+            let mut of_values = vec![0; rows.len() + 1];
+            let mut next = 0;
+            for (&row, &p) in rows.iter().zip(&present) {
+                of_values[next] = positions[row as usize];
+                next += usize::from(p);
+            }
+            of_values.truncate(next);
             LC::Nullable {
                 value: Box::new(take_rows(value, &of_values)?),
                 present,

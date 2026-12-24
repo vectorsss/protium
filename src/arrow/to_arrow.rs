@@ -90,8 +90,7 @@ fn convert(column: LogicalColumn, lt: &LogicalType, rows: Option<Rows>) -> Resul
         (LC::Binary(v), LT::Binary) => slices::<[u8], BinaryType>(v, rows)?,
         (LC::Bool(v), LT::Bool) => {
             let values = spread(v, rows)?;
-            let values = BooleanBuffer::collect_bool(values.len(), |row| values[row]);
-            Arc::new(BooleanArray::new(values, nulls(rows)))
+            Arc::new(BooleanArray::new(bits(&values), nulls(rows)))
         }
         (LC::Uuid(v), LT::Uuid) => {
             let values = spread(v, rows)?;
@@ -243,29 +242,68 @@ fn spread<T: Copy + Default>(values: Vec<T>, rows: Option<Rows>) -> Result<Vec<T
     let Some(Rows { present, .. }) = rows else {
         return Ok(values);
     };
-    let mut next = 0;
-    // Without branches, because nulls are often hard to predict.
-    let value_of_row = |&present: &bool| {
-        let value = values.get(next).copied().unwrap_or_default();
-        next += usize::from(present);
-        if present { value } else { T::default() }
-    };
-    let out = present.iter().map(value_of_row).collect();
-    check_count(next, values.len())?;
+    let mut out = Vec::with_capacity(present.len());
+    for (present, values) in blocks(present, &values)? {
+        if values.len() == present.len() {
+            out.extend_from_slice(values);
+        } else if values.is_empty() {
+            out.resize(out.len() + present.len(), T::default());
+        } else {
+            let mut next = 0;
+            // Without branches, because such nulls are hard to predict.
+            out.extend(present.iter().map(|&present| {
+                let value = values.get(next).copied().unwrap_or_default();
+                next += usize::from(present);
+                if present { value } else { T::default() }
+            }));
+        }
+    }
     Ok(out)
 }
 
-fn check_count(present: usize, values: usize) -> Result<()> {
-    if present != values {
-        let message = format!("{values} values for {present} rows that are not null");
-        return Err(ProtiumError::Format(message));
+/// Cut `present` into blocks, with the `values` of each. Values and nulls often come in long
+/// runs, so that many blocks have only one of the two.
+fn blocks<'a, T>(
+    present: &'a [bool],
+    values: &'a [T],
+) -> Result<impl Iterator<Item = (&'a [bool], &'a [T])>> {
+    const BLOCK_ROWS: usize = 64;
+    let count = |rows: &[bool]| rows.iter().filter(|&&present| present).count();
+    if count(present) != values.len() {
+        return Err(ProtiumError::Format(format!(
+            "{} values for {} rows that are not null",
+            values.len(),
+            count(present)
+        )));
     }
-    Ok(())
+    let mut rest = values;
+    Ok(present.chunks(BLOCK_ROWS).map(move |rows| {
+        let (values, others) = rest.split_at(count(rows));
+        rest = others;
+        (rows, values)
+    }))
 }
 
 fn nulls(rows: Option<Rows>) -> Option<NullBuffer> {
     let present = rows.filter(|rows| rows.null)?.present;
-    Some(BooleanBuffer::collect_bool(present.len(), |row| present[row]).into())
+    Some(bits(present).into())
+}
+
+/// Eight values per byte, the first one in the lowest bit.
+fn bits(values: &[bool]) -> BooleanBuffer {
+    let byte = |values: &[bool; 8]| {
+        // The product has the lowest bit of byte `i` at bit `56 + i`.
+        let lowest_bits = u64::from_le_bytes(values.map(u8::from));
+        (lowest_bits.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+    };
+    let (eights, rest) = values.as_chunks();
+    let mut bytes: Vec<u8> = eights.iter().map(byte).collect();
+    if !rest.is_empty() {
+        let mut padded = [false; 8];
+        padded[..rest.len()].copy_from_slice(rest);
+        bytes.push(byte(&padded));
+    }
+    BooleanBuffer::new(bytes.into(), 0, values.len())
 }
 
 fn primitive<T: ArrowPrimitiveType>(
@@ -293,14 +331,26 @@ fn slices<S: Slice + ?Sized, T: ByteArrayType<Offset = i32>>(
 /// no elements.
 fn arrow_offsets(mut offsets: Vec<u32>, rows: Option<Rows>) -> Result<OffsetBuffer<i32>> {
     if let Some(Rows { present, .. }) = rows {
-        let mut row = 0;
+        let ends = offsets.get(1..).unwrap_or_default();
+        let mut end = 0;
         let mut spread = Vec::with_capacity(present.len() + 1);
-        spread.push(0);
-        spread.extend(present.iter().map(|&present| {
-            row += usize::from(present);
-            offsets.get(row).copied().unwrap_or_default()
-        }));
-        check_count(row, offsets.len().saturating_sub(1))?;
+        spread.push(end);
+        for (present, ends) in blocks(present, ends)? {
+            if ends.len() == present.len() {
+                spread.extend_from_slice(ends);
+            } else if ends.is_empty() {
+                spread.resize(spread.len() + present.len(), end);
+            } else {
+                let mut ends = ends.iter();
+                spread.extend(present.iter().map(|&present| {
+                    if present {
+                        end = ends.next().copied().unwrap_or(end);
+                    }
+                    end
+                }));
+            }
+            end = ends.last().copied().unwrap_or(end);
+        }
         offsets = spread;
     }
     let last = offsets.last().copied().unwrap_or(0);

@@ -2274,9 +2274,11 @@ fn slice_values<T: Slice + ?Sized>(
 }
 
 fn validate_dict_indices(indices: &[u32], dict_len: usize) -> Result<()> {
-    if let Some(&bad) = indices.iter().find(|&&i| (i as usize) >= dict_len) {
+    // Without an early end, so that the compiler can check many at once.
+    let largest = indices.iter().fold(0, |max, &index| max.max(index));
+    if !indices.is_empty() && largest as usize >= dict_len {
         return Err(schema_error(&format!(
-            "dict index {bad} out of range for dictionary of size {dict_len}"
+            "dict index {largest} out of range for dictionary of size {dict_len}"
         )));
     }
     Ok(())
@@ -2329,14 +2331,17 @@ fn offsets(lengths: &[u32], row_count: usize) -> Result<Vec<u32>> {
     if lengths.len() != row_count {
         return Err(wrong_number_of_lengths(lengths.len(), row_count));
     }
-    let mut offsets = Vec::with_capacity(row_count + 1);
-    let mut end = 0u32;
-    offsets.push(end);
-    for &length in lengths {
-        let next = end.checked_add(length);
-        end = next.ok_or_else(|| schema_error("the lengths of the rows are too large"))?;
-        offsets.push(end);
+    let sum: u64 = lengths.iter().map(|&length| u64::from(length)).sum();
+    if u32::try_from(sum).is_err() {
+        return Err(schema_error("the lengths of the rows are too large"));
     }
+    let mut offsets = Vec::with_capacity(row_count + 1);
+    let mut end = 0;
+    offsets.push(end);
+    offsets.extend(lengths.iter().map(|&length| {
+        end += length;
+        end
+    }));
     Ok(offsets)
 }
 

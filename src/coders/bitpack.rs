@@ -124,13 +124,7 @@ impl NonBlockCoder for BitpackFixed {
             });
         };
         let (count, rest) = read_count(bytes, self.id())?;
-        if self.data_type == DataType::U32
-            && let Some(values) = unpack_whole_bytes(rest, count, self.width)
-        {
-            return Ok(ColumnData::U32(values));
-        }
-        let unpacked = unpack(rest, count, self.width, self.id())?;
-        from_u64_vec(self.data_type, unpacked, self.id())
+        unpack_as(self.data_type, rest, count, self.width, self.id())
     }
 }
 
@@ -210,8 +204,7 @@ impl BlockCoder for BitpackAuto {
                 reason: format!("width {width} exceeds max {MAX_WIDTH}"),
             });
         }
-        let unpacked = unpack(&rest[1..], count, width, self.id())?;
-        from_u64_vec(self.data_type, unpacked, self.id())
+        unpack_as(self.data_type, &rest[1..], count, width, self.id())
     }
 }
 
@@ -263,33 +256,46 @@ fn to_u64_vec(dt: DataType, input: &ColumnData, coder_id: &'static str) -> Resul
     })
 }
 
-fn from_u64_vec(dt: DataType, xs: Vec<u64>, coder_id: &'static str) -> Result<ColumnData> {
-    fn to<T>(xs: Vec<u64>, coder_id: &'static str, tname: &'static str) -> Result<Vec<T>>
-    where
-        T: TryFrom<u64>,
-    {
-        let mut out = Vec::with_capacity(xs.len());
-        for v in xs {
-            out.push(T::try_from(v).map_err(|_| ProtiumError::Corrupted {
-                coder: coder_id.into(),
-                reason: format!("value {v} overflows {tname}"),
-            })?);
-        }
-        Ok(out)
-    }
-    Ok(match dt {
-        DataType::I8 => ColumnData::I8(to::<i8>(xs, coder_id, "i8")?),
-        DataType::I16 => ColumnData::I16(to::<i16>(xs, coder_id, "i16")?),
-        DataType::I32 => ColumnData::I32(to::<i32>(xs, coder_id, "i32")?),
-        DataType::I64 => ColumnData::I64(to::<i64>(xs, coder_id, "i64")?),
-        DataType::U8 => ColumnData::U8(to::<u8>(xs, coder_id, "u8")?),
-        DataType::U16 => ColumnData::U16(to::<u16>(xs, coder_id, "u16")?),
-        DataType::U32 => ColumnData::U32(to::<u32>(xs, coder_id, "u32")?),
-        DataType::U64 => ColumnData::U64(xs),
+/// An integer type that packed values can have.
+trait Packed: Copy + Default {
+    /// The largest value.
+    const MAX: u64;
+    /// `value` must not be above [`Self::MAX`].
+    fn from_bits(value: u64) -> Self;
+}
+
+macro_rules! impl_packed {
+    ($($type:ty),*) => {
+        $(impl Packed for $type {
+            const MAX: u64 = <$type>::MAX as u64;
+            fn from_bits(value: u64) -> Self {
+                value as Self
+            }
+        })*
+    };
+}
+impl_packed!(i8, i16, i32, i64, u8, u16, u32, u64);
+
+fn unpack_as(
+    data_type: DataType,
+    bytes: &[u8],
+    count: usize,
+    width: u32,
+    coder: &'static str,
+) -> Result<ColumnData> {
+    Ok(match data_type {
+        DataType::I8 => ColumnData::I8(unpack(bytes, count, width, coder)?),
+        DataType::I16 => ColumnData::I16(unpack(bytes, count, width, coder)?),
+        DataType::I32 => ColumnData::I32(unpack(bytes, count, width, coder)?),
+        DataType::I64 => ColumnData::I64(unpack(bytes, count, width, coder)?),
+        DataType::U8 => ColumnData::U8(unpack(bytes, count, width, coder)?),
+        DataType::U16 => ColumnData::U16(unpack(bytes, count, width, coder)?),
+        DataType::U32 => ColumnData::U32(unpack(bytes, count, width, coder)?),
+        DataType::U64 => ColumnData::U64(unpack(bytes, count, width, coder)?),
         _ => {
             return Err(ProtiumError::RuntimeType {
-                coder: coder_id.into(),
-                expected: dt,
+                coder: coder.into(),
+                expected: data_type,
             });
         }
     })
@@ -330,62 +336,64 @@ fn read_count<'a>(bytes: &'a [u8], coder_id: &'static str) -> Result<(usize, &'a
     Ok((count, &bytes[8..]))
 }
 
-/// [`unpack`] for values of one to four whole bytes, which is several times faster.
-/// `None` for other widths and if there are too few bytes.
-fn unpack_whole_bytes(bytes: &[u8], count: usize, width: u32) -> Option<Vec<u32>> {
-    fn read<const N: usize>(bytes: &[u8], count: usize) -> Option<Vec<u32>> {
-        let bytes = bytes.get(..count.checked_mul(N)?)?;
-        let (values, _) = bytes.as_chunks::<N>();
-        let widen = |value: &[u8; N]| {
-            let mut wide = [0; 4];
-            wide[..N].copy_from_slice(value);
-            u32::from_le_bytes(wide)
-        };
-        Some(values.iter().map(widen).collect())
-    }
-    match width {
-        8 => read::<1>(bytes, count),
-        16 => read::<2>(bytes, count),
-        24 => read::<3>(bytes, count),
-        32 => read::<4>(bytes, count),
-        _ => None,
-    }
-}
-
-fn unpack(bytes: &[u8], count: usize, width: u32, coder_id: &'static str) -> Result<Vec<u64>> {
+fn unpack<T: Packed>(
+    bytes: &[u8],
+    count: usize,
+    width: u32,
+    coder: &'static str,
+) -> Result<Vec<T>> {
     if width == 0 && count <= MAX_RUN {
-        return Ok(vec![0; count]);
+        return Ok(vec![T::default(); count]);
     }
     // In `u128`, because a damaged count can be anything.
     let needed = (count as u128 * u128::from(width)).div_ceil(8);
     if width == 0 || needed > bytes.len() as u128 {
         return Err(ProtiumError::Corrupted {
-            coder: coder_id.into(),
+            coder: coder.into(),
             reason: format!(
                 "{} packed bytes are too few for {count} values of {width} bits",
                 bytes.len()
             ),
         });
     }
-    let needed = needed as usize;
+    let bytes = &bytes[..needed as usize];
     let mask = u64::MAX >> (u64::BITS - width);
-    let mut words = bytes[..needed].chunks(8);
-    let mut pending = 0u128;
-    let mut bits = 0; // in `pending`
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        if bits < width {
-            let mut word = [0; 8];
-            if let Some(chunk) = words.next() {
-                word[..chunk.len()].copy_from_slice(chunk);
+    let width = width as usize;
+    // Eight values fill `width` bytes. One value is in up to nine bytes.
+    let mut out = Vec::with_capacity(count.next_multiple_of(8));
+    let mut all_bits = 0;
+    for start in (0..bytes.len()).step_by(width) {
+        const WINDOW: usize = 72;
+        let mut padded = [0; WINDOW];
+        let window: &[u8; WINDOW] = match bytes[start..].first_chunk() {
+            Some(window) => window,
+            None => {
+                let rest = &bytes[start..];
+                padded[..rest.len()].copy_from_slice(rest);
+                &padded
             }
-            pending |= u128::from(u64::from_le_bytes(word)) << bits;
-            bits += u64::BITS;
-        }
-        out.push(pending as u64 & mask);
-        pending >>= width;
-        bits -= width;
+        };
+        let values: [u64; 8] = std::array::from_fn(|i| {
+            let (byte, bit) = (i * width / 8, i * width % 8);
+            let mut word = [0; 8];
+            word.copy_from_slice(&window[byte..byte + 8]);
+            let mut value = u64::from_le_bytes(word) >> bit;
+            if bit + width > 64 {
+                value |= u64::from(window[byte + 8]) << (64 - bit);
+            }
+            value & mask
+        });
+        all_bits = values.iter().fold(all_bits, |all, value| all | value);
+        out.extend(values.map(T::from_bits));
     }
+    // `MAX` has all the bits that a value can have.
+    if all_bits > T::MAX {
+        return Err(ProtiumError::Corrupted {
+            coder: coder.into(),
+            reason: format!("a value of {width} bits is above {}", T::MAX),
+        });
+    }
+    out.truncate(count);
     Ok(out)
 }
 
@@ -394,21 +402,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn whole_bytes_unpack_like_bits() {
-        let numbers: Vec<u64> = (0..100u64).map(|x| x * 0x9E37_79B9 % 251).collect();
-        for width in [8, 16, 24, 32] {
-            let numbers: Vec<u64> = numbers.iter().map(|x| x << (width - 8)).collect();
-            let mut packed = Vec::new();
-            pack_into(&numbers, width, &mut packed);
-            let slow = unpack(&packed, 100, width, "test").unwrap();
-            let fast = unpack_whole_bytes(&packed, 100, width).unwrap();
-            assert_eq!(slow, numbers);
-            assert!(fast.iter().map(|&x| u64::from(x)).eq(numbers));
-            assert!(unpack_whole_bytes(&packed, 101, width).is_none());
+    fn every_width_comes_back() {
+        for width in 1..=64 {
+            for count in [1, 7, 8, 9, 63, 64, 65, 200] {
+                let mask = u64::MAX >> (64 - width);
+                let mut values: Vec<u64> = (1..=count)
+                    .map(|i: u64| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) & mask)
+                    .collect();
+                values[0] = mask;
+                let mut packed = Vec::new();
+                pack_into(&values, width, &mut packed);
+                assert_eq!(packed.len(), packed_byte_len(values.len(), width));
+                let unpacked: Vec<u64> = unpack(&packed, values.len(), width, "test").unwrap();
+                assert_eq!(unpacked, values, "{width} bits");
+                // Bytes behind the values do not matter.
+                packed.extend([0xff; 80]);
+                let unpacked: Vec<u64> = unpack(&packed, values.len(), width, "test").unwrap();
+                assert_eq!(unpacked, values, "{width} bits");
+                let fits = unpack::<i16>(&packed, values.len(), width, "test").is_ok();
+                assert_eq!(fits, width <= 15);
+            }
         }
-        assert!(unpack_whole_bytes(&[0; 8], 2, 12).is_none());
-        assert!(unpack_whole_bytes(&[0; 8], usize::MAX, 16).is_none());
     }
+
     #[test]
     fn wrong_counts_are_errors() {
         let coder = BitpackAuto::new(DataType::U64).unwrap();

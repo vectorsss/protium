@@ -101,21 +101,28 @@ impl NonBlockCoder for Leb128 {
                 expected: DataType::Bytes,
             });
         };
-        let raw = read_all_leb128(bytes, self.id())?;
-        match self.data_type {
-            DataType::I8 => to_signed_vec::<i8>(&raw, self.id()).map(ColumnData::I8),
-            DataType::I16 => to_signed_vec::<i16>(&raw, self.id()).map(ColumnData::I16),
-            DataType::I32 => to_signed_vec::<i32>(&raw, self.id()).map(ColumnData::I32),
-            DataType::I64 => to_signed_vec::<i64>(&raw, self.id()).map(ColumnData::I64),
-            DataType::U8 => to_unsigned_vec::<u8>(&raw, self.id()).map(ColumnData::U8),
-            DataType::U16 => to_unsigned_vec::<u16>(&raw, self.id()).map(ColumnData::U16),
-            DataType::U32 => to_unsigned_vec::<u32>(&raw, self.id()).map(ColumnData::U32),
-            DataType::U64 => Ok(ColumnData::U64(raw)),
-            _ => Err(ProtiumError::RuntimeType {
-                coder: self.id().into(),
-                expected: self.data_type,
-            }),
+        fn unsigned<T: TryFrom<u64>>(value: u64) -> Option<T> {
+            value.try_into().ok()
         }
+        fn signed<T: TryFrom<i64>>(value: u64) -> Option<T> {
+            zigzag_dec(value).try_into().ok()
+        }
+        Ok(match self.data_type {
+            DataType::I8 => ColumnData::I8(read_all(bytes, signed)?),
+            DataType::I16 => ColumnData::I16(read_all(bytes, signed)?),
+            DataType::I32 => ColumnData::I32(read_all(bytes, signed)?),
+            DataType::I64 => ColumnData::I64(read_all(bytes, signed)?),
+            DataType::U8 => ColumnData::U8(read_all(bytes, unsigned)?),
+            DataType::U16 => ColumnData::U16(read_all(bytes, unsigned)?),
+            DataType::U32 => ColumnData::U32(read_all(bytes, unsigned)?),
+            DataType::U64 => ColumnData::U64(read_all(bytes, unsigned)?),
+            _ => {
+                return Err(ProtiumError::RuntimeType {
+                    coder: self.id().into(),
+                    expected: self.data_type,
+                });
+            }
+        })
     }
 }
 
@@ -141,82 +148,32 @@ fn write_leb128(out: &mut Vec<u8>, mut u: u64) {
     }
 }
 
-fn read_all_leb128(bytes: &[u8], coder_id: &'static str) -> Result<Vec<u64>> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let mut result: u64 = 0;
-        let mut shift: u32 = 0;
-        loop {
-            if i >= bytes.len() {
-                return Err(ProtiumError::Corrupted {
-                    coder: coder_id.into(),
-                    reason: "unterminated leb128 sequence".into(),
-                });
-            }
-            let b = bytes[i];
-            i += 1;
-            result |= ((b & 0x7f) as u64) << shift;
-            if b & 0x80 == 0 {
-                break;
-            }
-            shift += 7;
+/// Read all values, and convert them with `convert`, which returns `None` for values that do
+/// not fit into the type.
+fn read_all<T>(bytes: &[u8], convert: impl Fn(u64) -> Option<T>) -> Result<Vec<T>> {
+    let corrupted = |reason: &str| ProtiumError::Corrupted {
+        coder: "leb128".into(),
+        reason: reason.into(),
+    };
+    // Every value ends with a byte below 0x80.
+    let count = bytes.iter().filter(|&&byte| byte < 0x80).count();
+    let mut out = Vec::with_capacity(count);
+    let mut rest = bytes.iter();
+    while let Some(&first) = rest.next() {
+        let mut value = u64::from(first & 0x7f);
+        let mut byte = first;
+        let mut shift = 7;
+        while byte >= 0x80 {
             if shift >= 64 {
-                return Err(ProtiumError::Corrupted {
-                    coder: coder_id.into(),
-                    reason: "leb128 value exceeds 64 bits".into(),
-                });
+                return Err(corrupted("a value exceeds 64 bits"));
             }
+            byte = *rest
+                .next()
+                .ok_or_else(|| corrupted("the last value has no end"))?;
+            value |= u64::from(byte & 0x7f) << shift;
+            shift += 7;
         }
-        out.push(result);
-    }
-    Ok(out)
-}
-
-trait FromI64Checked: Sized {
-    fn try_from_i64(v: i64) -> Option<Self>;
-}
-
-trait FromU64Checked: Sized {
-    fn try_from_u64(v: u64) -> Option<Self>;
-}
-
-macro_rules! impl_from_i64 {
-    ($($t:ty),*) => {
-        $(impl FromI64Checked for $t {
-            fn try_from_i64(v: i64) -> Option<Self> { <$t>::try_from(v).ok() }
-        })*
-    };
-}
-macro_rules! impl_from_u64 {
-    ($($t:ty),*) => {
-        $(impl FromU64Checked for $t {
-            fn try_from_u64(v: u64) -> Option<Self> { <$t>::try_from(v).ok() }
-        })*
-    };
-}
-impl_from_i64!(i8, i16, i32, i64);
-impl_from_u64!(u8, u16, u32);
-
-fn to_signed_vec<T: FromI64Checked>(raw: &[u64], coder_id: &'static str) -> Result<Vec<T>> {
-    let mut out = Vec::with_capacity(raw.len());
-    for &u in raw {
-        let v = zigzag_dec(u);
-        out.push(T::try_from_i64(v).ok_or_else(|| ProtiumError::Corrupted {
-            coder: coder_id.into(),
-            reason: format!("value {v} out of range for target type"),
-        })?);
-    }
-    Ok(out)
-}
-
-fn to_unsigned_vec<T: FromU64Checked>(raw: &[u64], coder_id: &'static str) -> Result<Vec<T>> {
-    let mut out = Vec::with_capacity(raw.len());
-    for &u in raw {
-        out.push(T::try_from_u64(u).ok_or_else(|| ProtiumError::Corrupted {
-            coder: coder_id.into(),
-            reason: format!("value {u} out of range for target type"),
-        })?);
+        out.push(convert(value).ok_or_else(|| corrupted("a value is out of range for its type"))?);
     }
     Ok(out)
 }
