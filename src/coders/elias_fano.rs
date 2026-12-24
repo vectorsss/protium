@@ -214,6 +214,13 @@ fn ef_decode(src: &[u8]) -> Result<Vec<u64>> {
         return Ok(Vec::new());
     }
     let (high_bytes, low_bytes) = body.split_at(high_len);
+    // Every value has a bit of its own.
+    if n > high_len as u64 * 8 {
+        return Err(ProtiumError::Corrupted {
+            coder: "elias_fano".into(),
+            reason: format!("{high_len} bytes are too few for {n} values"),
+        });
+    }
 
     let mut high_rd = BitReader::new(high_bytes);
     let mut low_rd = BitReader::new(low_bytes);
@@ -244,4 +251,17 @@ fn ef_decode(src: &[u8]) -> Result<Vec<u64>> {
         out.push((cur_high << l) | low);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrong_counts_are_errors() {
+        let mut block = ef_encode(&[1, 5, 9]).unwrap();
+        assert_eq!(ef_decode(&block).unwrap(), [1, 5, 9]);
+        block[6] = 1;
+        assert!(ef_decode(&block).is_err());
+    }
 }

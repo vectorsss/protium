@@ -70,3 +70,8 @@ pub(crate) fn delta_decode<T: WrappingArith>(xs: &[T]) -> Vec<T> {
     }
     out
 }
+
+/// The most values that a coder may store without spending any bits on them, such as a
+/// long run of one value. Without a limit, a few damaged bytes could ask for more memory
+/// than there is.
+pub(super) const MAX_RUN: usize = 1 << 24;

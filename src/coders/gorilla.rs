@@ -308,12 +308,31 @@ fn read_count<'a>(bytes: &'a [u8], coder_id: &'static str) -> Result<(usize, &'a
         coder: coder_id.into(),
         reason: "header read failed".into(),
     })?) as usize;
-    Ok((count, &bytes[8..]))
+    let rest = &bytes[8..];
+    // Every value takes at least one bit.
+    if count > rest.len().saturating_mul(8) {
+        return Err(truncated(coder_id));
+    }
+    Ok((count, rest))
 }
 
 fn truncated(coder_id: &'static str) -> ProtiumError {
     ProtiumError::Corrupted {
         coder: coder_id.into(),
         reason: "bitstream truncated".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrong_counts_are_errors() {
+        let mut block = encode_f64(&[1.0, 1.0, 1.5]);
+        assert_eq!(decode_f64(&block).unwrap(), [1.0, 1.0, 1.5]);
+        block[6] = 1;
+        assert!(decode_f64(&block).is_err());
+        assert!(decode_f32(&block).is_err());
     }
 }

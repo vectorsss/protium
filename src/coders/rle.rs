@@ -1,4 +1,4 @@
-use crate::coders::numeric::WrappingArith;
+use crate::coders::numeric::{MAX_RUN, WrappingArith};
 use crate::core::coder::{Coder, CoderKind, ColumnData, DataType, NonBlockCoder};
 use crate::core::error::{ProtiumError, Result};
 
@@ -70,7 +70,7 @@ impl_count_like!(
 );
 
 fn encode<T: CountLike>(xs: &[T], _coder_id: &'static str) -> Result<Vec<T>> {
-    let max_run = T::max_positive_run().max(1);
+    let max_run = T::max_positive_run().min(MAX_RUN);
     let mut out = Vec::with_capacity(xs.len());
     let mut i = 0usize;
     while i < xs.len() {
@@ -85,8 +85,8 @@ fn encode<T: CountLike>(xs: &[T], _coder_id: &'static str) -> Result<Vec<T>> {
         // split — consecutive pairs with the same value simply concatenate.
         let mut remaining = count;
         while remaining > max_run {
-            // max_run == T::max_positive_run() which is defined as the largest
-            // value T can hold, so from_usize_checked cannot return None here.
+            // max_run is at most the largest value that T can hold, so
+            // from_usize_checked cannot return None here.
             let chunk =
                 T::from_usize_checked(max_run).ok_or_else(|| ProtiumError::CoderFailed {
                     coder: _coder_id.into(),
@@ -126,13 +126,12 @@ fn decode<T: CountLike>(xs: &[T], coder_id: &'static str) -> Result<Vec<T>> {
         }
         let run = count
             .to_usize_checked()
+            .filter(|&run| run <= MAX_RUN)
             .ok_or_else(|| ProtiumError::Corrupted {
                 coder: coder_id.into(),
-                reason: "run length does not fit in usize".into(),
+                reason: format!("a run of more than {MAX_RUN} values"),
             })?;
-        for _ in 0..run {
-            out.push(value);
-        }
+        out.extend(std::iter::repeat_n(value, run));
     }
     Ok(out)
 }
@@ -174,5 +173,19 @@ impl NonBlockCoder for Rle {
                 });
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_runs_are_split() {
+        let xs = vec![7u64; 2 * MAX_RUN + 5];
+        let runs = encode(&xs, "test").unwrap();
+        assert_eq!(runs, [7, MAX_RUN as u64, 7, MAX_RUN as u64, 7, 5]);
+        assert!(decode(&runs, "test").unwrap() == xs);
+        assert!(decode(&[7u64, 1 << 60], "test").is_err());
     }
 }

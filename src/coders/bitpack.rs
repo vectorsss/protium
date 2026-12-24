@@ -16,6 +16,8 @@ use crate::core::coder::{
 };
 use crate::core::error::{ProtiumError, Result};
 
+use super::numeric::MAX_RUN;
+
 const MAX_WIDTH: u32 = 64;
 
 /// Fixed-width bit-packing. Width is declared in the schema and every value
@@ -104,6 +106,12 @@ impl NonBlockCoder for BitpackFixed {
                 });
             }
         }
+        if self.width == 0 && values.len() > MAX_RUN {
+            return Err(ProtiumError::CoderFailed {
+                coder: self.id().into(),
+                reason: format!("more than {MAX_RUN} values with a width of 0 bits"),
+            });
+        }
         let mut out = Vec::with_capacity(8 + packed_byte_len(values.len(), self.width));
         out.extend_from_slice(&(values.len() as u64).to_le_bytes());
         pack_into(&values, self.width, &mut out);
@@ -172,10 +180,9 @@ impl BlockCoder for BitpackAuto {
     fn encode_block(&self, input: &ColumnData) -> Result<ColumnData> {
         let values = to_u64_vec(self.data_type, input, self.id())?;
         let max = values.iter().copied().max().unwrap_or(0);
-        let width = if max == 0 {
-            0
-        } else {
-            u64::BITS - max.leading_zeros()
+        let width = match max {
+            0 if values.len() > MAX_RUN => 1,
+            _ => u64::BITS - max.leading_zeros(),
         };
         let mut out = Vec::with_capacity(9 + packed_byte_len(values.len(), width));
         out.extend_from_slice(&(values.len() as u64).to_le_bytes());
@@ -348,16 +355,21 @@ fn unpack_whole_bytes(bytes: &[u8], count: usize, width: u32) -> Option<Vec<u32>
 }
 
 fn unpack(bytes: &[u8], count: usize, width: u32, coder_id: &'static str) -> Result<Vec<u64>> {
-    if width == 0 {
+    if width == 0 && count <= MAX_RUN {
         return Ok(vec![0; count]);
     }
-    let needed = packed_byte_len(count, width);
-    if bytes.len() < needed {
+    // In `u128`, because a damaged count can be anything.
+    let needed = (count as u128 * u128::from(width)).div_ceil(8);
+    if width == 0 || needed > bytes.len() as u128 {
         return Err(ProtiumError::Corrupted {
             coder: coder_id.into(),
-            reason: format!("expected {needed} packed bytes, got {}", bytes.len()),
+            reason: format!(
+                "{} packed bytes are too few for {count} values of {width} bits",
+                bytes.len()
+            ),
         });
     }
+    let needed = needed as usize;
     let mask = u64::MAX >> (u64::BITS - width);
     let mut words = bytes[..needed].chunks(8);
     let mut pending = 0u128;
@@ -398,5 +410,27 @@ mod tests {
         }
         assert!(unpack_whole_bytes(&[0; 8], 2, 12).is_none());
         assert!(unpack_whole_bytes(&[0; 8], usize::MAX, 16).is_none());
+    }
+    #[test]
+    fn wrong_counts_are_errors() {
+        let coder = BitpackAuto::new(DataType::U64).unwrap();
+        for width in [0, 1, 17, 64] {
+            for count in [1 << 25, 1 << 58, u64::MAX] {
+                let mut block = count.to_le_bytes().to_vec();
+                block.push(width);
+                block.extend([0; 100]);
+                assert!(coder.decode_block(&ColumnData::Bytes(block)).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn many_zeros_come_back() {
+        let coder = BitpackAuto::new(DataType::U8).unwrap();
+        for len in [MAX_RUN, MAX_RUN + 1] {
+            let zeros = ColumnData::U8(vec![0; len]);
+            let block = coder.encode_block(&zeros).unwrap();
+            assert!(coder.decode_block(&block).unwrap() == zeros);
+        }
     }
 }
