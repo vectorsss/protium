@@ -21,11 +21,11 @@ pub struct GorillaXor {
 impl GorillaXor {
     /// Create a new Gorilla XOR coder for `F32` or `F64` data.
     pub fn new(data_type: DataType) -> Result<Self> {
-        if !data_type.is_float() {
+        if !matches!(data_type, DataType::F32 | DataType::F64) {
             return Err(ProtiumError::InvalidParam {
                 coder: "gorilla".into(),
                 param: "<input_type>".into(),
-                reason: format!("gorilla only supports float types, got {data_type:?}"),
+                reason: format!("gorilla supports F32 / F64 only, got {data_type:?}"),
             });
         }
         Ok(Self { data_type })
