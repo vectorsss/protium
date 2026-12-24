@@ -1,20 +1,25 @@
 //! Writing `.protium` files.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{Seek, SeekFrom, Write};
+use std::sync::Arc;
 
 use super::footer::{
-    GroupLocation, LeafEntry, LeafLocation, StripeIndex, write_schema, write_tail,
+    ColumnEntry, GroupLocation, LeafEntry, LeafParts, StripeIndex, write_schema, write_tail,
 };
-use super::{FLAG_COLUMN_GROUPS, FLAG_EXTERNAL_SCHEMA, FLAGS_AT, HEADER_LEN, file_header};
-use crate::core::coder::{ColumnData, DataType};
+use super::parts::StoredLeaves;
+use super::{
+    FLAG_COLUMN_GROUPS, FLAG_EXTERNAL_SCHEMA, FLAGS_AT, HEADER_LEN, file_header, in_column,
+};
+use crate::core::coder::DataType;
 use crate::core::error::{ProtiumError, Result};
 use crate::core::footer_stats::{
     ContainmentFilter, PhysicalColumnStats, compute_filters_for_logical_column,
     compute_stats_for_logical_column, equality_leaf,
 };
+use crate::core::pages::{EncodedColumn, EncodedLeaf, PAGE_ROWS, encode_column};
 use crate::core::parallel;
 use crate::core::pipeline::Pipeline;
 use crate::core::registry::{CoderRegistry, CoderSpec};
@@ -72,7 +77,7 @@ pub struct ProtiumWriter<W: Write + Seek> {
     pipelines: Vec<Vec<Pipeline>>,
     column_index: HashMap<String, usize>,
     body_start: u64,
-    current_written: Vec<Option<Vec<LeafEntry>>>,
+    current_written: Vec<Option<ColumnEntry>>,
     current_row_count: Option<usize>,
     stripes: Vec<StripeIndex>,
     stored: StoredLeaves,
@@ -93,6 +98,8 @@ pub struct ProtiumWriter<W: Write + Seek> {
     bloom_columns: Vec<bool>,
     /// How many threads [`ProtiumWriter::write_columns`] may use.
     threads: usize,
+    /// See [`ProtiumWriter::with_page_rows`].
+    page_rows: usize,
     groups: Vec<ColumnGroup>,
     /// The locations of the groups in the current stripe.
     current_groups: Vec<GroupLocation>,
@@ -118,31 +125,31 @@ struct CompleteGroup {
 struct GroupTable {
     distinct: u64,
     /// One entry per column.
-    columns: Vec<Vec<EncodedLeaf>>,
+    columns: Vec<EncodedColumn>,
     encoding: Vec<CoderSpec>,
-    row_numbers: Vec<u8>,
+    row_numbers: EncodedLeaf,
 }
 
 /// A part of a [`GroupTable`] to encode.
 enum TableJob<'a> {
     Column(ColumnEncoder<'a>, &'a LogicalColumn, &'a DistinctRows),
-    RowNumbers(&'a DistinctRows),
+    RowNumbers(&'a DistinctRows, usize),
 }
 
 enum TablePart {
-    Column(Vec<EncodedLeaf>),
-    RowNumbers(Vec<CoderSpec>, Vec<u8>),
+    Column(EncodedColumn),
+    RowNumbers(Vec<CoderSpec>, EncodedLeaf),
 }
 
 impl TableJob<'_> {
     fn run(self) -> Result<TablePart> {
         Ok(match self {
             Self::Column(encoder, data, rows) => {
-                TablePart::Column(encoder.encode_leaves(take_rows(data, &rows.first)?)?)
+                TablePart::Column(encoder.encode_values(take_rows(data, &rows.first)?)?)
             }
-            Self::RowNumbers(rows) => {
-                let (encoding, ids) = encode_row_numbers(rows, 1)?;
-                TablePart::RowNumbers(encoding, ids)
+            Self::RowNumbers(rows, page_rows) => {
+                let (encoding, numbers) = encode_row_numbers(rows, page_rows, 1)?;
+                TablePart::RowNumbers(encoding, numbers)
             }
         })
     }
@@ -155,70 +162,18 @@ struct ColumnEncoder<'a> {
     stats: bool,
     filters: bool,
     bloom: bool,
+    page_rows: usize,
 }
 
 /// What [`ProtiumWriter::write_columns`] prepares on its threads.
 enum Prepared {
-    Encoded(Vec<EncodedLeaf>),
+    Encoded(EncodedColumn, ColumnSummary),
     /// Encoded when the group is complete.
     ForGroup(LogicalColumn),
 }
 
-/// One physical column, ready to be written.
-struct EncodedLeaf {
-    bytes: Vec<u8>,
-    hash: blake3::Hash,
-    /// The offset is set when the bytes are written.
-    entry: LeafEntry,
-}
-
-/// Where the encoded leaves of a file are, by the hash of their bytes.
-///
-/// Equal leaves are stored once and share the offset. This is common: columns that
-/// are measured together are null in the same rows, so their null flags are equal,
-/// and a column that never changes is the same in every stripe.
-#[derive(Default)]
-pub(super) struct StoredLeaves(HashMap<blake3::Hash, u64>);
-
-impl StoredLeaves {
-    /// How many bytes writing `leaves` would add to the file.
-    fn added_bytes<'a>(&self, leaves: impl Iterator<Item = &'a EncodedLeaf>) -> u64 {
-        let mut new = HashSet::new();
-        leaves
-            .filter(|leaf| !self.0.contains_key(&leaf.hash) && new.insert(leaf.hash))
-            .map(|leaf| leaf.bytes.len() as u64)
-            .sum()
-    }
-
-    /// Write `bytes` unless the file has them already. Returns their offset from the
-    /// start of the body.
-    pub(super) fn write<W: Write + Seek>(
-        &mut self,
-        dst: &mut W,
-        body_start: u64,
-        bytes: &[u8],
-        hash: blake3::Hash,
-    ) -> Result<u64> {
-        if let Some(&offset) = self.0.get(&hash) {
-            return Ok(offset);
-        }
-        let offset = dst.stream_position()? - body_start;
-        dst.write_all(bytes)?;
-        self.0.insert(hash, offset);
-        Ok(offset)
-    }
-}
-
 impl ColumnEncoder<'_> {
-    fn encode(&self, data: LogicalColumn) -> Result<Vec<EncodedLeaf>> {
-        let summary = self.summarize(&data);
-        let mut leaves = self.encode_leaves(data)?;
-        summary.attach(&mut leaves);
-        Ok(leaves)
-    }
-
-    /// Compute the statistics and filters. They need the typed values, so this comes
-    /// before the column is decomposed.
+    /// Compute the statistics and filters.
     fn summarize(&self, data: &LogicalColumn) -> ColumnSummary {
         let logical_type = &self.spec.logical_type;
         ColumnSummary {
@@ -231,46 +186,10 @@ impl ColumnEncoder<'_> {
         }
     }
 
-    /// Encode the values only, without statistics and filters.
-    fn encode_leaves(&self, data: LogicalColumn) -> Result<Vec<EncodedLeaf>> {
-        let error = |reason: String| ProtiumError::Schema {
-            column: self.spec.name.clone(),
-            reason,
-        };
-        let parts = data
-            .decompose(&self.spec.logical_type)
-            .map_err(|e| match e {
-                ProtiumError::Schema { reason, .. } => error(reason),
-                other => other,
-            })?;
-        if parts.len() != self.pipelines.len() {
-            return Err(error(format!(
-                "decomposed to {} physical parts but schema has {} pipelines",
-                parts.len(),
-                self.pipelines.len()
-            )));
-        }
-
-        let mut leaves = Vec::with_capacity(parts.len());
-        for (part, pipeline) in parts.into_iter().zip(self.pipelines) {
-            let encoded = pipeline.encode(part).map_err(|e| error(e.to_string()))?;
-            let ColumnData::Bytes(bytes) = encoded else {
-                unreachable!("pipeline output type validated as Bytes in new()");
-            };
-            leaves.push(EncodedLeaf {
-                entry: LeafEntry {
-                    location: LeafLocation {
-                        offset: 0,
-                        length: bytes.len() as u64,
-                        crc32c: crc32c::crc32c(&bytes),
-                    },
-                    ..LeafEntry::default()
-                },
-                hash: blake3::hash(&bytes),
-                bytes,
-            });
-        }
-        Ok(leaves)
+    fn encode_values(&self, data: LogicalColumn) -> Result<EncodedColumn> {
+        let logical_type = &self.spec.logical_type;
+        encode_column(data, logical_type, self.pipelines, self.page_rows)
+            .map_err(|e| in_column(&self.spec.name, e))
     }
 }
 
@@ -281,12 +200,18 @@ struct ColumnSummary {
 }
 
 impl ColumnSummary {
-    fn attach(self, leaves: &mut [EncodedLeaf]) {
-        for (leaf, stats) in leaves.iter_mut().zip(self.stats.into_iter().flatten()) {
-            leaf.entry.stats = stats;
-        }
-        for (leaf, filter) in leaves.iter_mut().zip(self.filters.into_iter().flatten()) {
-            leaf.entry.filter = filter;
+    /// The entry of a column in the footer.
+    fn entry(self, pages: usize, leaves: Vec<Arc<LeafParts>>) -> ColumnEntry {
+        let mut stats = self.stats.into_iter().flatten();
+        let mut filters = self.filters.into_iter().flatten();
+        let leaves = leaves.into_iter().map(|parts| LeafEntry {
+            parts,
+            stats: stats.next().unwrap_or_default(),
+            filter: filters.next().flatten(),
+        });
+        ColumnEntry {
+            pages,
+            leaves: leaves.collect(),
         }
     }
 }
@@ -420,6 +345,7 @@ impl<W: Write + Seek> ProtiumWriter<W> {
             filters_enabled: true,
             bloom_columns: vec![false; n],
             threads: parallel::default_threads(),
+            page_rows: PAGE_ROWS,
             groups,
             current_groups: Vec::new(),
         })
@@ -508,6 +434,21 @@ impl<W: Write + Seek> ProtiumWriter<W> {
         self
     }
 
+    /// Set the number of rows per page. The default is 16,384.
+    ///
+    /// Pages are the smallest part of a column that can be read, for example by
+    /// [`read_rows`](crate::ProtiumReader::read_rows). Smaller pages make reading a few
+    /// rows faster and the file a bit larger. A stripe with fewer rows has one page.
+    ///
+    /// Must be called before the first [`write_column`] call. All stripes of a file have
+    /// pages of one size.
+    ///
+    /// [`write_column`]: ProtiumWriter::write_column
+    pub fn with_page_rows(mut self, rows: usize) -> Self {
+        self.page_rows = rows.max(1);
+        self
+    }
+
     /// Encode one logical column and write it to the current stripe.
     ///
     /// Each column must be written exactly once per stripe. Call
@@ -525,8 +466,10 @@ impl<W: Write + Seek> ProtiumWriter<W> {
                 None => Ok(()),
             };
         }
-        let encoded = self.column_encoder(idx).encode(data)?;
-        self.append_column(idx, encoded)
+        let encoder = self.column_encoder(idx);
+        let summary = encoder.summarize(&data);
+        let encoded = encoder.encode_values(data)?;
+        self.append_column(idx, encoded, summary)
     }
 
     /// Encode several columns of the current stripe on several threads and write them
@@ -573,10 +516,15 @@ impl<W: Write + Seek> ProtiumWriter<W> {
         }
         let encode = |(encoder, data): (Option<ColumnEncoder<'_>>, F)| -> Result<_> {
             let data = data()?;
-            Ok(match encoder {
-                Some(encoder) => (data.row_count(), Prepared::Encoded(encoder.encode(data)?)),
-                None => (data.row_count(), Prepared::ForGroup(data)),
-            })
+            let rows = data.row_count();
+            let prepared = match encoder {
+                Some(encoder) => {
+                    let summary = encoder.summarize(&data);
+                    Prepared::Encoded(encoder.encode_values(data)?, summary)
+                }
+                None => Prepared::ForGroup(data),
+            };
+            Ok((rows, prepared))
         };
         let encoded = parallel::map(jobs, self.threads, encode);
         let mut columns = Vec::with_capacity(names.len());
@@ -586,7 +534,9 @@ impl<W: Write + Seek> ProtiumWriter<W> {
             self.unwritten_column(name)?;
             self.check_row_count(name, rows)?;
             match prepared {
-                Prepared::Encoded(leaves) => columns.push((name, idx, Some(leaves))),
+                Prepared::Encoded(encoded, summary) => {
+                    columns.push((name, idx, Some((encoded, summary))));
+                }
                 Prepared::ForGroup(data) => {
                     self.add_to_group(idx, data);
                     columns.push((name, idx, None));
@@ -601,10 +551,10 @@ impl<W: Write + Seek> ProtiumWriter<W> {
                 .rposition(|(_, i, _)| group.columns.contains(i));
             groups.push((last, group));
         }
-        for (i, (name, idx, leaves)) in columns.into_iter().enumerate() {
-            if let Some(leaves) = leaves {
+        for (i, (name, idx, encoded)) in columns.into_iter().enumerate() {
+            if let Some((encoded, summary)) = encoded {
                 self.unwritten_column(name)?;
-                self.append_column(idx, leaves)?;
+                self.append_column(idx, encoded, summary)?;
             } else if let Some(group) = groups.iter().position(|(last, _)| *last == Some(i)) {
                 self.append_group(groups.swap_remove(group).1)?;
             }
@@ -655,18 +605,21 @@ impl<W: Write + Seek> ProtiumWriter<W> {
             stats: self.stats_enabled,
             filters: self.filters_enabled,
             bloom: self.bloom_columns[idx],
+            page_rows: self.page_rows,
         }
     }
 
-    fn append_column(&mut self, idx: usize, encoded: Vec<EncodedLeaf>) -> Result<()> {
-        let mut physical = Vec::with_capacity(encoded.len());
-        for mut leaf in encoded {
-            leaf.entry.location.offset =
-                self.stored
-                    .write(&mut self.inner, self.body_start, &leaf.bytes, leaf.hash)?;
-            physical.push(leaf.entry);
-        }
-        self.current_written[idx] = Some(physical);
+    fn append_column(
+        &mut self,
+        idx: usize,
+        encoded: EncodedColumn,
+        summary: ColumnSummary,
+    ) -> Result<()> {
+        let EncodedColumn { pages, leaves } = encoded;
+        let parts = self
+            .stored
+            .write(&mut self.inner, self.body_start, &leaves)?;
+        self.current_written[idx] = Some(summary.entry(pages, parts));
         Ok(())
     }
 
@@ -722,7 +675,7 @@ impl<W: Write + Seek> ProtiumWriter<W> {
                     columns
                         .map(|(&idx, data)| TableJob::Column(self.column_encoder(idx), data, rows)),
                 );
-                jobs.push(TableJob::RowNumbers(rows));
+                jobs.push(TableJob::RowNumbers(rows, self.page_rows));
             }
         }
         let mut parts = parallel::map(jobs, self.threads, TableJob::run).into_iter();
@@ -731,7 +684,7 @@ impl<W: Write + Seek> ProtiumWriter<W> {
             let mut columns = Vec::with_capacity(group.columns.len());
             for part in parts.by_ref() {
                 match part? {
-                    TablePart::Column(leaves) => columns.push(leaves),
+                    TablePart::Column(encoded) => columns.push(encoded),
                     // The last part of a table.
                     TablePart::RowNumbers(encoding, row_numbers) => {
                         group.table = Some(GroupTable {
@@ -768,21 +721,15 @@ impl<W: Write + Seek> ProtiumWriter<W> {
         let encoded = match (separate, table) {
             (Some(separate), _) => separate,
             (None, Some(table)) => {
-                let hash = blake3::hash(&table.row_numbers);
-                let offset = self.stored.write(
-                    &mut self.inner,
-                    self.body_start,
-                    &table.row_numbers,
-                    hash,
-                )?;
+                let row_numbers = std::slice::from_ref(&table.row_numbers);
+                let row_numbers =
+                    self.stored
+                        .write(&mut self.inner, self.body_start, row_numbers)?;
+                let row_numbers = row_numbers.first().map(|parts| LeafParts::clone(parts));
                 self.current_groups.push(GroupLocation {
                     columns: columns.clone(),
                     distinct: table.distinct,
-                    row_numbers: LeafLocation {
-                        offset,
-                        length: table.row_numbers.len() as u64,
-                        crc32c: crc32c::crc32c(&table.row_numbers),
-                    },
+                    row_numbers: row_numbers.unwrap_or_default(),
                     encoding: table.encoding,
                 });
                 table.columns
@@ -790,9 +737,8 @@ impl<W: Write + Seek> ProtiumWriter<W> {
             // Without a table the columns are always separate.
             (None, None) => Vec::new(),
         };
-        for ((idx, mut leaves), summary) in columns.into_iter().zip(encoded).zip(summaries) {
-            summary.attach(&mut leaves);
-            self.append_column(idx, leaves)?;
+        for ((idx, encoded), summary) in columns.into_iter().zip(encoded).zip(summaries) {
+            self.append_column(idx, encoded, summary)?;
         }
         Ok(())
     }
@@ -805,36 +751,38 @@ impl<W: Write + Seek> ProtiumWriter<W> {
         columns: &[usize],
         data: &[LogicalColumn],
         table: Option<&GroupTable>,
-    ) -> Result<Option<Vec<Vec<EncodedLeaf>>>> {
+    ) -> Result<Option<Vec<EncodedColumn>>> {
         let mut order: Vec<usize> = (0..columns.len()).collect();
         let mut at_once = order.len();
         let mut limit = u64::MAX;
         if let Some(table) = table {
             // The columns that are large in the table reach the limit soonest.
-            let size = |leaves: &Vec<EncodedLeaf>| leaves.iter().map(|l| l.bytes.len()).sum();
-            let sizes: Vec<usize> = table.columns.iter().map(size).collect();
+            let sizes: Vec<usize> = table.columns.iter().map(EncodedColumn::len).collect();
             order.sort_by_key(|&column| Reverse(sizes[column]));
             at_once = self.threads;
-            limit = self.stored.added_bytes(table.columns.iter().flatten())
+            limit = self
+                .stored
+                .added_bytes(table.columns.iter().flat_map(|c| &c.leaves))
                 + table.row_numbers.len() as u64
                 + GROUP_OVERHEAD;
         }
 
-        let mut encoded: Vec<Vec<EncodedLeaf>> = columns.iter().map(|_| Vec::new()).collect();
+        let mut encoded: Vec<Option<EncodedColumn>> = columns.iter().map(|_| None).collect();
         for some in order.chunks(at_once.max(1)) {
             let encoder = |&column: &usize| self.column_encoder(columns[column]);
             let jobs = some.iter().map(encoder).zip(some).collect();
             let results = parallel::map(jobs, self.threads, |(encoder, &column)| {
-                encoder.encode_leaves(data[column].clone())
+                encoder.encode_values(data[column].clone())
             });
-            for (&column, leaves) in some.iter().zip(results) {
-                encoded[column] = leaves?;
+            for (&column, result) in some.iter().zip(results) {
+                encoded[column] = Some(result?);
             }
-            if self.stored.added_bytes(encoded.iter().flatten()) > limit {
+            let leaves = encoded.iter().flatten().flat_map(|column| &column.leaves);
+            if self.stored.added_bytes(leaves) > limit {
                 return Ok(None);
             }
         }
-        Ok(Some(encoded))
+        Ok(encoded.into_iter().collect())
     }
 
     /// Close the current stripe and start a new one. All columns must have
@@ -857,7 +805,7 @@ impl<W: Write + Seek> ProtiumWriter<W> {
         }
         let row_count = self.current_row_count.unwrap_or(0) as u64;
         // All entries are Some — verified by the loop above.
-        let columns: Vec<Vec<LeafEntry>> = self
+        let columns: Vec<ColumnEntry> = self
             .current_written
             .iter_mut()
             .filter_map(Option::take)
@@ -893,6 +841,7 @@ impl<W: Write + Seek> ProtiumWriter<W> {
             &mut self.inner,
             self.body_start,
             &stripes,
+            self.page_rows,
             self.schema_crc32c,
             &self.end_magic,
         )?;

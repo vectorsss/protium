@@ -57,11 +57,12 @@
 
 mod concat;
 mod footer;
+mod parts;
 mod reader;
 mod values;
 mod writer;
 
-use super::error::Result;
+use super::error::{ProtiumError, Result};
 use super::schema::Schema;
 
 pub use super::footer_stats::{
@@ -130,3 +131,14 @@ pub const CATALOG_SCHEMA_SLOT_LEN: usize = 36;
 /// `ProtiumReader::new_inner` to avoid type-complexity lints on
 /// `Option<&dyn Fn(...)>`.
 type SchemaResolver<'a> = &'a dyn Fn(&blake3::Hash) -> Result<Schema>;
+
+/// Name the column in an error of the schema.
+fn in_column(name: &str, e: ProtiumError) -> ProtiumError {
+    match e {
+        ProtiumError::Schema { reason, .. } => ProtiumError::Schema {
+            column: name.into(),
+            reason,
+        },
+        other => other,
+    }
+}

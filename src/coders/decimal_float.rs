@@ -2,9 +2,11 @@ use pco::data_types::Number;
 
 use super::pco_chunks;
 use super::pcodec::Pcodec;
-use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType};
+use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType, EncodedPages};
 use crate::core::error::{ProtiumError, Result};
-use crate::core::varint::{read_varint, write_varint};
+use crate::core::sections::{
+    Paged, push_last_paged, push_paged, push_section, take_paged, take_section,
+};
 
 const ID: &str = "decimal_float";
 
@@ -36,6 +38,14 @@ const ID: &str = "decimal_float";
 ///
 /// Lengths are varints. An empty list of exceptions is one zero length.
 /// The exponents of layout 2 are stored plus `EXPONENT_BIAS`.
+///
+/// Pages have the same layout. They share the first byte, `e` of layout 1, and for
+/// every list what its pco pages share, with length except for the last:
+///
+/// ```text
+/// shared: [0] [floats] or [1] [e: u8] [positions] [bits] [m] or [2] [e] [positions] [bits] [m]
+/// page:       [floats] or             [positions] [bits] [m] or     [e] [positions] [bits] [m]
+/// ```
 pub struct DecimalFloat {
     data_type: DataType,
     plain: Pcodec,
@@ -192,14 +202,14 @@ impl DecimalFloat {
         xs: &[F],
         wrap: impl Fn(Vec<F>) -> ColumnData,
     ) -> Result<Vec<u8>> {
-        let encode = |xs: &[F], layout| match layout {
+        let encode = |layout| match layout {
             Layout::Plain => self.encode_plain(&wrap(xs.to_vec())),
             _ => encode_decimals(xs, layout).map(|(bytes, _)| bytes),
         };
         if xs.len() <= SAMPLE {
-            let mut best = encode(xs, Layout::Plain)?;
+            let mut best = encode(Layout::Plain)?;
             for layout in shortlist(xs) {
-                let bytes = encode(xs, layout)?;
+                let bytes = encode(layout)?;
                 if bytes.len() < best.len() {
                     best = bytes;
                 }
@@ -207,31 +217,81 @@ impl DecimalFloat {
             return Ok(best);
         }
 
-        let run = SAMPLE / SAMPLE_RUNS;
-        let gap = (xs.len() - run) / (SAMPLE_RUNS - 1);
-        let sample: Vec<F> = (0..SAMPLE_RUNS)
-            .flat_map(|r| &xs[r * gap..r * gap + run])
-            .copied()
-            .collect();
-        let mut best = (encode(&sample, Layout::Plain)?.len(), Layout::Plain);
-        for layout in shortlist(&sample) {
-            let size = encode(&sample, layout)?.len();
-            if size < best.0 {
-                best = (size, layout);
-            }
+        let layout = self.choose_layout(xs, &wrap)?;
+        if layout == Layout::Plain {
+            return encode(Layout::Plain);
         }
-        if best.1 == Layout::Plain {
-            return encode(xs, Layout::Plain);
-        }
-        let (bytes, exceptions) = encode_decimals(xs, best.1)?;
-        // The sample was not typical of the column.
-        if exceptions > xs.len() / 8 {
-            let plain = encode(xs, Layout::Plain)?;
+        let (bytes, exceptions) = encode_decimals(xs, layout)?;
+        if too_many(exceptions, xs.len()) {
+            let plain = encode(Layout::Plain)?;
             if plain.len() < bytes.len() {
                 return Ok(plain);
             }
         }
         Ok(bytes)
+    }
+
+    /// The smallest layout for a sample of the values.
+    fn choose_layout<F: Float>(
+        &self,
+        xs: &[F],
+        wrap: impl Fn(Vec<F>) -> ColumnData,
+    ) -> Result<Layout> {
+        let sample = if xs.len() <= SAMPLE {
+            xs.to_vec()
+        } else {
+            let run = SAMPLE / SAMPLE_RUNS;
+            let gap = (xs.len() - run) / (SAMPLE_RUNS - 1);
+            let runs = (0..SAMPLE_RUNS).flat_map(|r| &xs[r * gap..r * gap + run]);
+            runs.copied().collect()
+        };
+        let layouts = shortlist(&sample);
+        let mut best = (0, Layout::Plain);
+        if !layouts.is_empty() {
+            best.0 = self.encode_plain(&wrap(sample.clone()))?.len();
+        }
+        for layout in layouts {
+            let size = encode_decimals(&sample, layout)?.0.len();
+            if size < best.0 {
+                best = (size, layout);
+            }
+        }
+        Ok(best.1)
+    }
+
+    fn encode_float_pages<F: Float>(
+        &self,
+        pages: &[&[F]],
+        wrap: impl Fn(Vec<F>) -> ColumnData,
+    ) -> Result<EncodedPages> {
+        let plain = || -> Result<EncodedPages> {
+            let pages: Vec<_> = pages.iter().map(|page| wrap(page.to_vec())).collect();
+            let mut encoded = self.plain.encode_pages(&pages)?;
+            encoded.shared.insert(0, PLAIN);
+            Ok(encoded)
+        };
+        let layout = self.choose_layout(&pages.concat(), &wrap)?;
+        if layout == Layout::Plain {
+            return plain();
+        }
+        let pages: Result<Vec<Decimals>> = pages.iter().map(|page| split(page, layout)).collect();
+        let pages = pages?;
+        let (shared, bytes) = encode_decimal_pages(&pages, layout)?;
+        let encoded = EncodedPages::new(shared, bytes);
+        let exceptions = pages.iter().map(|page| page.positions.len()).sum();
+        if too_many(
+            exceptions,
+            pages.iter().map(|page| page.integers.len()).sum(),
+        ) {
+            let plain = plain()?;
+            let size = |e: &EncodedPages| {
+                e.shared.len() + e.pages.iter().map(ColumnData::len).sum::<usize>()
+            };
+            if size(&plain) < size(&encoded) {
+                return Ok(plain);
+            }
+        }
+        Ok(encoded)
     }
 
     fn encode_plain(&self, column: &ColumnData) -> Result<Vec<u8>> {
@@ -250,6 +310,11 @@ impl DecimalFloat {
             expected: self.data_type,
         }
     }
+}
+
+/// Whether the sample that chose a layout was not typical of the column.
+fn too_many(exceptions: usize, values: usize) -> bool {
+    exceptions > values / 8
 }
 
 /// The most promising number of decimal places, and of significant digits, by a rough
@@ -287,8 +352,18 @@ fn shortlist<F: Float>(sample: &[F]) -> Vec<Layout> {
     places.into_iter().chain(digits).collect()
 }
 
-/// Returns the encoded column and its number of exceptions.
-fn encode_decimals<F: Float>(xs: &[F], layout: Layout) -> Result<(Vec<u8>, usize)> {
+/// Decimals, split into columns of integers.
+struct Decimals {
+    integers: Vec<i64>,
+    /// One per value for [`Layout::Digits`], and none for other layouts.
+    exponents: Vec<u8>,
+    /// Where the exceptions are.
+    positions: Vec<u32>,
+    /// The exceptions.
+    bits: Vec<u64>,
+}
+
+fn split<F: Float>(xs: &[F], layout: Layout) -> Result<Decimals> {
     let mut integers = Vec::with_capacity(xs.len());
     let mut exponents = Vec::new();
     let mut positions: Vec<u32> = Vec::new();
@@ -316,54 +391,34 @@ fn encode_decimals<F: Float>(xs: &[F], layout: Layout) -> Result<(Vec<u8>, usize
             exponents.push((exponent + EXPONENT_BIAS) as u8);
         }
     }
-
-    let mut out = Vec::new();
-    if let Layout::Places(places) = layout {
-        out.extend([FIXED_PLACES, places as u8]);
-    } else {
-        out.push(FIXED_DIGITS);
-        push_section(&mut out, &compress(&exponents)?);
-    }
-    if positions.is_empty() {
-        push_section(&mut out, &[]);
-    } else {
-        push_section(&mut out, &compress(&positions)?);
-        push_section(&mut out, &compress(&bits)?);
-    }
-    out.extend(compress(&integers)?);
-    Ok((out, positions.len()))
+    Ok(Decimals {
+        integers,
+        exponents,
+        positions,
+        bits,
+    })
 }
 
-fn decode_decimals<F: Float>(layout: u8, mut src: &[u8]) -> Result<Vec<F>> {
-    // Either one exponent for all values, or one for each.
-    let (shared, exponents) = match layout {
-        FIXED_PLACES => {
-            let (&places, rest) = src.split_first().ok_or_else(|| corrupt("truncated"))?;
-            src = rest;
-            (places as usize + EXPONENT_BIAS as usize, None)
-        }
-        FIXED_DIGITS => (0, Some(decompress::<u8>(take_section(&mut src)?)?)),
-        other => return Err(corrupt(&format!("unknown layout {other}"))),
-    };
-    let positions = take_section(&mut src)?;
-    let exceptions = if positions.is_empty() {
-        None
-    } else {
-        Some((decompress::<u32>(positions)?, take_section(&mut src)?))
-    };
-    let integers = decompress::<i64>(src)?;
-
-    let mut out: Vec<F> = match exponents {
-        None => {
+/// The inverse of [`split`]. `places` is the biased exponent of all values if they do not
+/// have their own.
+fn join<F: Float>(decimals: Decimals, places: Option<u8>) -> Result<Vec<F>> {
+    let Decimals {
+        integers,
+        exponents,
+        positions,
+        bits,
+    } = decimals;
+    let mut out: Vec<F> = match places {
+        Some(places) => {
             let divisor = *DIVISOR
-                .get(shared)
+                .get(usize::from(places))
                 .ok_or_else(|| corrupt("exponent out of range"))?;
             integers
                 .iter()
                 .map(|&m| F::from_f64(m as f64 / divisor))
                 .collect()
         }
-        Some(exponents) => {
+        None => {
             if exponents.len() != integers.len()
                 || exponents.iter().any(|&e| e as usize >= DIVISOR.len())
             {
@@ -376,34 +431,122 @@ fn decode_decimals<F: Float>(layout: u8, mut src: &[u8]) -> Result<Vec<F>> {
                 .collect()
         }
     };
-    if let Some((positions, bits)) = exceptions {
-        let bits = decompress::<u64>(bits)?;
-        if bits.len() != positions.len() {
-            return Err(corrupt("exceptions do not match their positions"));
-        }
-        for (position, bits) in positions.into_iter().zip(bits) {
-            let slot = out
-                .get_mut(position as usize)
-                .ok_or_else(|| corrupt("exception out of range"))?;
-            *slot = F::from_bits64(bits).ok_or_else(|| corrupt("exception is not an f32"))?;
-        }
+    if bits.len() != positions.len() {
+        return Err(corrupt("exceptions do not match their positions"));
+    }
+    for (position, bits) in positions.into_iter().zip(bits) {
+        let slot = out
+            .get_mut(position as usize)
+            .ok_or_else(|| corrupt("exception out of range"))?;
+        *slot = F::from_bits64(bits).ok_or_else(|| corrupt("exception is not an f32"))?;
     }
     Ok(out)
 }
 
-fn push_section(out: &mut Vec<u8>, bytes: &[u8]) {
-    write_varint(out, bytes.len() as u64);
-    out.extend(bytes);
+/// Returns the encoded column and its number of exceptions.
+fn encode_decimals<F: Float>(xs: &[F], layout: Layout) -> Result<(Vec<u8>, usize)> {
+    let decimals = split(xs, layout)?;
+    let mut out = Vec::new();
+    if let Layout::Places(places) = layout {
+        out.extend([FIXED_PLACES, places as u8]);
+    } else {
+        out.push(FIXED_DIGITS);
+        push_section(&mut out, &compress(&decimals.exponents)?);
+    }
+    if decimals.positions.is_empty() {
+        push_section(&mut out, &[]);
+    } else {
+        push_section(&mut out, &compress(&decimals.positions)?);
+        push_section(&mut out, &compress(&decimals.bits)?);
+    }
+    out.extend(compress(&decimals.integers)?);
+    Ok((out, decimals.positions.len()))
 }
 
-fn take_section<'a>(src: &mut &'a [u8]) -> Result<&'a [u8]> {
-    let len = read_varint(src).ok_or_else(|| corrupt("truncated"))?;
-    let (section, rest) = usize::try_from(len)
-        .ok()
-        .and_then(|len| src.split_at_checked(len))
-        .ok_or_else(|| corrupt("truncated"))?;
-    *src = rest;
-    Ok(section)
+fn decode_decimals<F: Float>(layout: u8, mut src: &[u8]) -> Result<Vec<F>> {
+    // Either one exponent for all values, or one for each.
+    let places = take_places(layout, &mut src)?;
+    let exponents = match places {
+        Some(_) => Vec::new(),
+        None => decompress(take_section(ID, &mut src)?)?,
+    };
+    let positions = decompress(take_section(ID, &mut src)?)?;
+    let bits = match positions[..] {
+        [] => Vec::new(),
+        _ => decompress(take_section(ID, &mut src)?)?,
+    };
+    let decimals = Decimals {
+        integers: decompress(src)?,
+        exponents,
+        positions,
+        bits,
+    };
+    join(decimals, places)
+}
+
+/// The biased exponent of all values, or `None` for a layout where each has its own.
+fn take_places(layout: u8, src: &mut &[u8]) -> Result<Option<u8>> {
+    match layout {
+        FIXED_PLACES => {
+            let (&places, rest) = src.split_first().ok_or_else(|| corrupt("truncated"))?;
+            *src = rest;
+            let places = places.checked_add(EXPONENT_BIAS as u8);
+            places
+                .map(Some)
+                .ok_or_else(|| corrupt("exponent out of range"))
+        }
+        FIXED_DIGITS => Ok(None),
+        other => Err(corrupt(&format!("unknown layout {other}"))),
+    }
+}
+
+fn encode_decimal_pages(pages: &[Decimals], layout: Layout) -> Result<Paged> {
+    fn paged<T: Number>(pages: &[Decimals], list: impl Fn(&Decimals) -> &[T]) -> Result<Paged> {
+        let pages: Vec<&[T]> = pages.iter().map(list).collect();
+        pco_chunks::compress_pages(ID, &pages, &pco_chunks::config(None))
+    }
+    let mut out = (Vec::new(), vec![Vec::new(); pages.len()]);
+    if let Layout::Places(places) = layout {
+        out.0.extend([FIXED_PLACES, places as u8]);
+    } else {
+        out.0.push(FIXED_DIGITS);
+        push_paged(&mut out, &paged(pages, |page| &page.exponents)?);
+    }
+    push_paged(&mut out, &paged(pages, |page| &page.positions)?);
+    push_paged(&mut out, &paged(pages, |page| &page.bits)?);
+    push_last_paged(&mut out, &paged(pages, |page| &page.integers)?);
+    Ok(out)
+}
+
+fn decode_decimal_pages<'a, F: Float>(
+    layout: u8,
+    mut shared: &'a [u8],
+    mut pages: Vec<&'a [u8]>,
+) -> Result<Vec<Vec<F>>> {
+    fn paged<'a, T: Number>(shared: &mut &'a [u8], pages: &mut [&'a [u8]]) -> Result<Vec<Vec<T>>> {
+        let (shared, pages) = take_paged(ID, shared, pages)?;
+        pco_chunks::decompress_pages(ID, shared, &pages)
+    }
+    let places = take_places(layout, &mut shared)?;
+    let exponents = match places {
+        Some(_) => vec![Vec::new(); pages.len()],
+        None => paged(&mut shared, &mut pages)?,
+    };
+    let positions = paged(&mut shared, &mut pages)?;
+    let bits = paged(&mut shared, &mut pages)?;
+    let integers = pco_chunks::decompress_pages(ID, shared, &pages)?;
+    let lists = integers.into_iter().zip(exponents).zip(positions).zip(bits);
+    lists
+        .map(|(((integers, exponents), positions), bits)| {
+            let decimals = Decimals {
+                integers,
+                exponents,
+                positions,
+                bits,
+            };
+            join(decimals, places)
+        })
+        .collect()
 }
 
 fn compress<T: Number>(values: &[T]) -> Result<Vec<u8>> {
@@ -447,12 +590,7 @@ impl BlockCoder for DecimalFloat {
     }
 
     fn decode_block(&self, input: &ColumnData) -> Result<ColumnData> {
-        let ColumnData::Bytes(src) = input else {
-            return Err(ProtiumError::RuntimeType {
-                coder: ID.into(),
-                expected: DataType::Bytes,
-            });
-        };
+        let src = input.as_bytes(ID)?;
         let (&layout, body) = src.split_first().ok_or_else(|| corrupt("empty input"))?;
         if layout == PLAIN {
             return self.plain.decode_block(&ColumnData::Bytes(body.to_vec()));
@@ -460,6 +598,40 @@ impl BlockCoder for DecimalFloat {
         Ok(match self.data_type {
             DataType::F32 => ColumnData::F32(decode_decimals(layout, body)?),
             _ => ColumnData::F64(decode_decimals(layout, body)?),
+        })
+    }
+
+    fn encode_pages(&self, pages: &[ColumnData]) -> Result<EncodedPages> {
+        let (mut singles, mut doubles) = (Vec::new(), Vec::new());
+        for page in pages {
+            match (self.data_type, page) {
+                (DataType::F32, ColumnData::F32(xs)) => singles.push(&xs[..]),
+                (DataType::F64, ColumnData::F64(xs)) => doubles.push(&xs[..]),
+                _ => return Err(self.wrong_type()),
+            }
+        }
+        match self.data_type {
+            DataType::F32 => self.encode_float_pages(&singles, ColumnData::F32),
+            _ => self.encode_float_pages(&doubles, ColumnData::F64),
+        }
+    }
+
+    fn decode_pages(&self, shared: &[u8], pages: &[ColumnData]) -> Result<Vec<ColumnData>> {
+        let (&layout, body) = shared.split_first().ok_or_else(|| corrupt("truncated"))?;
+        if layout == PLAIN {
+            return self.plain.decode_pages(body, pages);
+        }
+        let pages = pages.iter().map(|page| page.as_bytes(ID));
+        let pages = pages.collect::<Result<_>>()?;
+        Ok(match self.data_type {
+            DataType::F32 => {
+                let pages = decode_decimal_pages(layout, body, pages)?;
+                pages.into_iter().map(ColumnData::F32).collect()
+            }
+            _ => {
+                let pages = decode_decimal_pages(layout, body, pages)?;
+                pages.into_iter().map(ColumnData::F64).collect()
+            }
         })
     }
 }

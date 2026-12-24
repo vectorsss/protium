@@ -1,5 +1,5 @@
-use crate::coders::numeric::{MAX_RUN, WrappingArith};
-use crate::core::coder::{Coder, CoderKind, ColumnData, DataType, NonBlockCoder};
+use crate::coders::numeric::WrappingArith;
+use crate::core::coder::{Coder, CoderKind, ColumnData, DataType, MAX_RUN, NonBlockCoder};
 use crate::core::error::{ProtiumError, Result};
 
 /// Run-length encoding with interleaved `[value, count, value, count, …]`

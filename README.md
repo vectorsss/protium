@@ -835,6 +835,9 @@ for s in 0..reader.stripe_count() {
     let piece = reader.read_column_at_stripe("ts", s)?;
     process(piece);
 }
+
+// Some rows, wherever they are. Only their pages are decoded:
+let some = reader.read_rows("ts", 1_000_000..1_000_100)?;
 ```
 
 **Column pruning**: `read_column` only touches the bytes for the requested
@@ -1118,8 +1121,8 @@ short footer that says where they are.
 
 body_start = 13 + S
 
-[body_start..]  per-stripe runs of physical-column encoded bytes; equal bytes are
-                stored once and have the same offset in the footer
+[body_start..]  the columns, stripe after stripe and cut into pages; equal physical
+                columns are stored once and have the same places in the metadata
 
 [..blocks]      Bloom filters of the columns that asked for them, if any: one bit
                 array per stripe, those of one column next to each other
@@ -1133,14 +1136,14 @@ body_start = 13 + S
 [tail-9..]      the 9-byte header, echoed as a completeness sentinel
 ```
 
-The footer holds the CRC32C of the compressed schema, the row count of every stripe, and
-for every metadata block its kind, the number of columns, its length on disk and in
+The footer holds the CRC32C of the compressed schema, the number of rows per page, the row
+count of every stripe, and for every metadata block its kind, the number of columns, its length on disk and in
 memory, and its CRC32C. A block has one kind of information about columns that follow
 each other in the schema, for all stripes:
 
 | Kind | For every physical column of every stripe |
 |---|---|
-| places | offset, length and CRC32C of its bytes |
+| places | offset, length and CRC32C of its pages |
 | statistics | minimum, maximum, number of nulls, whether there are NaNs or infinities |
 | distinct values | all its values, if there are at most 256 |
 | Bloom filters | offset, length, CRC32C and number of hash functions of its filter |
@@ -1151,6 +1154,27 @@ it smaller. So opening a file with thousands of columns or stripes reads little 
 the footer, and reading a column needs only the blocks with that column. Readers ignore
 kinds of blocks that they do not know. The exact bytes are described in
 `src/core/file/footer.rs`.
+
+### Pages
+
+A column of a stripe is cut into pages of 16,384 rows, or as many as
+`ProtiumWriter::with_page_rows` says. `ProtiumReader::read_rows` reads and decodes only the
+pages with the rows that are asked for:
+
+```
+[what the pages of physical column 0 share] [... of 1] ...
+[page 0 of physical column 0] [... of 1] ...
+[page 1 of physical column 0] [... of 1] ...
+```
+
+Pages are compressed together: what they have in common, such as the statistics that
+pcodec uses, or a first page that is the dictionary of the others for zstd, is stored
+once. That makes pages cost less than 1 % of the size of a file. The values of a
+`Dictionary` are not cut, because every page can need any of them.
+
+A column that hardly changes in a stripe has only one page. If all its rows are equal,
+only the first one is stored. The `lengths` and null flags of nested columns are cut at
+the same rows as everything else, and their elements where the elements of these rows end.
 
 The `null_values` of the schema, if any, are the texts that mean null in the CSV files
 that it is for. The data in the `.protium` file has real nulls.

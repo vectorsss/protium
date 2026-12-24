@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::error::Result;
+use super::error::{ProtiumError, Result};
 
 /// Physical data types the framework operates on. Names are lowercase in JSON
 /// (`"i64"`, `"f32"`, …) for schema interop.
@@ -180,6 +180,17 @@ impl ColumnData {
         }
     }
 
+    /// The bytes of a `Bytes` column. `coder` is named in the error for others.
+    pub(crate) fn as_bytes(&self, coder: &str) -> Result<&[u8]> {
+        match self {
+            Self::Bytes(bytes) => Ok(bytes),
+            _ => Err(ProtiumError::RuntimeType {
+                coder: coder.into(),
+                expected: DataType::Bytes,
+            }),
+        }
+    }
+
     /// Returns `true` if the column is empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -227,16 +238,60 @@ pub trait NonBlockCoder: Coder {
     fn decode(&self, input: &ColumnData) -> Result<ColumnData>;
 }
 
+/// The most values that may be stored without spending any bits on them, such as a long
+/// run of one value. Without a limit, a few damaged bytes could ask for more memory than
+/// there is.
+pub(crate) const MAX_RUN: usize = 1 << 24;
+
 /// Whole-buffer coder (compressor / decompressor).
 ///
 /// `encode_block` and `decode_block` consume the entire input buffer at once.
 /// Block coders always produce and consume [`DataType::Bytes`].
 /// Must come after all [`NonBlockCoder`]s in a [`Pipeline`](crate::Pipeline).
+///
+/// The columns of a file are cut into pages that can be read on their own. By default
+/// every page is a block. A coder that can do better keeps what the pages have in
+/// common in a place of its own.
 pub trait BlockCoder: Coder {
     /// Compress the entire `input` buffer into a `Bytes` output.
     fn encode_block(&self, input: &ColumnData) -> Result<ColumnData>;
     /// Decompress the `input` `Bytes` buffer.
     fn decode_block(&self, input: &ColumnData) -> Result<ColumnData>;
+
+    /// Compress pages. If they share nothing, every page must be a block.
+    fn encode_pages(&self, pages: &[ColumnData]) -> Result<EncodedPages> {
+        let pages = pages.iter().map(|page| self.encode_block(page));
+        Ok(EncodedPages {
+            shared: Vec::new(),
+            pages: pages.collect::<Result<_>>()?,
+        })
+    }
+
+    /// Decompress some of the pages, in any order. `shared` is not empty.
+    fn decode_pages(&self, _shared: &[u8], _pages: &[ColumnData]) -> Result<Vec<ColumnData>> {
+        Err(ProtiumError::Corrupted {
+            coder: self.id().into(),
+            reason: "the pages of this coder do not share anything".into(),
+        })
+    }
+}
+
+/// The pages of a column, compressed by a [`BlockCoder`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncodedPages {
+    /// What is needed to decode any of the pages.
+    pub shared: Vec<u8>,
+    /// The bytes of the pages.
+    pub pages: Vec<ColumnData>,
+}
+
+impl EncodedPages {
+    pub(crate) fn new(shared: Vec<u8>, pages: Vec<Vec<u8>>) -> Self {
+        Self {
+            shared,
+            pages: pages.into_iter().map(ColumnData::Bytes).collect(),
+        }
+    }
 }
 
 /// A type-erased coder that is either a [`NonBlockCoder`] or a [`BlockCoder`].

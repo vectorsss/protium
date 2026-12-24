@@ -1,8 +1,13 @@
 use foldhash::HashMap;
+use pco::data_types::Number;
 
-use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType};
+use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType, EncodedPages};
 use crate::core::error::{ProtiumError, Result};
+use crate::core::sections::{
+    Paged, push_last_paged, push_paged, push_section, take_paged, take_section,
+};
 
+use super::pco_chunks::{self, decompress_pages};
 use super::pcodec::Pcodec;
 
 const ID: &str = "uuid";
@@ -23,7 +28,17 @@ const DICTIONARY: u8 = 1;
 /// - `[1][length of the indices: u32 LE][indices][halves]`, with each UUID once and an
 ///   index per row.
 ///
-/// The halves are `[length of the upper halves: u32 LE][upper halves][lower halves]`.
+/// Pages have the same layout. They share its number and, before what the indices or the
+/// halves share, the length of the dictionary and the dictionary as halves:
+///
+/// ```text
+/// shared: [0] [upper halves, with length] [lower halves]
+/// page:       [upper halves, with length] [lower halves]
+/// shared: [1] [dictionary, with length] [indices]
+/// page:                                 [indices]
+/// ```
+///
+/// Lengths in pages are varints. The halves are `[length of the upper halves: u32 LE][upper halves][lower halves]`.
 /// All parts are encoded with [`Pcodec`]. The version of a UUID, which is the same in
 /// most columns, is moved to the top of its upper half. Between the other bits it would
 /// cost 4 bits per UUID.
@@ -60,6 +75,34 @@ impl UuidCoder {
         }
         Ok(join(&high, &low))
     }
+}
+
+fn from_bytes(src: &[u8]) -> Result<Vec<u128>> {
+    let (chunks, rest) = src.as_chunks::<BYTES>();
+    if !rest.is_empty() {
+        return Err(ProtiumError::CoderFailed {
+            coder: ID.into(),
+            reason: format!("{} bytes are not a whole number of UUIDs", src.len()),
+        });
+    }
+    Ok(chunks.iter().map(|&b| u128::from_be_bytes(b)).collect())
+}
+
+fn to_bytes(uuids: &[u128]) -> ColumnData {
+    ColumnData::Bytes(uuids.iter().flat_map(|v| v.to_be_bytes()).collect())
+}
+
+/// The values of a dictionary for some rows.
+fn look_up(values: &[u128], indices: &[u32]) -> Result<Vec<u128>> {
+    let uuids = indices.iter().map(|&i| values.get(i as usize).copied());
+    uuids
+        .collect::<Option<_>>()
+        .ok_or_else(|| corrupted("index outside of the dictionary"))
+}
+
+fn paged<T: Number>(pages: &[impl AsRef<[T]>]) -> Result<Paged> {
+    let pages: Vec<&[T]> = pages.iter().map(AsRef::as_ref).collect();
+    pco_chunks::compress_pages(ID, &pages, &pco_chunks::config(None))
 }
 
 /// The distinct values in ascending order and the index of each row, or `None` if
@@ -163,17 +206,7 @@ impl Coder for UuidCoder {
 
 impl BlockCoder for UuidCoder {
     fn encode_block(&self, input: &ColumnData) -> Result<ColumnData> {
-        let ColumnData::Bytes(src) = input else {
-            return Err(not_bytes());
-        };
-        let (chunks, rest) = src.as_chunks::<BYTES>();
-        if !rest.is_empty() {
-            return Err(ProtiumError::CoderFailed {
-                coder: ID.into(),
-                reason: format!("{} bytes are not a whole number of UUIDs", src.len()),
-            });
-        }
-        let uuids: Vec<u128> = chunks.iter().map(|&b| u128::from_be_bytes(b)).collect();
+        let uuids = from_bytes(input.as_bytes(ID)?)?;
         let mut out = vec![HALVES];
         out.extend(self.encode_halves(&uuids)?);
         if let Some((values, indices)) = dictionary(&uuids) {
@@ -199,16 +232,67 @@ impl BlockCoder for UuidCoder {
                 let ColumnData::U32(indices) = self.indices.decode_block(&indices)? else {
                     return Err(corrupted("unexpected type"));
                 };
-                indices
-                    .iter()
-                    .map(|&i| values.get(i as usize).copied())
-                    .collect::<Option<_>>()
-                    .ok_or_else(|| corrupted("index outside of the dictionary"))?
+                look_up(&values, &indices)?
             }
             _ => return Err(corrupted("unknown layout")),
         };
-        let out = uuids.iter().flat_map(|v| v.to_be_bytes()).collect();
-        Ok(ColumnData::Bytes(out))
+        Ok(to_bytes(&uuids))
+    }
+
+    fn encode_pages(&self, pages: &[ColumnData]) -> Result<EncodedPages> {
+        let pages = pages.iter().map(|page| from_bytes(page.as_bytes(ID)?));
+        let pages = pages.collect::<Result<Vec<_>>>()?;
+        let (high, low): (Vec<_>, Vec<_>) = pages.iter().map(|page| split(page)).unzip();
+        let mut best = (vec![HALVES], vec![Vec::new(); pages.len()]);
+        push_paged(&mut best, &paged(&high)?);
+        push_last_paged(&mut best, &paged(&low)?);
+
+        if let Some((values, indices)) = dictionary(&pages.concat()) {
+            let mut indices = &indices[..];
+            let of_pages = pages.iter().map(|page| {
+                let (of_page, rest) = indices.split_at(page.len());
+                indices = rest;
+                of_page
+            });
+            let of_pages: Vec<_> = of_pages.collect();
+            let mut other = (vec![DICTIONARY], vec![Vec::new(); pages.len()]);
+            push_section(&mut other.0, &self.encode_halves(&values)?);
+            push_last_paged(&mut other, &paged(&of_pages)?);
+            let size =
+                |(shared, pages): &Paged| shared.len() + pages.iter().map(Vec::len).sum::<usize>();
+            if size(&other) < size(&best) {
+                best = other;
+            }
+        }
+        Ok(EncodedPages::new(best.0, best.1))
+    }
+
+    fn decode_pages(&self, shared: &[u8], pages: &[ColumnData]) -> Result<Vec<ColumnData>> {
+        let pages = pages.iter().map(|page| page.as_bytes(ID));
+        let mut pages = pages.collect::<Result<Vec<_>>>()?;
+        let uuids: Vec<Vec<u128>> = match shared.split_first() {
+            Some((&HALVES, mut shared)) => {
+                let (high_shared, high) = take_paged(ID, &mut shared, &mut pages)?;
+                let high = decompress_pages::<u64>(ID, high_shared, &high)?;
+                let low = decompress_pages::<u64>(ID, shared, &pages)?;
+                let halves = high.iter().zip(&low);
+                halves
+                    .map(|(high, low)| {
+                        let same = high.len() == low.len();
+                        same.then(|| join(high, low))
+                            .ok_or_else(|| corrupted("the halves differ in length"))
+                    })
+                    .collect::<Result<_>>()?
+            }
+            Some((&DICTIONARY, mut shared)) => {
+                let values = self.decode_halves(take_section(ID, &mut shared)?)?;
+                let indices = decompress_pages::<u32>(ID, shared, &pages)?;
+                let uuids = indices.iter().map(|indices| look_up(&values, indices));
+                uuids.collect::<Result<_>>()?
+            }
+            _ => return Err(corrupted("unknown layout")),
+        };
+        Ok(uuids.iter().map(|uuids| to_bytes(uuids)).collect())
     }
 }
 

@@ -12,13 +12,12 @@ use std::collections::{BTreeSet, HashMap};
 
 use foldhash::HashSet;
 
+use crate::core::pages::{PAGE_ROWS, encode_column};
 use crate::core::parallel;
 use crate::core::rows::{
     GROUP_OVERHEAD, distinct_rows, encode_row_numbers, number_values, take_rows,
 };
-use crate::{
-    CoderRegistry, ColumnData, LogicalColumn, LogicalType, Pipeline, ProtiumError, Result, Schema,
-};
+use crate::{CoderRegistry, LogicalColumn, LogicalType, Pipeline, Result, Schema};
 
 /// A column goes with a key if the two have at most this many times as many distinct
 /// pairs as the key has values.
@@ -142,15 +141,9 @@ fn by_file<'a>(columns: Vec<Result<Column<'a>>>, width: usize) -> Result<Vec<Vec
 }
 
 fn encode(data: &LogicalColumn, pipelines: &[Pipeline], lt: &LogicalType) -> Result<Leaves> {
-    let parts = data.clone().decompose(lt)?;
-    parts
-        .into_iter()
-        .zip(pipelines)
-        .map(|(part, pipeline)| match pipeline.encode(part)? {
-            ColumnData::Bytes(bytes) => Ok((blake3::hash(&bytes), bytes.len() as u64)),
-            _ => Err(ProtiumError::Format("encodings must end in bytes".into())),
-        })
-        .collect()
+    let column = encode_column(data.clone(), lt, pipelines, PAGE_ROWS)?;
+    let leaves = column.leaves.iter();
+    Ok(leaves.map(|leaf| (leaf.hash, leaf.len() as u64)).collect())
 }
 
 fn stored_size<'a>(leaves: impl Iterator<Item = &'a (blake3::Hash, u64)>) -> u64 {
@@ -294,7 +287,7 @@ impl Chooser<'_> {
             let Some(rows) = distinct_rows(&numbers) else {
                 return Ok(None);
             };
-            let (_, bytes) = encode_row_numbers(&rows, 1)?;
+            let (_, numbers) = encode_row_numbers(&rows, PAGE_ROWS, 1)?;
             let tables = columns.iter().map(|&i| {
                 let column = &file[i];
                 let table = take_rows(&column.data, &rows.first)?;
@@ -302,7 +295,7 @@ impl Chooser<'_> {
             });
             Ok(Some(Stored {
                 tables: tables.collect::<Result<_>>()?,
-                row_numbers: (blake3::hash(&bytes), bytes.len() as u64),
+                row_numbers: (numbers.hash, numbers.len() as u64),
             }))
         });
         let files: Vec<_> = files.collect::<Result<_>>()?;

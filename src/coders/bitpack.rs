@@ -12,11 +12,9 @@
 //! - `bitpack_auto`:  `[8B count u64 LE][1B width][packed bits]`
 
 use crate::core::coder::{
-    AccessPattern, BlockCoder, Coder, CoderKind, ColumnData, DataType, NonBlockCoder,
+    AccessPattern, BlockCoder, Coder, CoderKind, ColumnData, DataType, MAX_RUN, NonBlockCoder,
 };
 use crate::core::error::{ProtiumError, Result};
-
-use super::numeric::MAX_RUN;
 
 const MAX_WIDTH: u32 = 64;
 

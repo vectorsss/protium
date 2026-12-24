@@ -16,6 +16,7 @@ mod float_order;
 /// containment filters (`ContainmentFilter`) stored in the `.protium` footer.
 pub mod footer_stats;
 mod int256;
+pub(crate) mod pages;
 /// Runs work on several threads.
 pub(crate) mod parallel;
 /// [`Pipeline`] — validated, ordered sequence of [`StageCoder`]s.
@@ -25,12 +26,14 @@ pub mod registry;
 pub(crate) mod rows;
 /// [`Schema`], [`LogicalType`], [`LogicalColumn`] and physical-field decomposition.
 pub mod schema;
+pub(crate) mod sections;
 mod uuid;
 pub(crate) mod varint;
 
 pub use canonicalize::{canonicalize_json, schema_hash};
 pub use coder::{
-    AccessPattern, BlockCoder, Coder, CoderKind, ColumnData, DataType, NonBlockCoder, StageCoder,
+    AccessPattern, BlockCoder, Coder, CoderKind, ColumnData, DataType, EncodedPages, NonBlockCoder,
+    StageCoder,
 };
 pub use error::{ProtiumError, Result};
 pub use file::{

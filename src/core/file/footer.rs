@@ -15,6 +15,7 @@
 //! ```text
 //! footer:
 //!   CRC32C of the compressed schema: u32      0 if the schema is not in the file
+//!   rows per page
 //!   number of stripes
 //!   row count                                 for every stripe
 //!   number of blocks
@@ -27,7 +28,7 @@
 //! lengths are equal. Readers ignore kinds that they do not know.
 
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use super::values::{
     ValueType, read_array, read_bytes, read_sorted, read_value, write_bytes, write_sorted,
@@ -68,20 +69,55 @@ enum BlockKind {
 #[derive(Debug)]
 pub(super) struct StripeIndex {
     pub(super) row_count: u64,
-    /// One entry per column, with one entry per leaf.
-    pub(super) columns: Vec<Vec<LeafEntry>>,
+    /// One entry per column.
+    pub(super) columns: Vec<ColumnEntry>,
     pub(super) groups: Vec<GroupLocation>,
 }
 
-/// Everything about one leaf in one stripe.
+/// Everything about one column in one stripe.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ColumnEntry {
+    /// See [`ColumnLocation::pages`].
+    pub(super) pages: usize,
+    pub(super) leaves: Vec<LeafEntry>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct LeafEntry {
-    pub(super) location: LeafLocation,
+    pub(super) parts: Arc<LeafParts>,
     pub(super) stats: PhysicalColumnStats,
     pub(super) filter: Option<ContainmentFilter>,
 }
 
-/// Where the bytes of a leaf are. Offsets start at the body.
+/// Where a column of one stripe is.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ColumnLocation {
+    /// The number of pages: as many as the rows need, or 1 if all of them are in one page.
+    /// 0 if the rows are all equal, and the only page has just the first one.
+    pub(super) pages: usize,
+    pub(super) leaves: Vec<LeafParts>,
+}
+
+/// Where a leaf is.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct LeafParts {
+    /// What is needed to decode any of the pages. Often empty.
+    pub(super) shared: LeafLocation,
+    /// The only entry of leaves that are not cut into pages.
+    pub(super) pages: Vec<LeafLocation>,
+}
+
+impl LeafParts {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &LeafLocation> {
+        std::iter::once(&self.shared).chain(&self.pages)
+    }
+
+    pub(super) fn length(&self) -> u64 {
+        self.iter().map(|part| part.length).sum()
+    }
+}
+
+/// Where some bytes are. Offsets start at the body.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct LeafLocation {
     pub(super) offset: u64,
@@ -106,8 +142,9 @@ pub(super) struct GroupLocation {
     pub(super) columns: Vec<usize>,
     /// Rows in the table.
     pub(super) distinct: u64,
-    /// The row of the table for every row of the stripe, as `U32`.
-    pub(super) row_numbers: LeafLocation,
+    /// The row of the table for every row of the stripe, as `U32`. In one page, or in as
+    /// many as the rows of the stripe need.
+    pub(super) row_numbers: LeafParts,
     pub(super) encoding: Vec<CoderSpec>,
 }
 
@@ -122,7 +159,13 @@ impl LeafLocation {
         inner.seek(SeekFrom::Start(body_start + self.offset))?;
         let mut bytes = vec![0u8; self.length as usize];
         inner.read_exact(&mut bytes)?;
-        let actual = crc32c::crc32c(&bytes);
+        self.check(&bytes, what)?;
+        Ok(bytes)
+    }
+
+    /// Compare the checksum with that of `bytes`.
+    pub(super) fn check(&self, bytes: &[u8], what: &str) -> Result<()> {
+        let actual = crc32c::crc32c(bytes);
         if actual != self.crc32c {
             return Err(ProtiumError::Corrupted {
                 coder: what.into(),
@@ -132,7 +175,7 @@ impl LeafLocation {
                 ),
             });
         }
-        Ok(bytes)
+        Ok(())
     }
 }
 
@@ -158,8 +201,10 @@ impl BloomLocation {
 // The content of the blocks
 // ---------------------------------------------------------------------------
 
-/// Locations are stored as the distance from the end of the one before, zigzag-encoded,
-/// and the length. Most distances are 0. The checksums come after all of them.
+/// A location is stored as its length and, unless that is 0, the distance from the end of
+/// the one before, zigzag-encoded. Most distances are 0. Negative ones lead to bytes that
+/// are shared with something before, and the next distance is not counted from there but
+/// from the same place. The checksums come after all locations, without those of length 0.
 #[derive(Default)]
 struct LocationList {
     end: u64,
@@ -168,50 +213,150 @@ struct LocationList {
 
 impl LocationList {
     fn write(&mut self, out: &mut Vec<u8>, location: &LeafLocation) {
+        write_varint(out, location.length);
+        if location.length == 0 {
+            return;
+        }
         let distance = location.offset.wrapping_sub(self.end) as i64;
         write_varint(out, ((distance << 1) ^ (distance >> 63)) as u64);
-        write_varint(out, location.length);
-        self.end = location.offset + location.length;
+        if distance >= 0 {
+            self.end = location.offset + location.length;
+        }
         self.checksums.extend(location.crc32c.to_le_bytes());
     }
 
     /// The checksum is not known yet.
     fn read(&mut self, src: &mut &[u8]) -> Option<LeafLocation> {
+        let length = read_varint(src)?;
+        if length == 0 {
+            return Some(LeafLocation::default());
+        }
         let bits = read_varint(src)?;
         let distance = (bits >> 1) as i64 ^ -((bits & 1) as i64);
         let offset = self.end.wrapping_add(distance as u64);
-        let length = read_varint(src)?;
-        self.end = offset.checked_add(length)?;
+        let end = offset.checked_add(length)?;
+        if distance >= 0 {
+            self.end = end;
+        }
         Some(LeafLocation {
             offset,
             length,
             crc32c: 0,
         })
     }
+
+    /// The leaves of a column that has `pages` pages: first what is needed for all pages
+    /// or is not cut, and then page after page.
+    fn write_leaves<'a>(
+        &mut self,
+        out: &mut Vec<u8>,
+        pages: usize,
+        leaves: impl Iterator<Item = &'a LeafParts> + Clone,
+    ) {
+        for leaf in leaves.clone() {
+            match &leaf.pages[..] {
+                [page] => self.write(out, page),
+                _ => self.write(out, &leaf.shared),
+            }
+        }
+        for page in 0..pages {
+            for leaf in leaves.clone().filter(|leaf| leaf.pages.len() > 1) {
+                self.write(out, &leaf.pages[page]);
+            }
+        }
+    }
+
+    /// `paged` tells which leaves are cut into pages.
+    fn read_leaves(
+        &mut self,
+        src: &mut &[u8],
+        pages: usize,
+        paged: &[bool],
+    ) -> Option<Vec<LeafParts>> {
+        let cut = |leaf: usize| pages > 1 && paged[leaf];
+        let mut leaves = vec![LeafParts::default(); paged.len()];
+        for (i, leaf) in leaves.iter_mut().enumerate() {
+            let location = self.read(src)?;
+            if cut(i) {
+                leaf.shared = location;
+            } else {
+                leaf.pages.push(location);
+            }
+        }
+        if (0..paged.len()).any(cut) {
+            for _ in 0..pages {
+                for (i, leaf) in leaves.iter_mut().enumerate() {
+                    if cut(i) {
+                        leaf.pages.push(self.read(src)?);
+                    }
+                }
+            }
+        }
+        Some(leaves)
+    }
+}
+
+/// Fill in the checksums, in the order of the locations.
+fn read_checksums<'a>(
+    src: &mut &[u8],
+    locations: impl Iterator<Item = &'a mut LeafLocation>,
+) -> Option<()> {
+    for location in locations.filter(|location| location.length > 0) {
+        location.crc32c = read_checksum(src)?;
+    }
+    Some(())
+}
+
+/// The locations in the order of [`LocationList::write_leaves`].
+fn in_order(leaves: &mut [LeafParts]) -> Vec<&mut LeafLocation> {
+    let mut first = Vec::with_capacity(leaves.len());
+    let pages = leaves.iter().map(|leaf| leaf.pages.len()).max();
+    let mut by_page: Vec<Vec<&mut LeafLocation>> = Vec::new();
+    by_page.resize_with(pages.unwrap_or(0), Vec::new);
+    for leaf in leaves {
+        if leaf.pages.len() > 1 {
+            first.push(&mut leaf.shared);
+            for (page, location) in by_page.iter_mut().zip(&mut leaf.pages) {
+                page.push(location);
+            }
+        } else {
+            first.extend(&mut leaf.pages);
+        }
+    }
+    first.extend(by_page.into_iter().flatten());
+    first
 }
 
 fn read_checksum(src: &mut &[u8]) -> Option<u32> {
     read_array(src).map(u32::from_le_bytes)
 }
 
-/// For every stripe the leaves of a column, see [`LocationList`].
+/// For every stripe the number of pages of a column and the locations of its leaves, see
+/// [`LocationList`].
 fn write_locations(out: &mut Vec<u8>, stripes: &[StripeIndex], column: usize) {
     let mut list = LocationList::default();
-    for leaf in stripes.iter().flat_map(|s| &s.columns[column]) {
-        list.write(out, &leaf.location);
+    for stripe in stripes {
+        let ColumnEntry { pages, leaves } = &stripe.columns[column];
+        write_varint(out, *pages as u64);
+        list.write_leaves(out, *pages, leaves.iter().map(|leaf| &*leaf.parts));
     }
     out.extend(list.checksums);
 }
 
-/// `count` is the number of leaves in all stripes.
-fn read_locations(src: &mut &[u8], count: usize) -> Option<Vec<LeafLocation>> {
+/// `paged` has one entry per leaf.
+fn read_locations(src: &mut &[u8], stripes: usize, paged: &[bool]) -> Option<Vec<ColumnLocation>> {
     let mut list = LocationList::default();
-    let locations: Option<Vec<_>> = (0..count).map(|_| list.read(src)).collect();
-    let mut locations = locations?;
-    for location in &mut locations {
-        location.crc32c = read_checksum(src)?;
+    let mut columns = Vec::with_capacity(stripes);
+    for _ in 0..stripes {
+        let pages = usize::try_from(read_varint(src)?).ok()?;
+        let leaves = list.read_leaves(src, pages, paged)?;
+        columns.push(ColumnLocation { pages, leaves });
     }
-    Some(locations)
+    for column in &mut columns {
+        let locations = in_order(&mut column.leaves);
+        read_checksums(src, locations.into_iter())?;
+    }
+    Some(columns)
 }
 
 /// What is known about a leaf in a stripe: the first byte of its statistics.
@@ -359,7 +504,11 @@ fn read_bloom_locations(
     let (hashes, rest) = src.split_at_checked(stripes.checked_mul(leaves)?)?;
     *src = rest;
     let count = hashes.iter().filter(|&&k| k > 0).count();
-    let mut locations = read_locations(src, count)?.into_iter();
+    let mut list = LocationList::default();
+    let locations: Option<Vec<_>> = (0..count).map(|_| list.read(src)).collect();
+    let mut locations = locations?;
+    read_checksums(src, locations.iter_mut())?;
+    let mut locations = locations.into_iter();
     let filters = hashes.iter().map(|&k| {
         let bits = if k > 0 { locations.next() } else { None };
         bits.map(|bits| BloomLocation { bits, k })
@@ -368,8 +517,9 @@ fn read_bloom_locations(
 }
 
 /// For every stripe the number of groups, and for every group the number of its columns,
-/// their positions in the schema, the number of distinct rows, the location of the row
-/// numbers, and their encoding as JSON with its length.
+/// their positions in the schema, the number of distinct rows, the number of pages of the
+/// row numbers, where these are, see [`LocationList`], and their encoding as JSON with its
+/// length.
 fn write_groups(out: &mut Vec<u8>, stripes: &[StripeIndex]) -> Result<()> {
     for stripe in stripes {
         write_varint(out, stripe.groups.len() as u64);
@@ -379,9 +529,11 @@ fn write_groups(out: &mut Vec<u8>, stripes: &[StripeIndex]) -> Result<()> {
                 write_varint(out, column as u64);
             }
             write_varint(out, group.distinct);
-            write_varint(out, group.row_numbers.offset);
-            write_varint(out, group.row_numbers.length);
-            out.extend(group.row_numbers.crc32c.to_le_bytes());
+            let pages = group.row_numbers.pages.len();
+            write_varint(out, pages as u64);
+            let mut list = LocationList::default();
+            list.write_leaves(out, pages, std::iter::once(&group.row_numbers));
+            out.extend(list.checksums);
             write_bytes(out, &serde_json::to_vec(&group.encoding)?);
         }
     }
@@ -401,14 +553,14 @@ fn read_groups(src: &mut &[u8], stripes: usize) -> Option<Vec<Vec<GroupLocation>
             let columns = (0..list(src)?)
                 .map(|_| usize::try_from(read_varint(src)?).ok())
                 .collect::<Option<_>>()?;
+            let distinct = read_varint(src)?;
+            let pages = usize::try_from(read_varint(src)?).ok()?;
+            let mut row_numbers = LocationList::default().read_leaves(src, pages, &[true])?;
+            read_checksums(src, in_order(&mut row_numbers).into_iter())?;
             groups.push(GroupLocation {
                 columns,
-                distinct: read_varint(src)?,
-                row_numbers: LeafLocation {
-                    offset: read_varint(src)?,
-                    length: read_varint(src)?,
-                    crc32c: read_checksum(src)?,
-                },
+                distinct,
+                row_numbers: row_numbers.pop()?,
                 encoding: serde_json::from_slice(read_bytes(src)?).ok()?,
             });
         }
@@ -420,8 +572,14 @@ fn read_groups(src: &mut &[u8], stripes: usize) -> Option<Vec<Vec<GroupLocation>
 /// The leaves of a column in the order leaf, stripe. What the stripes know about a leaf is
 /// similar, so this compresses better than the order stripe, leaf.
 fn by_leaf(stripes: &[StripeIndex], column: usize) -> impl Iterator<Item = &LeafEntry> {
-    let leaves = stripes.first().map_or(0, |s| s.columns[column].len());
-    (0..leaves).flat_map(move |leaf| stripes.iter().map(move |s| &s.columns[column][leaf]))
+    let leaves = stripes
+        .first()
+        .map_or(0, |s| s.columns[column].leaves.len());
+    let of_leaf = move |leaf: usize| {
+        let entries = stripes.iter().map(move |s| &s.columns[column].leaves);
+        entries.map(move |leaves| &leaves[leaf])
+    };
+    (0..leaves).flat_map(of_leaf)
 }
 
 /// Change the order leaf, stripe to stripe, leaf.
@@ -513,6 +671,7 @@ pub(super) fn write_tail<W: Write + Seek>(
     dst: &mut W,
     body_start: u64,
     stripes: &[StripeIndex],
+    page_rows: usize,
     schema_crc32c: Option<u32>,
     header: &[u8; HEADER_LEN],
 ) -> Result<()> {
@@ -544,7 +703,11 @@ pub(super) fn write_tail<W: Write + Seek>(
         entries: Vec::new(),
         count: 0,
     };
-    let leaves = || stripes.iter().flat_map(|s| s.columns.iter().flatten());
+    let leaves = || {
+        stripes
+            .iter()
+            .flat_map(|s| s.columns.iter().flat_map(|c| &c.leaves))
+    };
     blocks.write_columns(BlockKind::Locations, columns, |out, column| {
         write_locations(out, stripes, column);
     })?;
@@ -576,6 +739,7 @@ pub(super) fn write_tail<W: Write + Seek>(
         count,
     } = blocks;
     let mut footer = schema_crc32c.unwrap_or(0).to_le_bytes().to_vec();
+    write_varint(&mut footer, page_rows as u64);
     write_varint(&mut footer, stripes.len() as u64);
     for stripe in stripes {
         write_varint(&mut footer, stripe.row_count);
@@ -702,17 +866,20 @@ impl<T> ColumnBlocks<T> {
 
 /// The footer, and the metadata blocks as far as they were needed.
 ///
-/// Lists about a column have an entry for every leaf of every stripe, in the order
-/// stripe, leaf.
+/// Lists about a column have an entry for every stripe, or for every leaf of every stripe
+/// in the order stripe, leaf.
 pub(super) struct Footer {
+    pub(super) page_rows: usize,
     pub(super) row_counts: Vec<u64>,
     /// Where the metadata blocks start, from the start of the file.
     pub(super) blocks_start: u64,
     body_length: u64,
     /// For every column, see [`leaf_types`](super::values::leaf_types).
     leaf_types: Vec<Vec<Option<ValueType>>>,
+    /// For every column, see [`paged_leaves`](crate::core::pages::paged_leaves).
+    paged_leaves: Vec<Vec<bool>>,
     tail: Tail,
-    locations: ColumnBlocks<Vec<LeafLocation>>,
+    locations: ColumnBlocks<Vec<ColumnLocation>>,
     statistics: ColumnBlocks<Vec<PhysicalColumnStats>>,
     value_sets: ColumnBlocks<Vec<Option<ContainmentFilter>>>,
     bloom_filters: ColumnBlocks<Vec<Option<BloomLocation>>>,
@@ -726,12 +893,13 @@ impl Footer {
     }
 
     /// `tail` ends with the footer, which has `length` bytes. The body starts at
-    /// `body_start`, and the schema has columns with `leaf_types`.
+    /// `body_start`, and the schema has columns with `leaf_types` and `paged_leaves`.
     pub(super) fn parse(
         tail: Tail,
         length: usize,
         body_start: u64,
         leaf_types: Vec<Vec<Option<ValueType>>>,
+        paged_leaves: Vec<Vec<bool>>,
     ) -> Result<Self> {
         let columns = leaf_types.len();
         let start = tail.start + (tail.bytes.len() - length) as u64;
@@ -746,6 +914,10 @@ impl Footer {
 
         // Compared before, see `schema_checksum`.
         read_checksum(src).ok_or_else(invalid)?;
+        let page_rows = read_varint(src)
+            .and_then(|rows| usize::try_from(rows).ok())
+            .filter(|&rows| rows > 0)
+            .ok_or_else(invalid)?;
         let stripes = count(src).ok_or_else(invalid)?;
         let row_counts: Option<Vec<u64>> = (0..stripes).map(|_| read_varint(src)).collect();
         let row_counts = row_counts.ok_or_else(invalid)?;
@@ -783,10 +955,12 @@ impl Footer {
             .ok_or_else(invalid)?;
 
         let mut footer = Self {
+            page_rows,
             row_counts,
             blocks_start,
             body_length: blocks_start - body_start,
             leaf_types,
+            paged_leaves,
             tail,
             locations: ColumnBlocks { blocks: Vec::new() },
             statistics: ColumnBlocks { blocks: Vec::new() },
@@ -847,21 +1021,28 @@ impl Footer {
         self.row_counts.len()
     }
 
+    /// One entry per stripe.
     pub(super) fn locations<R: Read + Seek>(
         &self,
         inner: &mut R,
         column: usize,
-    ) -> Result<&[LeafLocation]> {
+    ) -> Result<&[ColumnLocation]> {
         let decode = |src: &mut &[u8], column: usize| {
-            let count = self.stripes().checked_mul(self.leaf_types[column].len())?;
-            let locations = read_locations(src, count)?;
-            let inside = |l: &LeafLocation| l.offset + l.length <= self.body_length;
-            locations.iter().all(inside).then_some(locations)
+            let locations = read_locations(src, self.stripes(), &self.paged_leaves[column])?;
+            let mut parts = locations.iter().flat_map(|l| &l.leaves);
+            parts.all(|leaf| self.inside(leaf)).then_some(locations)
         };
         self.locations
             .column(inner, &self.tail, column, decode)?
             .map(Vec::as_slice)
             .ok_or_else(|| corrupted("a column has no location"))
+    }
+
+    /// Whether all parts of a leaf are in the body.
+    fn inside(&self, leaf: &LeafParts) -> bool {
+        let end = |part: &LeafLocation| part.offset.checked_add(part.length);
+        leaf.iter()
+            .all(|part| end(part).is_some_and(|end| end <= self.body_length))
     }
 
     /// `None` if the file has no statistics.
@@ -914,10 +1095,7 @@ impl Footer {
         };
         let raw = block.read(inner, &self.tail)?;
         let mut src = &raw[..];
-        let inside = |g: &GroupLocation| {
-            let end = g.row_numbers.offset.checked_add(g.row_numbers.length);
-            end.is_some_and(|end| end <= self.body_length)
-        };
+        let inside = |g: &GroupLocation| self.inside(&g.row_numbers);
         read_groups(&mut src, self.stripes())
             .filter(|groups| src.is_empty() && groups.iter().flatten().all(inside))
             .ok_or_else(|| corrupted("invalid column groups"))
@@ -951,19 +1129,50 @@ mod tests {
         (0..columns).map(column).collect()
     }
 
+    const PAGE_ROWS: usize = 100;
+
+    /// Every column has a leaf that is not cut into pages after the first.
+    fn paged(columns: usize) -> Vec<Vec<bool>> {
+        let types = types(columns).into_iter();
+        types
+            .map(|leaves| (0..leaves.len()).map(|leaf| leaf == 0).collect())
+            .collect()
+    }
+
+    fn location(seed: usize) -> LeafLocation {
+        match seed % 300 {
+            0 => LeafLocation::default(),
+            length => LeafLocation {
+                offset: (seed * 7919 % 100_000) as u64,
+                length: length as u64,
+                crc32c: seed as u32 * 65_537,
+            },
+        }
+    }
+
+    /// The parts of a leaf in a column with 0, 1 or 4 pages.
+    fn parts(seed: usize, pages: usize, paged: bool) -> LeafParts {
+        if pages < 2 || !paged {
+            return LeafParts {
+                shared: LeafLocation::default(),
+                pages: vec![location(seed)],
+            };
+        }
+        LeafParts {
+            shared: location(seed * 300 % 900),
+            pages: (0..pages).map(|page| location(seed + page)).collect(),
+        }
+    }
+
     /// Entries that differ, and where everything is missing now and then.
-    fn entry(ty: &Option<ValueType>, seed: usize) -> LeafEntry {
+    fn entry(ty: &Option<ValueType>, seed: usize, parts: LeafParts) -> LeafEntry {
         let value = |i: usize| match ty {
             Some(ValueType::Utf8) => MinMaxValue::Utf8(format!("text {i:06}")),
             _ => MinMaxValue::I64(i as i64 * 31 - 5000),
         };
         let known = ty.is_some() && !seed.is_multiple_of(5);
         LeafEntry {
-            location: LeafLocation {
-                offset: (seed * 7919 % 100_000) as u64,
-                length: (seed % 300) as u64,
-                crc32c: seed as u32 * 65_537,
-            },
+            parts: Arc::new(parts),
             stats: PhysicalColumnStats {
                 min: known.then(|| value(seed)),
                 max: known.then(|| value(seed + seed % 3)),
@@ -992,23 +1201,22 @@ mod tests {
                 row_count: 1000 + stripe as u64,
                 columns: types
                     .iter()
-                    .map(|leaves| {
-                        let leaves = leaves.iter().map(|ty| {
+                    .enumerate()
+                    .map(|(column, leaves)| {
+                        let pages = [4, 1, 0][(stripe + column / 3) % 3];
+                        let leaves = leaves.iter().enumerate().map(|(leaf, ty)| {
                             seed += 1;
-                            entry(ty, seed)
+                            entry(ty, seed, parts(seed, pages, leaf == 0))
                         });
-                        leaves.collect()
+                        let leaves = leaves.collect();
+                        ColumnEntry { pages, leaves }
                     })
                     .collect(),
                 groups: (0..stripe % 3)
                     .map(|group| GroupLocation {
                         columns: vec![group, group + 3],
                         distinct: 17,
-                        row_numbers: LeafLocation {
-                            offset: stripe as u64 * 100,
-                            length: 99,
-                            crc32c: 5,
-                        },
+                        row_numbers: parts(stripe, 1 + group * 3, true),
                         encoding: vec![CoderSpec::new("zstd").with_param("level", 6)],
                     })
                     .collect(),
@@ -1019,7 +1227,7 @@ mod tests {
     fn write(stripes: &[StripeIndex]) -> Vec<u8> {
         let mut file = Cursor::new(vec![0; BODY]);
         file.set_position(BODY as u64);
-        write_tail(&mut file, 0, stripes, Some(42), &HEADER).unwrap();
+        write_tail(&mut file, 0, stripes, PAGE_ROWS, Some(42), &HEADER).unwrap();
         file.into_inner()
     }
 
@@ -1038,12 +1246,13 @@ mod tests {
             bytes: file[range.clone()].to_vec(),
         };
         assert_eq!(Footer::schema_checksum(&tail.bytes)?, 42);
-        Footer::parse(tail, range.len(), 0, types(columns))
+        Footer::parse(tail, range.len(), 0, types(columns), paged(columns))
     }
 
     fn check(file: &[u8], stripes: &[StripeIndex]) {
         let columns = stripes[0].columns.len();
         let footer = open(file, columns).unwrap();
+        assert_eq!(footer.page_rows, PAGE_ROWS);
         let mut file = Cursor::new(file);
         assert!(
             footer
@@ -1054,9 +1263,15 @@ mod tests {
         let groups = footer.groups(&mut file).unwrap();
         assert!(groups.iter().eq(stripes.iter().map(|s| &s.groups)));
         for column in (0..columns).rev() {
-            let expected = || stripes.iter().flat_map(|s| &s.columns[column]);
+            let expected = || stripes.iter().flat_map(|s| &s.columns[column].leaves);
             let locations = footer.locations(&mut file, column).unwrap();
-            assert!(locations.iter().eq(expected().map(|leaf| &leaf.location)));
+            assert_eq!(locations.len(), stripes.len());
+            for (location, stripe) in locations.iter().zip(stripes) {
+                let expected = &stripe.columns[column];
+                assert_eq!(location.pages, expected.pages);
+                let leaves = expected.leaves.iter().map(|leaf| &*leaf.parts);
+                assert!(location.leaves.iter().eq(leaves));
+            }
             let stats = footer.statistics(&mut file, column).unwrap().unwrap();
             let expected_stats: Vec<_> = expected().map(|leaf| &leaf.stats).collect();
             assert_eq!(format!("{stats:?}"), format!("{expected_stats:?}"));
@@ -1097,8 +1312,9 @@ mod tests {
         let footer = footer_range(&file);
         let blocks_start = open(&file, 6).unwrap().blocks_start as usize;
 
-        // CRC32C, 2 stripes with row counts of 2 bytes, and the number of blocks.
-        let count_at = footer.start + 4 + 1 + 2 * 2;
+        // CRC32C, rows per page, 2 stripes with row counts of 2 bytes, and the number of
+        // blocks.
+        let count_at = footer.start + 4 + 1 + 1 + 2 * 2;
         let mut changed = file[footer.clone()].to_vec();
         changed[count_at - footer.start] += 1;
         let unknown = [200, 0, 3, 3, 0, 0, 0, 0];
@@ -1153,7 +1369,7 @@ mod tests {
         let decode = |i: usize, bytes: &[u8]| {
             let src = &mut &bytes[..];
             match i {
-                0 => read_locations(src, 6).is_some(),
+                0 => read_locations(src, 3, &paged(6)[1]).is_some(),
                 1 => read_statistics(src, 3, &types[1]).is_some(),
                 2 => read_value_sets(src, 3, &types[1]).is_some(),
                 3 => read_groups(src, 3).is_some(),
@@ -1162,7 +1378,7 @@ mod tests {
                         start: BODY as u64,
                         bytes: bytes.to_vec(),
                     };
-                    Footer::parse(tail, bytes.len(), 0, types.clone()).is_ok()
+                    Footer::parse(tail, bytes.len(), 0, types.clone(), paged(6)).is_ok()
                 }
             }
         };
@@ -1320,13 +1536,16 @@ mod tests {
             assert_eq!(column.decompose(&lt).unwrap().len(), stats.len());
             let leaves = stats.into_iter().zip(filters);
             let leaves = leaves.map(|(stats, filter)| LeafEntry {
-                location: LeafLocation::default(),
+                parts: Arc::default(),
                 stats,
                 filter,
             });
             let stripe = [StripeIndex {
                 row_count: 1,
-                columns: vec![leaves.collect()],
+                columns: vec![ColumnEntry {
+                    pages: 1,
+                    leaves: leaves.collect(),
+                }],
                 groups: Vec::new(),
             }];
             let mut bytes = Vec::new();
@@ -1337,7 +1556,7 @@ mod tests {
             let stats = read_statistics(src, 1, &types).unwrap();
             let sets = read_value_sets(src, 1, &types).unwrap();
             assert!(src.is_empty());
-            let written = &stripe[0].columns[0];
+            let written = &stripe[0].columns[0].leaves;
             assert_eq!((stats.len(), sets.len()), (written.len(), written.len()));
             for ((stats, set), leaf) in stats.iter().zip(&sets).zip(written) {
                 assert_eq!(format!("{stats:?}"), format!("{:?}", leaf.stats), "{lt:?}");

@@ -7,6 +7,8 @@
 
 use crate::{CoderRegistry, CoderSpec, ColumnData, DataType, Pipeline, ProtiumError, Result};
 
+use crate::core::pages::{PAGE_ROWS, page_ends, split};
+
 use super::candidates::{LeafCandidate, data_candidates, structural_candidates};
 use crate::schema::encodings::prim_coders;
 
@@ -31,17 +33,24 @@ pub fn measure_pipeline(
         stages.push(stage);
     }
     let pipeline = Pipeline::new(input_type, stages)?;
-    let encoded = pipeline.encode(data)?;
-    match encoded {
-        ColumnData::Bytes(b) => Ok(b.len()),
-        other => Err(ProtiumError::CoderFailed {
+    if pipeline.output_type() != DataType::Bytes {
+        return Err(ProtiumError::CoderFailed {
             coder: "optimizer".into(),
             reason: format!(
                 "pipeline did not terminate in Bytes (output type: {:?})",
-                other.data_type()
+                pipeline.output_type()
             ),
-        }),
+        });
     }
+    // The pages of nested values and of text have other lengths, but this is close enough
+    // to compare encodings.
+    let page = match input_type {
+        DataType::Bytes => 16 * PAGE_ROWS,
+        _ => PAGE_ROWS,
+    };
+    let ends = page_ends(data.len(), data.len().div_ceil(page).max(1), page);
+    let (shared, pages) = pipeline.encode_pages(split(data, &ends)?)?;
+    Ok(shared.len() + pages.iter().map(Vec::len).sum::<usize>())
 }
 
 /// Try a list of candidates and return `(best_label, best_coders)` for the one

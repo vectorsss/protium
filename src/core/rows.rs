@@ -9,6 +9,7 @@ use foldhash::HashMap;
 
 use super::coder::{ColumnData, DataType};
 use super::error::{ProtiumError, Result};
+use super::pages::{EncodedLeaf, changes, page_ends, pages_for, split};
 use super::parallel;
 use super::registry::{CoderRegistry, CoderSpec};
 use super::schema::{LogicalColumn, LogicalType, build_single_pipeline};
@@ -191,21 +192,24 @@ fn group_encodings(distinct: usize) -> [Vec<CoderSpec>; 2] {
 /// Encode the row numbers of a group with the encoding that suits them best.
 pub(crate) fn encode_row_numbers(
     rows: &DistinctRows,
+    page_rows: usize,
     threads: usize,
-) -> Result<(Vec<CoderSpec>, Vec<u8>)> {
+) -> Result<(Vec<CoderSpec>, EncodedLeaf)> {
     let registry = CoderRegistry::default();
-    let encode = |coders: Vec<CoderSpec>| {
-        let pipeline = build_single_pipeline(DataType::U32, &coders, "<column group>", &registry)?;
-        match pipeline.encode(ColumnData::U32(rows.ids.clone()))? {
-            ColumnData::Bytes(bytes) => Ok((coders, bytes)),
-            _ => Err(ProtiumError::Format("row numbers must become bytes".into())),
-        }
+    let count = pages_for(rows.ids.len(), changes(&rows.ids), page_rows);
+    let ends = page_ends(rows.ids.len(), count, page_rows);
+    let encode = |encoding: Vec<CoderSpec>| {
+        let pipeline =
+            build_single_pipeline(DataType::U32, &encoding, "<column group>", &registry)?;
+        let pages = split(ColumnData::U32(rows.ids.clone()), &ends)?;
+        let (shared, pages) = pipeline.encode_pages(pages)?;
+        Ok((encoding, EncodedLeaf::new(shared, pages)))
     };
     parallel::map(group_encodings(rows.first.len()).into(), threads, encode)
         .into_iter()
         .collect::<Result<Vec<_>>>()?
         .into_iter()
-        .min_by_key(|(_, bytes)| bytes.len())
+        .min_by_key(|(_, numbers)| numbers.len())
         .ok_or_else(|| ProtiumError::Format("no encoding for row numbers".into()))
 }
 

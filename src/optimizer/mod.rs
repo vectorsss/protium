@@ -40,6 +40,7 @@ pub mod recursive;
 
 use std::cmp::Reverse;
 
+use crate::core::pages::{PAGE_ROWS, encode_column};
 use crate::core::parallel;
 use crate::{
     CoderRegistry, CoderSpec, ColumnSpec, LogicalColumn, LogicalType, ProtiumError, Result, Schema,
@@ -134,10 +135,7 @@ pub use picker::{measure_pipeline, pick_best_leaf};
 /// Measure the total compressed byte count when encoding `lc` using the
 /// pipeline declared in `spec`.
 ///
-/// This is the promoted form of `encode_one_column` from
-/// `examples/compare_codecs.rs`.  It builds physical pipelines from the
-/// `ColumnSpec`, decomposes `lc` into physical leaf columns, runs each through
-/// its pipeline, and sums the output byte counts.
+/// The column is encoded like a stripe with its rows, in pages if it has many.
 ///
 /// Returns an error if any pipeline stage fails (type mismatch, unknown coder,
 /// invalid encoding, etc.).
@@ -149,15 +147,7 @@ pub fn measure_encoding(
     let schema = Schema::new(vec![spec.clone()]);
     let all_pipelines = schema.resolve_all(registry)?;
     let pipes = &all_pipelines[0];
-    let parts = lc.decompose(&spec.logical_type)?;
-    let mut total = 0usize;
-    for (part, pipe) in parts.into_iter().zip(pipes.iter()) {
-        let encoded = pipe.encode(part)?;
-        if let crate::ColumnData::Bytes(b) = encoded {
-            total += b.len();
-        }
-    }
-    Ok(total)
+    Ok(encode_column(lc, &spec.logical_type, pipes, PAGE_ROWS)?.len())
 }
 
 // ---------------------------------------------------------------------------

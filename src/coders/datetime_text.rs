@@ -1,4 +1,4 @@
-use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType};
+use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType, EncodedPages};
 use crate::core::error::{ProtiumError, Result};
 
 use super::pcodec::Pcodec;
@@ -31,6 +31,9 @@ const ID: &str = "datetime_text";
 /// [1] [separators: 5 bytes] [point: u8] [digits: u8] [omit zero: u8] [length of suffix: u8]
 ///     [suffix] [times: pco i64]
 /// ```
+///
+/// Pages have the same layout. They share everything before the zstd frame or the times,
+/// and what these share.
 ///
 /// The times count units of `10^-digits` seconds since 1970, without regard to any time
 /// zone in the suffix.
@@ -83,20 +86,68 @@ impl DatetimeText {
         let Some((format, times)) = parse(src) else {
             return Ok(None);
         };
-        let mut out = vec![DATETIMES];
-        out.extend_from_slice(&format.separators);
-        out.extend_from_slice(&[
-            format.point,
-            format.digits as u8,
-            u8::from(format.omit_zero),
-            format.suffix.len() as u8,
-        ]);
-        out.extend_from_slice(format.suffix);
+        let mut out = format.write();
         out.extend(bytes(self.times.encode_block(&ColumnData::I64(times))?)?);
         Ok(Some(out))
     }
 
+    fn encode_datetime_pages(&self, pages: &[&[u8]]) -> Result<Option<EncodedPages>> {
+        // Together, because a page alone may not show the whole format.
+        let text = pages.concat();
+        let Some((format, times)) = parse(&text) else {
+            return Ok(None);
+        };
+        let ticks = ticks_per_second(format.digits);
+        let mut times = times.into_iter();
+        let mut time_pages = Vec::with_capacity(pages.len());
+        for page in pages {
+            let mut left = page.len();
+            let mut of_page = Vec::with_capacity(left / SECONDS_LEN);
+            while left > 0 {
+                let Some(time) = times.next() else {
+                    return Ok(None);
+                };
+                let Some(rest) = left.checked_sub(format.len(ticks, time)) else {
+                    // The page ends within a value.
+                    return Ok(None);
+                };
+                left = rest;
+                of_page.push(time);
+            }
+            time_pages.push(ColumnData::I64(of_page));
+        }
+        let mut encoded = self.times.encode_pages(&time_pages)?;
+        let mut shared = format.write();
+        shared.extend(encoded.shared);
+        encoded.shared = shared;
+        Ok(Some(encoded))
+    }
+
     fn decode_datetimes(&self, src: &[u8]) -> Result<Vec<u8>> {
+        let (format, times) = Format::read(src)?;
+        let times = ColumnData::Bytes(times.to_vec());
+        format.write_all(self.times.decode_block(&times)?)
+    }
+}
+
+impl<'a> Format<'a> {
+    /// The start of a block of datetimes.
+    fn write(&self) -> Vec<u8> {
+        let mut out = vec![DATETIMES];
+        out.extend_from_slice(&self.separators);
+        out.extend_from_slice(&[
+            self.point,
+            self.digits as u8,
+            u8::from(self.omit_zero),
+            self.suffix.len() as u8,
+        ]);
+        out.extend_from_slice(self.suffix);
+        out
+    }
+
+    /// The inverse of [`write`](Format::write) without the first byte. Also returns what
+    /// follows.
+    fn read(src: &'a [u8]) -> Result<(Self, &'a [u8])> {
         let truncated = || corrupted("truncated block");
         let (&separators, rest) = src.split_first_chunk().ok_or_else(truncated)?;
         let (&[point, digits, omit_zero, suffix_len], rest) =
@@ -114,17 +165,32 @@ impl DatetimeText {
         if format.digits > MAX_DIGITS {
             return Err(corrupted("too many digits in the fraction"));
         }
-        let ColumnData::I64(times) = self
-            .times
-            .decode_block(&ColumnData::Bytes(times.to_vec()))?
-        else {
+        Ok((format, times))
+    }
+
+    /// The length of the text of `time`.
+    fn len(&self, ticks: i64, time: i64) -> usize {
+        let fraction = match self.has_fraction(time.rem_euclid(ticks)) {
+            true => 1 + self.digits,
+            false => 0,
+        };
+        SECONDS_LEN + fraction + self.suffix.len()
+    }
+
+    fn has_fraction(&self, fraction: i64) -> bool {
+        self.digits > 0 && !(self.omit_zero && fraction == 0)
+    }
+
+    /// The text of all `times`.
+    fn write_all(&self, times: ColumnData) -> Result<Vec<u8>> {
+        let ColumnData::I64(times) = times else {
             return Err(corrupted("unexpected type"));
         };
-        let ticks = ticks_per_second(format.digits);
+        let ticks = ticks_per_second(self.digits);
         let mut out =
-            Vec::with_capacity(times.len() * (SECONDS_LEN + 1 + format.digits + suffix.len()));
+            Vec::with_capacity(times.len() * (SECONDS_LEN + 1 + self.digits + self.suffix.len()));
         for time in times {
-            write(&mut out, &format, ticks, time)
+            write(&mut out, self, ticks, time)
                 .ok_or_else(|| corrupted("a year with more than four digits"))?;
         }
         Ok(out)
@@ -302,7 +368,7 @@ fn write(out: &mut Vec<u8>, format: &Format<'_>, ticks: i64, time: i64) -> Optio
     write_digits(&mut text[14..16], time % 3600 / 60);
     write_digits(&mut text[17..], time % 60);
     out.extend_from_slice(&text);
-    if format.digits > 0 && !(format.omit_zero && fraction == 0) {
+    if format.has_fraction(fraction) {
         out.push(format.point);
         let start = out.len();
         out.resize(start + format.digits, 0);
@@ -381,6 +447,39 @@ impl BlockCoder for DatetimeText {
         match src.split_first() {
             Some((&TEXT, text)) => self.text.decode_block(&ColumnData::Bytes(text.to_vec())),
             Some((&DATETIMES, block)) => Ok(ColumnData::Bytes(self.decode_datetimes(block)?)),
+            _ => Err(corrupted("unknown layout")),
+        }
+    }
+
+    fn encode_pages(&self, pages: &[ColumnData]) -> Result<EncodedPages> {
+        let sources = pages.iter().map(|page| page.as_bytes(ID));
+        let datetimes = self.encode_datetime_pages(&sources.collect::<Result<Vec<_>>>()?)?;
+        let mut text = self.text.encode_pages(pages)?;
+        text.shared.insert(0, TEXT);
+        let size = |encoded: &EncodedPages| {
+            encoded.shared.len() + encoded.pages.iter().map(ColumnData::len).sum::<usize>()
+        };
+        Ok(match datetimes {
+            Some(datetimes) if size(&datetimes) <= size(&text) => datetimes,
+            _ => text,
+        })
+    }
+
+    fn decode_pages(&self, shared: &[u8], pages: &[ColumnData]) -> Result<Vec<ColumnData>> {
+        match shared.split_first() {
+            // The pages may share nothing but the layout.
+            Some((&TEXT, [])) => {
+                let pages = pages.iter().map(|page| self.text.decode_block(page));
+                pages.collect()
+            }
+            Some((&TEXT, shared)) => self.text.decode_pages(shared, pages),
+            Some((&DATETIMES, shared)) => {
+                let (format, shared) = Format::read(shared)?;
+                let pages = self.times.decode_pages(shared, pages)?.into_iter();
+                pages
+                    .map(|times| format.write_all(times).map(ColumnData::Bytes))
+                    .collect()
+            }
             _ => Err(corrupted("unknown layout")),
         }
     }

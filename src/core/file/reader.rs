@@ -3,22 +3,26 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::sync::Arc;
 
-use super::concat::concat_logical_columns;
+use super::concat::{concat_column_data, concat_logical_columns};
 use super::footer::{
-    Footer, GroupLocation, LeafEntry, LeafLocation, StripeIndex, Tail, write_schema, write_tail,
+    ColumnEntry, ColumnLocation, Footer, GroupLocation, LeafEntry, LeafLocation, LeafParts,
+    StripeIndex, Tail, write_schema, write_tail,
 };
+use super::parts::{StoredLeaves, read_parts};
 use super::values::leaf_types;
-use super::writer::{StoredLeaves, resolve_and_validate_pipelines};
+use super::writer::resolve_and_validate_pipelines;
 use super::{
     CATALOG_SCHEMA_SLOT_LEN, FLAG_COLUMN_GROUPS, FLAG_EXTERNAL_SCHEMA, FLAGS_AT,
     FLAGS_INCOMPAT_MASK, HEADER_LEN, KNOWN_INCOMPAT_FLAGS, MAGIC, MAX_FORMAT_VERSION,
-    SchemaResolver, TRAILER_LEN, VERSION_AT, file_header,
+    SchemaResolver, TRAILER_LEN, VERSION_AT, file_header, in_column,
 };
-use crate::core::coder::{ColumnData, DataType};
+use crate::core::coder::{ColumnData, DataType, MAX_RUN};
 use crate::core::error::{ProtiumError, Result};
 use crate::core::footer_stats::{ContainmentFilter, PhysicalColumnStats};
+use crate::core::pages::{EncodedLeaf, paged_leaves};
 use crate::core::pipeline::Pipeline;
 use crate::core::registry::CoderRegistry;
 use crate::core::rows::{can_group, take_rows};
@@ -35,10 +39,12 @@ use crate::core::schema::{LogicalColumn, Schema, build_single_pipeline};
 pub struct ProtiumReader<R: Read + Seek> {
     inner: R,
     meta: Arc<MetadataInner>,
-    /// Row numbers of column groups, by their place in the file. All columns of a
-    /// group need the same ones.
-    row_numbers: HashMap<(u64, u64), Arc<Vec<u32>>>,
+    /// Row numbers of column groups, which all columns of a group need.
+    row_numbers: HashMap<RowNumbersKey, Arc<Vec<u32>>>,
 }
+
+/// Which row numbers: those of a stripe, of a group in it, and of some pages.
+type RowNumbersKey = (usize, usize, Range<usize>);
 
 /// How much of the end of a file is read at once when it is opened.
 const TAIL_LEN: u64 = 64 * 1024;
@@ -268,7 +274,14 @@ impl<R: Read + Seek> ProtiumReader<R> {
         let schema = schema?;
         let pipelines = schema.resolve_all(registry)?;
         let types = schema.columns.iter().map(|c| leaf_types(&c.logical_type));
-        let footer = Footer::parse(tail, footer_len, body_start, types.collect())?;
+        let paged = schema.columns.iter().map(|c| paged_leaves(&c.logical_type));
+        let footer = Footer::parse(
+            tail,
+            footer_len,
+            body_start,
+            types.collect(),
+            paged.collect(),
+        )?;
         let groups = footer.groups(&mut inner)?;
 
         let mut group_pipelines = Vec::with_capacity(groups.len());
@@ -509,14 +522,17 @@ impl<R: Read + Seek> ProtiumReader<R> {
         let meta = &self.meta;
         let mut seen = HashSet::new();
         let mut shared = 0;
-        let mut count = |location: &LeafLocation| {
-            if location.length > 0 && !seen.insert(location.offset) {
-                shared += location.length;
+        let mut count = |leaf: &LeafParts| {
+            for location in leaf.iter() {
+                if location.length > 0 && !seen.insert(location.offset) {
+                    shared += location.length;
+                }
             }
         };
         for column in 0..meta.pipelines.len() {
             let locations = meta.footer.locations(&mut self.inner, column)?;
-            locations.iter().for_each(&mut count);
+            let leaves = locations.iter().flat_map(|location| &location.leaves);
+            leaves.for_each(&mut count);
         }
         let groups = meta.groups.iter().flatten();
         groups.for_each(|group| count(&group.row_numbers));
@@ -527,7 +543,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
     /// Zero if the file has no groups. See [`Schema::with_column_groups`].
     pub fn group_bytes(&self) -> u64 {
         let groups = self.meta.groups.iter().flatten();
-        groups.map(|g| g.row_numbers.length).sum()
+        groups.map(|g| g.row_numbers.length()).sum()
     }
 
     /// The column groups of a stripe: the names of their columns, and how many distinct
@@ -567,8 +583,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
         columns
             .map(|(column, spec)| {
                 let locations = meta.footer.locations(&mut self.inner, column)?;
-                let total = locations.iter().map(|location| location.length).sum();
-                Ok((spec.name.clone(), total))
+                Ok((spec.name.clone(), total_length(locations)))
             })
             .collect()
     }
@@ -578,7 +593,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
     pub(crate) fn column_bytes(&mut self, name: &str) -> Result<u64> {
         let column = self.locate(name, 0)?;
         let locations = self.meta.footer.locations(&mut self.inner, column)?;
-        Ok(locations.iter().map(|location| location.length).sum())
+        Ok(total_length(locations))
     }
 
     /// Approximate on-disk region sizes: `(header_bytes, body_bytes, footer_bytes)`.
@@ -620,6 +635,41 @@ impl<R: Read + Seek> ProtiumReader<R> {
         self.read_column_piece(idx, stripe_idx)
     }
 
+    /// Read the given rows of a column. Rows are counted from the start of the file.
+    ///
+    /// Only the pages with these rows are read and decoded, so a few rows of a large file
+    /// take far less time than a stripe. See
+    /// [`with_page_rows`](crate::ProtiumWriter::with_page_rows).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the column or a row does not exist, or if the data is damaged.
+    pub fn read_rows(&mut self, name: &str, rows: Range<u64>) -> Result<LogicalColumn> {
+        let column = self.locate(name, 0)?;
+        if rows.start > rows.end || rows.end > self.row_count() {
+            return Err(ProtiumError::Format(format!(
+                "rows {}..{} out of range (have {})",
+                rows.start,
+                rows.end,
+                self.row_count()
+            )));
+        }
+        let mut pieces = Vec::new();
+        let mut start = 0;
+        for (stripe, count) in self.stripe_row_counts().into_iter().enumerate() {
+            let from = rows.start.clamp(start, start + count) - start;
+            let to = rows.end.clamp(start, start + count) - start;
+            start += count;
+            if from < to {
+                pieces.push(self.read_stripe_rows(column, stripe, from as usize..to as usize)?);
+            }
+        }
+        if pieces.is_empty() {
+            return self.read_stripe_rows(column, 0, 0..0);
+        }
+        self.join_stripes(column, pieces)
+    }
+
     /// Read a logical column across *all* stripes, concatenating results.
     ///
     /// Each stripe of a `Dictionary` column has its own dictionary. They are
@@ -638,18 +688,21 @@ impl<R: Read + Seek> ProtiumReader<R> {
             return self.read_column_piece(idx, 0);
         }
 
-        let logical_type = self.meta.schema.columns[idx].logical_type.clone();
         let mut pieces = Vec::with_capacity(stripe_count);
         for s_idx in 0..stripe_count {
             pieces.push(self.read_column_piece(idx, s_idx)?);
         }
-        concat_logical_columns(pieces, &logical_type).map_err(|e| match e {
-            ProtiumError::Schema { reason, .. } => ProtiumError::Schema {
-                column: name.into(),
-                reason,
-            },
-            other => other,
-        })
+        self.join_stripes(idx, pieces)
+    }
+
+    fn join_stripes(&self, column: usize, mut pieces: Vec<LogicalColumn>) -> Result<LogicalColumn> {
+        if pieces.len() == 1
+            && let Some(piece) = pieces.pop()
+        {
+            return Ok(piece);
+        }
+        let spec = &self.meta.schema.columns[column];
+        concat_logical_columns(pieces, &spec.logical_type).map_err(|e| in_column(&spec.name, e))
     }
 
     /// Project a subset of columns into a new `.protium` file (a column "slice").
@@ -725,32 +778,37 @@ impl<R: Read + Seek> ProtiumReader<R> {
         let new_body_start = dst.stream_position()?;
 
         // --- Copy leaf bytes verbatim, recomputing offsets, reusing metadata ---
-        let body_start = self.meta.body_start;
+        let meta = Arc::clone(&self.meta);
+        let body_start = meta.body_start;
         let mut stored = StoredLeaves::default();
         let mut new_stripes = Vec::with_capacity(groups.len());
         for (stripe_idx, mut groups) in groups.into_iter().enumerate() {
             let mut new_columns = Vec::with_capacity(col_indices.len());
             for (&column, name) in col_indices.iter().zip(columns) {
                 let stats = self.stripe_column_stats(stripe_idx, name)?;
-                let mut leaves = Vec::with_capacity(stats.len());
-                for (leaf, stats) in stats.into_iter().enumerate() {
-                    let mut location = self.location(stripe_idx, column, leaf)?;
-                    let bytes = location.read(&mut self.inner, body_start, "<slice>")?;
-                    location.offset =
-                        stored.write(&mut dst, new_body_start, &bytes, blake3::hash(&bytes))?;
+                let location = &meta.footer.locations(&mut self.inner, column)?[stripe_idx];
+                let leaves = read_leaves(&mut self.inner, body_start, &location.leaves)?;
+                let parts = stored.write(&mut dst, new_body_start, &leaves)?;
+                let mut leaves = Vec::with_capacity(parts.len());
+                for (leaf, (parts, stats)) in parts.into_iter().zip(stats).enumerate() {
                     leaves.push(LeafEntry {
-                        location,
+                        parts,
                         stats,
                         filter: self.leaf_filter(stripe_idx, column, leaf)?,
                     });
                 }
-                new_columns.push(leaves);
+                new_columns.push(ColumnEntry {
+                    pages: location.pages,
+                    leaves,
+                });
             }
             for group in &mut groups {
-                let numbers = &mut group.row_numbers;
-                let bytes = numbers.read(&mut self.inner, body_start, COLUMN_GROUP)?;
-                numbers.offset =
-                    stored.write(&mut dst, new_body_start, &bytes, blake3::hash(&bytes))?;
+                let numbers = std::slice::from_ref(&group.row_numbers);
+                let numbers = read_leaves(&mut self.inner, body_start, numbers)?;
+                let parts = stored.write(&mut dst, new_body_start, &numbers)?;
+                if let Some(parts) = parts.first() {
+                    group.row_numbers = LeafParts::clone(parts);
+                }
             }
             new_stripes.push(StripeIndex {
                 row_count: self.meta.footer.row_counts[stripe_idx],
@@ -763,6 +821,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
             &mut dst,
             new_body_start,
             &new_stripes,
+            meta.footer.page_rows,
             Some(schema_crc32c),
             &header,
         )?;
@@ -846,98 +905,282 @@ impl<R: Read + Seek> ProtiumReader<R> {
     }
 
     fn read_column_piece(&mut self, col_idx: usize, stripe_idx: usize) -> Result<LogicalColumn> {
+        let rows = self.meta.footer.row_counts[stripe_idx] as usize;
+        self.read_stripe_rows(col_idx, stripe_idx, 0..rows)
+    }
+
+    /// Read some rows of a column in one stripe, which must have them.
+    fn read_stripe_rows(
+        &mut self,
+        col_idx: usize,
+        stripe_idx: usize,
+        rows: Range<usize>,
+    ) -> Result<LogicalColumn> {
         let meta = Arc::clone(&self.meta);
-        let spec = &meta.schema.columns[col_idx];
-        let pipes = &meta.pipelines[col_idx];
+        let location = &meta.footer.locations(&mut self.inner, col_idx)?[stripe_idx];
         let groups = &meta.groups[stripe_idx];
         let group = groups
             .iter()
             .position(|group| group.columns.contains(&col_idx));
         // A group stores only its distinct rows.
-        let row_count = match group {
+        let stored_rows = match group {
             Some(group) => groups[group].distinct as usize,
             None => meta.footer.row_counts[stripe_idx] as usize,
         };
-        let column_name = spec.name.clone();
-
-        // Leaf-path names (dotted) for richer error context on CRC / decode
-        // failures inside a deeply-nested type: failures must pinpoint the
-        // failing leaf.
-        let physical_field_names = spec.logical_type.physical_fields();
-
-        let mut physical_parts = Vec::with_capacity(pipes.len());
-        for (leaf, (pipe, field)) in pipes.iter().zip(&physical_field_names).enumerate() {
-            let location = self.location(stripe_idx, col_idx, leaf)?;
-            let bytes = location
-                .read(&mut self.inner, meta.body_start, &column_name)
-                .map_err(|e| match e {
-                    ProtiumError::Corrupted { coder, reason } => ProtiumError::Corrupted {
-                        coder,
-                        reason: format!("stripe {stripe_idx} leaf '{}' {reason}", field.role),
-                    },
-                    e => ProtiumError::Schema {
-                        column: column_name.clone(),
-                        reason: format!(
-                            "reading physical column bytes for leaf '{}': {e}",
-                            field.role
-                        ),
-                    },
-                })?;
-            let decoded =
-                pipe.decode(ColumnData::Bytes(bytes))
-                    .map_err(|e| ProtiumError::Schema {
-                        column: column_name.clone(),
-                        reason: format!("leaf '{}': {e}", field.role),
-                    })?;
-            physical_parts.push(decoded);
-        }
-
-        let column = LogicalColumn::compose(physical_parts, &spec.logical_type, row_count)
-            .map_err(|e| match e {
-                ProtiumError::Schema { reason, .. } => ProtiumError::Schema {
-                    column: column_name.clone(),
-                    reason,
-                },
-                other => other,
-            })?;
-        match group {
-            Some(group) => take_rows(&column, &self.row_numbers(stripe_idx, group)?),
-            None => Ok(column),
-        }
-    }
-
-    fn location(&mut self, stripe_idx: usize, column: usize, leaf: usize) -> Result<LeafLocation> {
-        let entry = stripe_idx * self.leaf_count(column) + leaf;
-        let locations = self.meta.footer.locations(&mut self.inner, column)?;
-        Ok(locations[entry])
-    }
-
-    /// The row numbers of a column group.
-    fn row_numbers(&mut self, stripe_idx: usize, group_idx: usize) -> Result<Arc<Vec<u32>>> {
-        let numbers = &self.meta.groups[stripe_idx][group_idx].row_numbers;
-        let rows = self.meta.footer.row_counts[stripe_idx] as usize;
-        let key = (numbers.offset, numbers.length);
-        if let Some(ids) = self.row_numbers.get(&key).filter(|ids| ids.len() == rows) {
-            return Ok(Arc::clone(ids));
-        }
-        let bytes = numbers.read(&mut self.inner, self.meta.body_start, COLUMN_GROUP)?;
-        let pipeline = &self.meta.group_pipelines[stripe_idx][group_idx];
-        let ids = match pipeline.decode(ColumnData::Bytes(bytes))? {
-            ColumnData::U32(ids) if ids.len() == rows => Arc::new(ids),
-            _ => {
-                return Err(ProtiumError::Corrupted {
-                    coder: COLUMN_GROUP.into(),
-                    reason: format!("stripe {stripe_idx} does not have {rows} row numbers"),
-                });
-            }
+        let name = &meta.schema.columns[col_idx].name;
+        let invalid = |reason: &str| ProtiumError::Corrupted {
+            coder: name.clone(),
+            reason: format!("stripe {stripe_idx} {reason}"),
         };
+
+        if location.pages == 0 {
+            let valid = (1..=MAX_RUN).contains(&stored_rows)
+                && can_group(&meta.schema.columns[col_idx].logical_type);
+            if !valid {
+                return Err(invalid("cannot have a single row"));
+            }
+            // The footer alone does not prove that a group has so many rows.
+            let count = match group {
+                Some(group) => self.row_numbers(stripe_idx, group, rows)?.len(),
+                None => rows.len(),
+            };
+            let first = self.read_pages(col_idx, stripe_idx, location, 1, 1, &[0])?;
+            return take_rows(&first, &vec![0; count]);
+        }
+        let page_rows = match location.pages {
+            1 => stored_rows.max(1),
+            pages if pages == stored_rows.div_ceil(meta.footer.page_rows) => meta.footer.page_rows,
+            pages => return Err(invalid(&format!("cannot have {pages} pages"))),
+        };
+
+        let Some(group) = group else {
+            let first = rows.start / page_rows;
+            let pages: Vec<usize> = (first..rows.end.div_ceil(page_rows).max(first + 1)).collect();
+            // No rows at the end of the stripe would be in a page that does not exist.
+            let pages = if rows.is_empty() { vec![0] } else { pages };
+            let column = self.read_pages(
+                col_idx,
+                stripe_idx,
+                location,
+                stored_rows,
+                page_rows,
+                &pages,
+            )?;
+            if rows.len() == column.row_count() {
+                return Ok(column);
+            }
+            let start = if rows.is_empty() {
+                0
+            } else {
+                rows.start - first * page_rows
+            };
+            return column.slice(start, rows.len());
+        };
+
+        let mut ids = self.row_numbers(stripe_idx, group, rows)?;
+        let page_count = stored_rows.div_ceil(page_rows).max(1);
+        let mut needed = vec![page_count == 1; page_count];
+        if page_count > 1 {
+            for &id in ids.iter() {
+                *needed
+                    .get_mut(id as usize / page_rows)
+                    .ok_or_else(|| invalid("has a row number out of range"))? = true;
+            }
+            // Without any row, a page tells the type.
+            needed[0] |= ids.is_empty();
+        }
+        let pages: Vec<usize> = (0..page_count).filter(|&page| needed[page]).collect();
+        let table = self.read_pages(
+            col_idx,
+            stripe_idx,
+            location,
+            stored_rows,
+            page_rows,
+            &pages,
+        )?;
+        if pages.len() < page_count {
+            // How many rows are left out before every page.
+            let mut skipped = vec![0; page_count];
+            let mut missing = 0usize;
+            for (page, &needed) in needed.iter().enumerate() {
+                skipped[page] = missing;
+                missing += if needed { 0 } else { page_rows };
+            }
+            let of_table = ids.iter().map(|&id| {
+                let id = id as usize;
+                (id - skipped[id / page_rows]) as u32
+            });
+            ids = Arc::new(of_table.collect());
+        }
+        take_rows(&table, &ids)
+    }
+
+    /// Read and decode some pages of a column, which stores `rows` rows in pages of
+    /// `page_rows`. Returns the rows of these pages one after the other.
+    fn read_pages(
+        &mut self,
+        col_idx: usize,
+        stripe_idx: usize,
+        location: &ColumnLocation,
+        rows: usize,
+        page_rows: usize,
+        pages: &[usize],
+    ) -> Result<LogicalColumn> {
+        let spec = &self.meta.schema.columns[col_idx];
+        // What needs to be read for every leaf: what its pages share, and pages.
+        let mut wanted: Vec<LeafLocation> = Vec::new();
+        for leaf in &location.leaves {
+            wanted.push(leaf.shared);
+            match &leaf.pages[..] {
+                [page] => wanted.push(*page),
+                all => wanted.extend(pages.iter().map(|&page| all[page])),
+            }
+        }
+        let parts = read_parts(&mut self.inner, self.meta.body_start, &wanted).map_err(|e| {
+            ProtiumError::Schema {
+                column: spec.name.clone(),
+                reason: format!("reading the bytes of stripe {stripe_idx}: {e}"),
+            }
+        })?;
+        let mut parts = parts.into_iter().zip(&wanted);
+
+        // Leaf-path names (dotted), so that errors tell which leaf of a nested type is
+        // damaged.
+        let fields = spec.logical_type.physical_fields();
+        let pipelines = &self.meta.pipelines[col_idx];
+        let mut leaves = Vec::with_capacity(fields.len());
+        for ((leaf, field), pipeline) in location.leaves.iter().zip(&fields).zip(pipelines) {
+            let count = if leaf.pages.len() == 1 {
+                1
+            } else {
+                pages.len()
+            };
+            let of_leaf: Vec<_> = parts.by_ref().take(1 + count).collect();
+            for (bytes, location) in &of_leaf {
+                let what = format!("stripe {stripe_idx} leaf '{}'", field.role);
+                if location.length > 0 {
+                    location.check(bytes, &spec.name).map_err(|e| match e {
+                        ProtiumError::Corrupted { coder, reason } => ProtiumError::Corrupted {
+                            coder,
+                            reason: format!("{what} {reason}"),
+                        },
+                        e => e,
+                    })?;
+                }
+            }
+            let of_leaf = of_leaf.into_iter().map(|(bytes, _)| bytes).collect();
+            let decoded = decode_leaf(pipeline, of_leaf).map_err(|e| ProtiumError::Schema {
+                column: spec.name.clone(),
+                reason: format!("leaf '{}': {e}", field.role),
+            })?;
+            leaves.push(decoded);
+        }
+
+        let of_page = |&page: &usize| page_rows.min(rows - page * page_rows);
+        let rows = pages.iter().map(of_page).sum();
+        LogicalColumn::compose(leaves, &spec.logical_type, rows)
+            .map_err(|e| in_column(&spec.name, e))
+    }
+
+    /// The row numbers of a column group for some rows of a stripe.
+    fn row_numbers(
+        &mut self,
+        stripe_idx: usize,
+        group_idx: usize,
+        rows: Range<usize>,
+    ) -> Result<Arc<Vec<u32>>> {
+        let location = &self.meta.groups[stripe_idx][group_idx].row_numbers;
+        let stripe_rows = self.meta.footer.row_counts[stripe_idx] as usize;
+        let invalid = |what: &str| ProtiumError::Corrupted {
+            coder: COLUMN_GROUP.into(),
+            reason: format!("stripe {stripe_idx} does not have {what}"),
+        };
+        let page_rows = match location.pages.len() {
+            1 => stripe_rows.max(1),
+            pages if pages == stripe_rows.div_ceil(self.meta.footer.page_rows) => {
+                self.meta.footer.page_rows
+            }
+            _ => return Err(invalid("the right number of pages")),
+        };
+        let pages = if rows.is_empty() {
+            0..1
+        } else {
+            rows.start / page_rows..rows.end.div_ceil(page_rows)
+        };
+        let from = pages.start * page_rows;
+        let wanted = (pages.end * page_rows).min(stripe_rows) - from;
+        let exactly = |ids: &Arc<Vec<u32>>| {
+            if rows.len() == ids.len() {
+                return Arc::clone(ids);
+            }
+            let start = rows.start.saturating_sub(from).min(ids.len() - rows.len());
+            Arc::new(ids[start..start + rows.len()].to_vec())
+        };
+
+        let key = (stripe_idx, group_idx, pages.clone());
+        if let Some(ids) = self.row_numbers.get(&key) {
+            return Ok(exactly(ids));
+        }
+        let mut parts = vec![location.shared];
+        parts.extend(&location.pages[pages]);
+        let bytes = read_parts(&mut self.inner, self.meta.body_start, &parts)?;
+        for (bytes, part) in bytes.iter().zip(&parts) {
+            if part.length > 0 {
+                part.check(bytes, COLUMN_GROUP)?;
+            }
+        }
+        let pipeline = &self.meta.group_pipelines[stripe_idx][group_idx];
+        let ids = match decode_leaf(pipeline, bytes)? {
+            ColumnData::U32(ids) if ids.len() == wanted => Arc::new(ids),
+            _ => return Err(invalid(&format!("{stripe_rows} row numbers"))),
+        };
+        let exact = exactly(&ids);
         let kept: usize = self.row_numbers.values().map(|ids| ids.len()).sum();
-        if kept + rows > MAX_ROW_NUMBERS {
+        if kept + wanted > MAX_ROW_NUMBERS {
             self.row_numbers.clear();
         }
-        self.row_numbers.insert(key, Arc::clone(&ids));
-        Ok(ids)
+        self.row_numbers.insert(key, ids);
+        Ok(exact)
     }
+}
+
+/// Decode what the pages of a leaf share and at least one page.
+fn decode_leaf(pipeline: &Pipeline, mut parts: Vec<Vec<u8>>) -> Result<ColumnData> {
+    let mut pages = parts.split_off(1);
+    let shared = parts.pop().unwrap_or_default();
+    if shared.is_empty()
+        && pages.len() == 1
+        && let Some(page) = pages.pop()
+    {
+        return pipeline.decode(ColumnData::Bytes(page));
+    }
+    concat_column_data(pipeline.decode_pages(&shared, pages)?)
+}
+
+/// Read all parts of some leaves and compare their checksums.
+fn read_leaves<R: Read + Seek>(
+    inner: &mut R,
+    body_start: u64,
+    leaves: &[LeafParts],
+) -> Result<Vec<EncodedLeaf>> {
+    let locations: Vec<LeafLocation> = leaves.iter().flat_map(LeafParts::iter).copied().collect();
+    let parts = read_parts(inner, body_start, &locations)?;
+    for (bytes, location) in parts.iter().zip(&locations) {
+        if location.length > 0 {
+            location.check(bytes, "<slice>")?;
+        }
+    }
+    let mut parts = parts.into_iter();
+    let leaves = leaves.iter().map(|leaf| {
+        let shared = parts.next().unwrap_or_default();
+        EncodedLeaf::new(shared, parts.by_ref().take(leaf.pages.len()).collect())
+    });
+    Ok(leaves.collect())
+}
+
+fn total_length(locations: &[ColumnLocation]) -> u64 {
+    let leaves = locations.iter().flat_map(|location| &location.leaves);
+    leaves.map(LeafParts::length).sum()
 }
 
 fn read_range<R: Read + Seek>(inner: &mut R, start: u64, end: u64) -> Result<Vec<u8>> {

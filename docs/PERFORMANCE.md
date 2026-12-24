@@ -320,7 +320,7 @@ For a 1 M-row × 105-column `.protium` file with default writer settings:
 |---|---:|---:|---|
 | Schema header (zstd-compressed JSON) | 1.1 KB | < 0.01 % | `METADATA_ZSTD_LEVEL = 3` |
 | Body (encoded column data) | ~95 MB | > 99 % | Per-column pipeline output |
-| Footer and metadata blocks | 10 KB single-stripe / 0.26 MB at 100 stripes | < 0.3 % | Per-stripe per-column index entries, min/max and small sets of distinct values |
+| Footer and metadata blocks | 10 KB single-stripe / 0.26 MB at 100 stripes | < 0.3 % | Per-stripe per-column index entries, the places of the pages, min/max and small sets of distinct values |
 | Per-stripe min/max stats | included in footer | — | a few bytes per leaf |
 | Per-stripe distinct values | included in footer | — | At most 256 values and 8 KB of text per column per stripe |
 | Bloom filters | 0 by default | — | Opt-in per column; ~1.2 bytes per distinct value per stripe, outside the footer |

@@ -1,7 +1,7 @@
 use pco::ChunkConfig;
 
-use super::pco_chunks::{self, compress, decompress};
-use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType};
+use super::pco_chunks::{self, compress, compress_pages, decompress, decompress_pages};
+use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType, EncodedPages};
 use crate::core::error::{ProtiumError, Result};
 
 const ID: &str = "pcodec";
@@ -61,50 +61,80 @@ impl Coder for Pcodec {
     }
 }
 
+/// Evaluates `$body` with `$variant` as the variant of [`ColumnData`] for a data type.
+macro_rules! with_variant {
+    ($data_type:expr, $variant:ident => $body:expr) => {
+        with_variant!($data_type, $variant => $body,
+            [I8, I16, I32, I64, U8, U16, U32, U64, F16, F32, F64])
+    };
+    ($data_type:expr, $variant:ident => $body:expr, [$($name:ident),*]) => {
+        match $data_type {
+            $(DataType::$name => {
+                use ColumnData::$name as $variant;
+                $body
+            })*
+            DataType::Bytes => unreachable!("validated in new()"),
+        }
+    };
+}
+
+impl Pcodec {
+    fn wrong_type(&self) -> ProtiumError {
+        ProtiumError::RuntimeType {
+            coder: ID.into(),
+            expected: self.data_type,
+        }
+    }
+}
+
+fn not_bytes() -> ProtiumError {
+    ProtiumError::RuntimeType {
+        coder: ID.into(),
+        expected: DataType::Bytes,
+    }
+}
+
 impl BlockCoder for Pcodec {
     fn encode_block(&self, input: &ColumnData) -> Result<ColumnData> {
-        let bytes = match (self.data_type, input) {
-            (DataType::I8, ColumnData::I8(xs)) => compress::<i8>(ID, xs, &self.config)?,
-            (DataType::I16, ColumnData::I16(xs)) => compress::<i16>(ID, xs, &self.config)?,
-            (DataType::I32, ColumnData::I32(xs)) => compress::<i32>(ID, xs, &self.config)?,
-            (DataType::I64, ColumnData::I64(xs)) => compress::<i64>(ID, xs, &self.config)?,
-            (DataType::U8, ColumnData::U8(xs)) => compress::<u8>(ID, xs, &self.config)?,
-            (DataType::U16, ColumnData::U16(xs)) => compress::<u16>(ID, xs, &self.config)?,
-            (DataType::U32, ColumnData::U32(xs)) => compress::<u32>(ID, xs, &self.config)?,
-            (DataType::U64, ColumnData::U64(xs)) => compress::<u64>(ID, xs, &self.config)?,
-            (DataType::F16, ColumnData::F16(xs)) => compress::<half::f16>(ID, xs, &self.config)?,
-            (DataType::F32, ColumnData::F32(xs)) => compress::<f32>(ID, xs, &self.config)?,
-            (DataType::F64, ColumnData::F64(xs)) => compress::<f64>(ID, xs, &self.config)?,
-            _ => {
-                return Err(ProtiumError::RuntimeType {
-                    coder: self.id().into(),
-                    expected: self.data_type,
-                });
-            }
-        };
+        let bytes = with_variant!(self.data_type, Numbers => match input {
+            Numbers(xs) => compress(ID, xs, &self.config)?,
+            _ => return Err(self.wrong_type()),
+        });
         Ok(ColumnData::Bytes(bytes))
     }
 
     fn decode_block(&self, input: &ColumnData) -> Result<ColumnData> {
         let ColumnData::Bytes(src) = input else {
-            return Err(ProtiumError::RuntimeType {
-                coder: self.id().into(),
-                expected: DataType::Bytes,
-            });
+            return Err(not_bytes());
         };
-        Ok(match self.data_type {
-            DataType::I8 => ColumnData::I8(decompress::<i8>(ID, src)?),
-            DataType::I16 => ColumnData::I16(decompress::<i16>(ID, src)?),
-            DataType::I32 => ColumnData::I32(decompress::<i32>(ID, src)?),
-            DataType::I64 => ColumnData::I64(decompress::<i64>(ID, src)?),
-            DataType::U8 => ColumnData::U8(decompress::<u8>(ID, src)?),
-            DataType::U16 => ColumnData::U16(decompress::<u16>(ID, src)?),
-            DataType::U32 => ColumnData::U32(decompress::<u32>(ID, src)?),
-            DataType::U64 => ColumnData::U64(decompress::<u64>(ID, src)?),
-            DataType::F16 => ColumnData::F16(decompress::<half::f16>(ID, src)?),
-            DataType::F32 => ColumnData::F32(decompress::<f32>(ID, src)?),
-            DataType::F64 => ColumnData::F64(decompress::<f64>(ID, src)?),
-            _ => unreachable!("validated in new()"),
-        })
+        Ok(with_variant!(self.data_type, Numbers => Numbers(decompress(ID, src)?)))
+    }
+
+    fn encode_pages(&self, pages: &[ColumnData]) -> Result<EncodedPages> {
+        let (shared, pages) = with_variant!(self.data_type, Numbers => {
+            let mut slices = Vec::with_capacity(pages.len());
+            for page in pages {
+                let Numbers(xs) = page else {
+                    return Err(self.wrong_type());
+                };
+                slices.push(&xs[..]);
+            }
+            compress_pages(ID, &slices, &self.config)?
+        });
+        Ok(EncodedPages::new(shared, pages))
+    }
+
+    fn decode_pages(&self, shared: &[u8], pages: &[ColumnData]) -> Result<Vec<ColumnData>> {
+        let mut slices = Vec::with_capacity(pages.len());
+        for page in pages {
+            let ColumnData::Bytes(bytes) = page else {
+                return Err(not_bytes());
+            };
+            slices.push(&bytes[..]);
+        }
+        Ok(with_variant!(self.data_type, Numbers => {
+            let pages = decompress_pages(ID, shared, &slices)?;
+            pages.into_iter().map(Numbers).collect()
+        }))
     }
 }

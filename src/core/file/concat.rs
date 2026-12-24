@@ -11,18 +11,11 @@ pub(super) fn concat_logical_columns(
     use LogicalColumn as LC;
     match lt {
         LogicalType::Primitive { .. } => {
-            let mut out: Option<ColumnData> = None;
-            for p in pieces {
-                let LC::Primitive(d) = p else {
-                    return Err(schema_err("concat: expected Primitive pieces"));
-                };
-                out = Some(match out {
-                    None => d,
-                    Some(acc) => concat_column_data(acc, d)?,
-                });
-            }
-            out.map(LC::Primitive)
-                .ok_or_else(|| schema_err("concat: no pieces provided for Primitive"))
+            let pieces = pieces.into_iter().map(|p| match p {
+                LC::Primitive(d) => Ok(d),
+                _ => Err(schema_err("concat: expected Primitive pieces")),
+            });
+            concat_column_data(pieces.collect::<Result<_>>()?).map(LC::Primitive)
         }
         LogicalType::Utf8 => {
             let mut all: Vec<String> = Vec::new();
@@ -333,63 +326,30 @@ fn schema_err(msg: &str) -> ProtiumError {
     }
 }
 
-fn concat_column_data(a: ColumnData, b: ColumnData) -> Result<ColumnData> {
-    if a.data_type() != b.data_type() {
-        return Err(schema_err(&format!(
-            "concat: type mismatch {:?} vs {:?}",
-            a.data_type(),
-            b.data_type()
-        )));
+/// Join columns of one type. There must be at least one.
+pub(super) fn concat_column_data(pieces: Vec<ColumnData>) -> Result<ColumnData> {
+    macro_rules! concat {
+        ($first:ident, $rest:ident, $total:ident, $($variant:ident),*) => {
+            match $first {
+                $(ColumnData::$variant(mut all) => {
+                    all.reserve_exact($total - all.len());
+                    for piece in $rest {
+                        let ColumnData::$variant(piece) = piece else {
+                            return Err(schema_err("concat: the pieces differ in type"));
+                        };
+                        all.extend_from_slice(&piece);
+                    }
+                    ColumnData::$variant(all)
+                })*
+            }
+        };
     }
-    Ok(match (a, b) {
-        (ColumnData::I8(mut x), ColumnData::I8(y)) => {
-            x.extend(y);
-            ColumnData::I8(x)
-        }
-        (ColumnData::I16(mut x), ColumnData::I16(y)) => {
-            x.extend(y);
-            ColumnData::I16(x)
-        }
-        (ColumnData::I32(mut x), ColumnData::I32(y)) => {
-            x.extend(y);
-            ColumnData::I32(x)
-        }
-        (ColumnData::I64(mut x), ColumnData::I64(y)) => {
-            x.extend(y);
-            ColumnData::I64(x)
-        }
-        (ColumnData::U8(mut x), ColumnData::U8(y)) => {
-            x.extend(y);
-            ColumnData::U8(x)
-        }
-        (ColumnData::U16(mut x), ColumnData::U16(y)) => {
-            x.extend(y);
-            ColumnData::U16(x)
-        }
-        (ColumnData::U32(mut x), ColumnData::U32(y)) => {
-            x.extend(y);
-            ColumnData::U32(x)
-        }
-        (ColumnData::U64(mut x), ColumnData::U64(y)) => {
-            x.extend(y);
-            ColumnData::U64(x)
-        }
-        (ColumnData::F16(mut x), ColumnData::F16(y)) => {
-            x.extend(y);
-            ColumnData::F16(x)
-        }
-        (ColumnData::F32(mut x), ColumnData::F32(y)) => {
-            x.extend(y);
-            ColumnData::F32(x)
-        }
-        (ColumnData::F64(mut x), ColumnData::F64(y)) => {
-            x.extend(y);
-            ColumnData::F64(x)
-        }
-        (ColumnData::Bytes(mut x), ColumnData::Bytes(y)) => {
-            x.extend(y);
-            ColumnData::Bytes(x)
-        }
-        _ => unreachable!("types compared above"),
-    })
+    let total: usize = pieces.iter().map(ColumnData::len).sum();
+    let mut rest = pieces.into_iter();
+    let first = rest
+        .next()
+        .ok_or_else(|| schema_err("concat: no pieces provided"))?;
+    Ok(concat!(
+        first, rest, total, I8, I16, I32, I64, U8, U16, U32, U64, F16, F32, F64, Bytes
+    ))
 }

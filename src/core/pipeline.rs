@@ -2,6 +2,7 @@ use std::fmt;
 
 use super::coder::{AccessPattern, CoderKind, ColumnData, DataType, StageCoder};
 use super::error::{ProtiumError, Result};
+use super::sections::{push_section, take_section};
 
 /// An ordered chain of [`StageCoder`]s that encodes or decodes a single
 /// physical column.
@@ -128,4 +129,87 @@ impl Pipeline {
         }
         Ok(current)
     }
+
+    /// Encode a column in pages that can be decoded on their own. Returns what the pages
+    /// share, which may be nothing, and the bytes of every page. A single page is encoded
+    /// like in [`encode`](Pipeline::encode), and shares nothing.
+    ///
+    /// The pipeline must end in [`DataType::Bytes`].
+    pub fn encode_pages(&self, mut pages: Vec<ColumnData>) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+        if pages.iter().any(|page| page.data_type() != self.input_type) {
+            return Err(ProtiumError::RuntimeType {
+                coder: "<pipeline input>".into(),
+                expected: self.input_type,
+            });
+        }
+        let mut shared = Vec::new();
+        for stage in &self.stages {
+            pages = match stage {
+                StageCoder::NonBlock(c) => {
+                    let pages = pages.iter().map(|page| c.encode(page));
+                    pages.collect::<Result<_>>()?
+                }
+                StageCoder::Block(c) if pages.len() == 1 => vec![c.encode_block(&pages[0])?],
+                StageCoder::Block(c) => {
+                    let encoded = c.encode_pages(&pages)?;
+                    shared.push(encoded.shared);
+                    encoded.pages
+                }
+            };
+        }
+        let pages = pages.into_iter().map(|page| match page {
+            ColumnData::Bytes(bytes) => Ok(bytes),
+            _ => Err(ProtiumError::RuntimeType {
+                coder: "<pipeline output>".into(),
+                expected: DataType::Bytes,
+            }),
+        });
+        Ok((join_shared(&shared), pages.collect::<Result<_>>()?))
+    }
+
+    /// Decode some of the pages that [`encode_pages`](Pipeline::encode_pages) returned.
+    pub fn decode_pages(&self, shared: &[u8], pages: Vec<Vec<u8>>) -> Result<Vec<ColumnData>> {
+        let block_stages = self.stages.iter().filter(|s| s.kind() == CoderKind::Block);
+        let mut shared = split_shared(shared, block_stages.count())?;
+        let mut pages: Vec<_> = pages.into_iter().map(ColumnData::Bytes).collect();
+        for stage in self.stages.iter().rev() {
+            let one_by_one: Result<Vec<_>> = match stage {
+                StageCoder::NonBlock(c) => pages.iter().map(|page| c.decode(page)).collect(),
+                StageCoder::Block(c) => match shared.pop() {
+                    Some(shared) if !shared.is_empty() => c.decode_pages(shared, &pages),
+                    _ => pages.iter().map(|page| c.decode_block(page)).collect(),
+                },
+            };
+            pages = one_by_one?;
+        }
+        Ok(pages)
+    }
+}
+
+/// Put what the pages share in every block stage into one buffer. It is empty if they
+/// share nothing at all.
+fn join_shared(stages: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some((last, others)) = stages.split_last()
+        && stages.iter().any(|shared| !shared.is_empty())
+    {
+        for shared in others {
+            push_section(&mut out, shared);
+        }
+        out.extend_from_slice(last);
+    }
+    out
+}
+
+/// The inverse of [`join_shared`].
+fn split_shared(mut shared: &[u8], stages: usize) -> Result<Vec<&[u8]>> {
+    if shared.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(stages);
+    for _ in 1..stages {
+        out.push(take_section("<pipeline>", &mut shared)?);
+    }
+    out.push(shared);
+    Ok(out)
 }
