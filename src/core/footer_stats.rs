@@ -13,7 +13,6 @@
 use std::hash::Hash;
 
 use foldhash::HashSet;
-use half::f16;
 use serde::{Deserialize, Serialize};
 
 use super::coder::ColumnData;
@@ -194,7 +193,7 @@ impl MinMaxValue {
 /// NaN and infinities are left out of them, and long strings are truncated. Use
 /// [`lower_bound`](Self::lower_bound) and [`upper_bound`](Self::upper_bound) to
 /// decide whether a stripe can be skipped.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PhysicalColumnStats {
     /// Minimum finite value across non-null rows. `None` if there is none.
     pub min: Option<MinMaxValue>,
@@ -240,22 +239,6 @@ impl PhysicalColumnStats {
             _ => true,
         }
     }
-}
-
-/// Whether a physical leaf holds NaN or infinities, which min/max leave out.
-/// `None` for leaves that are not floats.
-pub(super) fn leaf_has_non_finite(part: &ColumnData) -> Option<bool> {
-    match part {
-        ColumnData::F16(v) => Some(any_not_finite(v)),
-        ColumnData::F32(v) => Some(any_not_finite(v)),
-        ColumnData::F64(v) => Some(any_not_finite(v)),
-        _ => None,
-    }
-}
-
-fn any_not_finite<F: TotalOrder>(values: &[F]) -> bool {
-    // Without stopping early, so that the compiler can check many values at once.
-    values.iter().fold(false, |any, x| any | !x.finite())
 }
 
 // ---------------------------------------------------------------------------
@@ -851,47 +834,6 @@ pub(super) fn compute_filters_for_logical_column(
 // Min/max computation
 // ---------------------------------------------------------------------------
 
-/// Compute (min, max) from a [`ColumnData`].
-///
-/// For float types, NaN and infinities are excluded. Returns `(None, None)` if
-/// no value remains.
-fn compute_min_max(part: &ColumnData) -> (Option<MinMaxValue>, Option<MinMaxValue>) {
-    // Integer variants are all `min()`/`max()` over `Ord`, re-wrapped in the
-    // matching `MinMaxValue` variant. `$variant` names both the `ColumnData`
-    // and `MinMaxValue` arm (they share spelling for every integer width).
-    macro_rules! int_min_max {
-        ($($variant:ident),* $(,)?) => {
-            match part {
-                $(ColumnData::$variant(v) => {
-                    if v.is_empty() { return (None, None); }
-                    // SAFETY: v is non-empty as checked above.
-                    let min = *v.iter().min().unwrap();
-                    let max = *v.iter().max().unwrap();
-                    return (Some(MinMaxValue::$variant(min)), Some(MinMaxValue::$variant(max)));
-                })*
-                _ => {}
-            }
-        };
-    }
-    int_min_max!(I8, I16, I32, I64, U8, U16, U32, U64);
-    // JSON cannot represent NaN or infinity, so they are left out here and reported by
-    // `leaf_has_non_finite` instead. -0.0 is before 0.0, as in Arrow's comparisons.
-    macro_rules! float_min_max {
-        ($values:expr, $to_value:expr) => {
-            finite_bounds($values).map(|(min, max)| ($to_value(min), $to_value(max)))
-        };
-    }
-    let bounds = match part {
-        ColumnData::F16(v) => float_min_max!(v, |x: f16| MinMaxValue::F16(x.to_f32())),
-        ColumnData::F32(v) => float_min_max!(v, MinMaxValue::F32),
-        ColumnData::F64(v) => float_min_max!(v, MinMaxValue::F64),
-        // Integer variants returned early above; only `Bytes` remains here and
-        // carries no orderable min/max.
-        _ => None,
-    };
-    bounds.unzip()
-}
-
 /// Truncate a string to at most `STATS_TRUNCATE_BYTES` bytes, respecting
 /// UTF-8 character boundaries.
 fn truncate_str(s: &str) -> String {
@@ -945,252 +887,186 @@ pub(crate) fn encode_binary_stat(b: &[u8]) -> String {
     out
 }
 
-/// One (min, max, null_count) triplet per physical leaf in declaration order.
-pub(super) type LeafStats = Vec<(Option<MinMaxValue>, Option<MinMaxValue>, Option<u64>)>;
+/// The statistics of a leaf without nulls whose values are described by `min` and `max`.
+fn leaf_stats(min: Option<MinMaxValue>, max: Option<MinMaxValue>) -> PhysicalColumnStats {
+    PhysicalColumnStats {
+        min,
+        max,
+        null_count: Some(0),
+        has_non_finite: None,
+    }
+}
+
+/// The statistics of a leaf that holds structure, such as offsets, and not values.
+fn structure_leaf() -> PhysicalColumnStats {
+    leaf_stats(None, None)
+}
+
+/// The statistics of a leaf from its smallest and largest value.
+fn bounded_leaf<T: Ord>(values: &[T], to_value: impl Fn(&T) -> MinMaxValue) -> PhysicalColumnStats {
+    leaf_stats(
+        values.iter().min().map(&to_value),
+        values.iter().max().map(&to_value),
+    )
+}
+
+/// The statistics of a leaf of floats.
+///
+/// JSON cannot represent NaN or infinity, so the bounds leave them out, and
+/// `has_non_finite` tells whether there are any. -0.0 is before 0.0, as in Arrow's
+/// comparisons.
+fn float_leaf<F: TotalOrder>(
+    values: &[F],
+    to_value: impl Fn(F) -> MinMaxValue,
+) -> PhysicalColumnStats {
+    let bounds = finite_bounds(values).map(|(min, max)| (to_value(min), to_value(max)));
+    let (min, max) = bounds.unzip();
+    // Without stopping early, so that the compiler can check many values at once.
+    let any_not_finite = values.iter().fold(false, |any, x| any | !x.finite());
+    PhysicalColumnStats {
+        has_non_finite: Some(any_not_finite),
+        ..leaf_stats(min, max)
+    }
+}
+
+fn number_leaf(data: &ColumnData) -> PhysicalColumnStats {
+    use MinMaxValue as V;
+    match data {
+        ColumnData::I8(v) => bounded_leaf(v, |&x| V::I8(x)),
+        ColumnData::I16(v) => bounded_leaf(v, |&x| V::I16(x)),
+        ColumnData::I32(v) => bounded_leaf(v, |&x| V::I32(x)),
+        ColumnData::I64(v) => bounded_leaf(v, |&x| V::I64(x)),
+        ColumnData::U8(v) => bounded_leaf(v, |&x| V::U8(x)),
+        ColumnData::U16(v) => bounded_leaf(v, |&x| V::U16(x)),
+        ColumnData::U32(v) => bounded_leaf(v, |&x| V::U32(x)),
+        ColumnData::U64(v) => bounded_leaf(v, |&x| V::U64(x)),
+        ColumnData::F16(v) => float_leaf(v, |x| V::F16(x.to_f32())),
+        ColumnData::F32(v) => float_leaf(v, V::F32),
+        ColumnData::F64(v) => float_leaf(v, V::F64),
+        ColumnData::Bytes(_) => structure_leaf(),
+    }
+}
 
 /// Compute per-leaf statistics for a `LogicalColumn` before it is decomposed
 /// into `ColumnData` parts.
 ///
 /// Returns one entry per physical field in the same order as
 /// `logical_type.physical_fields()`. For non-leaf-bearing roles (e.g. the
-/// `present` bitmap of a Nullable, offsets of a List) the entry has all
-/// `None`s so the vector length always matches `physical_fields().len()`.
+/// `present` bitmap of a Nullable, offsets of a List) the entry has no bounds.
 pub(super) fn compute_stats_for_logical_column(
     data: &LogicalColumn,
     lt: &LogicalType,
-) -> LeafStats {
+) -> Vec<PhysicalColumnStats> {
+    use LogicalColumn as LC;
+    use LogicalType as LT;
     match (data, lt) {
-        // --- Primitive leaf ---
-        (LogicalColumn::Primitive(d), _) => {
-            let (mn, mx) = compute_min_max(d);
-            vec![(mn, mx, Some(0))]
+        (LC::Primitive(d), _) => {
+            vec![number_leaf(d)]
         }
-        // --- Utf8 leaf ---
-        (LogicalColumn::Utf8(strings), LogicalType::Utf8) => {
-            // offsets physical field: no stats
-            // data physical field: lex min/max on the strings
-            let (mn, mx) = match (strings.iter().min(), strings.iter().max()) {
-                (Some(min), Some(max)) => (
-                    Some(MinMaxValue::Utf8(truncate_str(min))),
-                    Some(MinMaxValue::Utf8(truncate_str(max))),
-                ),
-                _ => (None, None),
-            };
-            // [offsets, data]
-            vec![(None, None, Some(0)), (mn, mx, Some(0))]
+        // [offsets, data]
+        (LC::Utf8(strings), LT::Utf8) => {
+            let data = bounded_leaf(strings, |s| MinMaxValue::Utf8(truncate_str(s)));
+            vec![structure_leaf(), data]
         }
-        // --- Binary leaf ---
-        (LogicalColumn::Binary(blobs), LogicalType::Binary) => {
-            let min_blob = blobs.iter().min_by(|a, b| a.as_slice().cmp(b.as_slice()));
-            let max_blob = blobs.iter().max_by(|a, b| a.as_slice().cmp(b.as_slice()));
-            let (mn, mx) = match (min_blob, max_blob) {
-                (Some(mn_b), Some(mx_b)) => (
-                    Some(MinMaxValue::Binary(encode_binary_stat(mn_b))),
-                    Some(MinMaxValue::Binary(encode_binary_stat(mx_b))),
-                ),
-                _ => (None, None),
-            };
-            vec![(None, None, Some(0)), (mn, mx, Some(0))]
+        (LC::Binary(blobs), LT::Binary) => {
+            let data = bounded_leaf(blobs, |b| MinMaxValue::Binary(encode_binary_stat(b)));
+            vec![structure_leaf(), data]
         }
-        // --- Dictionary{inner} ---
-        (LogicalColumn::Dictionary { dictionary, .. }, LogicalType::Dictionary { inner }) => {
-            // Delegate to the inner column's stats, then append no-stats for the indices leaf.
+        // The dictionary's entries are the column's values. The indices come last.
+        (LC::Dictionary { dictionary, .. }, LT::Dictionary { inner }) => {
             let mut result = compute_stats_for_logical_column(dictionary, inner);
-            result.push((None, None, Some(0))); // indices leaf
+            result.push(structure_leaf());
             result
         }
-        // --- Struct: recurse into each field ---
-        (
-            LogicalColumn::Struct { fields: col_fields },
-            LogicalType::Struct {
-                fields: spec_fields,
-            },
-        ) => {
-            let mut result = Vec::new();
-            for ((_, col), spec) in col_fields.iter().zip(spec_fields.iter()) {
-                result.extend(compute_stats_for_logical_column(col, &spec.logical_type));
-            }
-            result
-        }
-        // --- List: offsets (no stats) + inner leaves ---
-        (LogicalColumn::List { values, .. }, LogicalType::List { inner }) => {
-            let mut result = vec![(None, None, Some(0u64))]; // offsets
+        (LC::Struct { fields: columns }, LT::Struct { fields: specs }) => columns
+            .iter()
+            .zip(specs)
+            .flat_map(|((_, col), spec)| compute_stats_for_logical_column(col, &spec.logical_type))
+            .collect(),
+        // Offsets come first.
+        (LC::List { values, .. }, LT::List { inner }) => {
+            let mut result = vec![structure_leaf()];
             result.extend(compute_stats_for_logical_column(values, inner));
             result
         }
-        // --- Map: offsets (no stats) + key leaves + value leaves ---
-        (LogicalColumn::Map { keys, values, .. }, LogicalType::Map { key, value }) => {
-            let mut result = vec![(None, None, Some(0u64))]; // offsets
+        (LC::Map { keys, values, .. }, LT::Map { key, value }) => {
+            let mut result = vec![structure_leaf()];
             result.extend(compute_stats_for_logical_column(keys, key));
             result.extend(compute_stats_for_logical_column(values, value));
             result
         }
-        // --- Nullable (recursive): present bitmap (no stats) + inner leaves ---
-        (LogicalColumn::Nullable { present, value }, LogicalType::Nullable { inner }) => {
+        // The null flags come first and count the nulls. The rest describes the values
+        // that are not null.
+        (LC::Nullable { present, value }, LT::Nullable { inner }) => {
             let null_count = present.iter().filter(|&&p| !p).count() as u64;
-            let mut result = vec![(None, None, Some(null_count))]; // present bitmap
-            // Inner stats are computed on the compacted (non-null) inner values.
+            let mut result = vec![PhysicalColumnStats {
+                null_count: Some(null_count),
+                ..structure_leaf()
+            }];
             result.extend(compute_stats_for_logical_column(value, inner));
             result
         }
-        // --- Union: tag (no stats) + per-variant leaves ---
-        (
-            LogicalColumn::Union {
-                variants: col_variants,
-                ..
-            },
-            LogicalType::Union {
-                variants: spec_variants,
-            },
-        ) => {
-            let mut result = vec![(None, None, Some(0u64))]; // tag
-            for ((_, col), (_, spec_lt)) in col_variants.iter().zip(spec_variants.iter()) {
-                result.extend(compute_stats_for_logical_column(col, spec_lt));
+        // The tags come first.
+        (LC::Union { variants, .. }, LT::Union { variants: specs }) => {
+            let mut result = vec![structure_leaf()];
+            for ((_, col), (_, spec)) in variants.iter().zip(specs) {
+                result.extend(compute_stats_for_logical_column(col, spec));
             }
             result
         }
-        // --- Bool ---
-        (LogicalColumn::Bool(values), LogicalType::Bool) => {
-            let min = values.iter().min().map(|&v| MinMaxValue::Bool(v));
-            let max = values.iter().max().map(|&v| MinMaxValue::Bool(v));
-            vec![(min, max, Some(0))]
-        }
-        // --- Decimal128: two I64 leaves; stats on both raw halves.
-        //     Store as typed Decimal128 variants for correct value-level comparison.
-        (LogicalColumn::Decimal128 { values }, LogicalType::Decimal128 { precision, scale }) => {
-            let (Some(min_v), Some(max_v)) =
-                (values.iter().copied().min(), values.iter().copied().max())
-            else {
-                return vec![(None, None, Some(0u64)), (None, None, Some(0u64))];
-            };
-            let min_high = (min_v >> 64) as i64;
-            let min_low = min_v as i64;
-            let max_high = (max_v >> 64) as i64;
-            let max_low = max_v as i64;
-            // Both leaves carry the same min/max as typed Decimal128 values.
-            // The high-word leaf gets the typed stat; the low-word leaf gets None
-            // (the typed variant already encodes both halves unambiguously).
-            let min_mmv = MinMaxValue::Decimal128 {
-                high: min_high,
-                low: min_low,
+        (LC::Bool(values), LT::Bool) => vec![bounded_leaf(values, |&v| MinMaxValue::Bool(v))],
+        // The leaves hold the two halves of the values. The first one has the bounds of
+        // the whole values.
+        (LC::Decimal128 { values }, LT::Decimal128 { precision, scale }) => {
+            let to_value = |&v: &i128| MinMaxValue::Decimal128 {
+                high: (v >> 64) as i64,
+                low: v as i64,
                 precision: *precision,
                 scale: *scale,
             };
-            let max_mmv = MinMaxValue::Decimal128 {
-                high: max_high,
-                low: max_low,
+            vec![bounded_leaf(values, to_value), structure_leaf()]
+        }
+        (LC::Date32 { values }, LT::Date { unit }) => {
+            let to_value = |&value: &i32| MinMaxValue::Date {
+                value: value.into(),
+                unit: *unit,
+            };
+            vec![bounded_leaf(values, to_value)]
+        }
+        (LC::Date64 { values }, LT::Date { unit }) => {
+            let to_value = |&value: &i64| MinMaxValue::Date { value, unit: *unit };
+            vec![bounded_leaf(values, to_value)]
+        }
+        (LC::Datetime { values }, LT::Datetime { unit, timezone }) => {
+            let to_value = |&value: &i64| MinMaxValue::Datetime {
+                value,
+                unit: *unit,
+                timezone: timezone.clone(),
+            };
+            vec![bounded_leaf(values, to_value)]
+        }
+        (LC::Time { values }, LT::Time { unit }) => {
+            let to_value = |&value: &i64| MinMaxValue::Time { value, unit: *unit };
+            vec![bounded_leaf(values, to_value)]
+        }
+        (LC::Duration { values }, LT::Duration { unit }) => {
+            let to_value = |&value: &i64| MinMaxValue::Duration { value, unit: *unit };
+            vec![bounded_leaf(values, to_value)]
+        }
+        // The first of the four leaves has the bounds of the whole values.
+        (LC::Decimal256 { values }, LT::Decimal256 { precision, scale }) => {
+            let to_value = |&value: &I256| MinMaxValue::Decimal256 {
+                value,
                 precision: *precision,
                 scale: *scale,
             };
-            vec![
-                (Some(min_mmv), Some(max_mmv), Some(0)),
-                (None, None, Some(0)),
-            ]
-        }
-        // --- Date32 ---
-        (LogicalColumn::Date32 { values }, LogicalType::Date { unit }) => {
-            let (mn, mx) = match (values.iter().copied().min(), values.iter().copied().max()) {
-                (Some(min_v), Some(max_v)) => (
-                    Some(MinMaxValue::Date {
-                        value: min_v as i64,
-                        unit: *unit,
-                    }),
-                    Some(MinMaxValue::Date {
-                        value: max_v as i64,
-                        unit: *unit,
-                    }),
-                ),
-                _ => (None, None),
-            };
-            vec![(mn, mx, Some(0))]
-        }
-        // --- Date64 ---
-        (LogicalColumn::Date64 { values }, LogicalType::Date { unit }) => {
-            let (mn, mx) = match (values.iter().copied().min(), values.iter().copied().max()) {
-                (Some(min_v), Some(max_v)) => (
-                    Some(MinMaxValue::Date {
-                        value: min_v,
-                        unit: *unit,
-                    }),
-                    Some(MinMaxValue::Date {
-                        value: max_v,
-                        unit: *unit,
-                    }),
-                ),
-                _ => (None, None),
-            };
-            vec![(mn, mx, Some(0))]
-        }
-        // --- Datetime ---
-        (LogicalColumn::Datetime { values }, LogicalType::Datetime { unit, timezone }) => {
-            let (mn, mx) = match (values.iter().copied().min(), values.iter().copied().max()) {
-                (Some(min_v), Some(max_v)) => (
-                    Some(MinMaxValue::Datetime {
-                        value: min_v,
-                        unit: *unit,
-                        timezone: timezone.clone(),
-                    }),
-                    Some(MinMaxValue::Datetime {
-                        value: max_v,
-                        unit: *unit,
-                        timezone: timezone.clone(),
-                    }),
-                ),
-                _ => (None, None),
-            };
-            vec![(mn, mx, Some(0))]
-        }
-        // --- Time, Duration ---
-        (LogicalColumn::Time { values }, LogicalType::Time { unit }) => {
-            let stat =
-                |value: Option<&i64>| value.map(|&value| MinMaxValue::Time { value, unit: *unit });
-            vec![(
-                stat(values.iter().min()),
-                stat(values.iter().max()),
-                Some(0),
-            )]
-        }
-        (LogicalColumn::Duration { values }, LogicalType::Duration { unit }) => {
-            let stat = |value: Option<&i64>| {
-                value.map(|&value| MinMaxValue::Duration { value, unit: *unit })
-            };
-            vec![(
-                stat(values.iter().min()),
-                stat(values.iter().max()),
-                Some(0),
-            )]
-        }
-        // --- Decimal256: the first leaf has the bounds of the whole values ---
-        (LogicalColumn::Decimal256 { values }, LogicalType::Decimal256 { precision, scale }) => {
-            let stat = |value: Option<&I256>| {
-                value.map(|&value| MinMaxValue::Decimal256 {
-                    value,
-                    precision: *precision,
-                    scale: *scale,
-                })
-            };
-            let mut stats = vec![(None, None, Some(0)); 4];
-            stats[0] = (
-                stat(values.iter().min()),
-                stat(values.iter().max()),
-                Some(0),
-            );
+            let mut stats = vec![structure_leaf(); 4];
+            stats[0] = bounded_leaf(values, to_value);
             stats
         }
-        (LogicalColumn::Uuid(values), LogicalType::Uuid) => {
-            let stat = |value: Option<&u128>| value.map(|&v| MinMaxValue::Uuid(v));
-            vec![(
-                stat(values.iter().min()),
-                stat(values.iter().max()),
-                Some(0),
-            )]
-        }
-        // Fallback: produce None entries for each physical field.
-        _ => lt
-            .physical_fields()
-            .iter()
-            .map(|_| (None, None, None))
-            .collect(),
+        (LC::Uuid(values), LT::Uuid) => vec![bounded_leaf(values, |&v| MinMaxValue::Uuid(v))],
+        // The data does not match the type, which decomposing it will report.
+        _ => vec![PhysicalColumnStats::default(); lt.physical_fields().len()],
     }
 }
 

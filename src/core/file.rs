@@ -58,6 +58,7 @@
 //! schema slot — 32-byte BLAKE3 hash + 4-byte CRC32C of the hash — which the
 //! reader resolves to a `Schema` via a caller-provided closure.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -68,9 +69,8 @@ use serde::{Deserialize, Serialize};
 use super::coder::{ColumnData, DataType};
 use super::error::{ProtiumError, Result};
 use super::footer_stats::{
-    ContainmentFilter, LeafStats, MinMaxValue, PhysicalColumnStats,
-    compute_filters_for_logical_column, compute_stats_for_logical_column, equality_leaf,
-    leaf_has_non_finite,
+    ContainmentFilter, MinMaxValue, PhysicalColumnStats, compute_filters_for_logical_column,
+    compute_stats_for_logical_column, equality_leaf,
 };
 use super::parallel;
 use super::pipeline::Pipeline;
@@ -218,7 +218,7 @@ struct LogicalLocation {
     physical: Vec<PhysicalLocation>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PhysicalLocation {
     offset: u64,
     length: u64,
@@ -440,41 +440,43 @@ struct ColumnGroup {
     waiting: Vec<Option<LogicalColumn>>,
 }
 
-/// A group, encoded both ways.
-struct EncodedGroup {
+/// A group that has all its columns.
+struct CompleteGroup {
     columns: Vec<usize>,
-    separate: Vec<Vec<EncodedLeaf>>,
-    /// The distinct rows, by column. Empty if rows hardly repeat.
-    table: Vec<Vec<EncodedLeaf>>,
-    distinct: u64,
-    row_numbers: Option<(Vec<CoderSpec>, Vec<u8>)>,
+    data: Vec<LogicalColumn>,
+    /// `None` if rows hardly repeat.
+    table: Option<GroupTable>,
 }
 
-/// A part of a group to encode.
-enum GroupJob<'a> {
-    Column(ColumnEncoder<'a>, &'a LogicalColumn),
-    Table(ColumnEncoder<'a>, &'a LogicalColumn, &'a DistinctRows),
+/// The distinct rows of a group, encoded.
+struct GroupTable {
+    distinct: u64,
+    /// One entry per column.
+    columns: Vec<Vec<EncodedLeaf>>,
+    encoding: Vec<CoderSpec>,
+    row_numbers: Vec<u8>,
+}
+
+/// A part of a [`GroupTable`] to encode.
+enum TableJob<'a> {
+    Column(ColumnEncoder<'a>, &'a LogicalColumn, &'a DistinctRows),
     RowNumbers(&'a DistinctRows),
 }
 
-enum GroupPart {
+enum TablePart {
     Column(Vec<EncodedLeaf>),
-    Table(Vec<EncodedLeaf>),
     RowNumbers(Vec<CoderSpec>, Vec<u8>),
 }
 
-impl GroupJob<'_> {
-    fn run(self) -> Result<GroupPart> {
+impl TableJob<'_> {
+    fn run(self) -> Result<TablePart> {
         Ok(match self {
-            Self::Column(encoder, data) => GroupPart::Column(encoder.encode(data.clone())?),
-            Self::Table(mut encoder, data, rows) => {
-                encoder.stats = false;
-                encoder.filters = false;
-                GroupPart::Table(encoder.encode(take_rows(data, &rows.first)?)?)
+            Self::Column(encoder, data, rows) => {
+                TablePart::Column(encoder.encode_leaves(take_rows(data, &rows.first)?)?)
             }
             Self::RowNumbers(rows) => {
                 let (encoding, ids) = encode_row_numbers(rows, 1)?;
-                GroupPart::RowNumbers(encoding, ids)
+                TablePart::RowNumbers(encoding, ids)
             }
         })
     }
@@ -543,25 +545,38 @@ impl StoredLeaves {
 
 impl ColumnEncoder<'_> {
     fn encode(&self, data: LogicalColumn) -> Result<Vec<EncodedLeaf>> {
+        let summary = self.summarize(&data);
+        let mut leaves = self.encode_leaves(data)?;
+        summary.attach(&mut leaves);
+        Ok(leaves)
+    }
+
+    /// Compute the statistics and filters. They need the typed values, so this comes
+    /// before the column is decomposed.
+    fn summarize(&self, data: &LogicalColumn) -> ColumnSummary {
+        let logical_type = &self.spec.logical_type;
+        ColumnSummary {
+            stats: self
+                .stats
+                .then(|| compute_stats_for_logical_column(data, logical_type)),
+            filters: self
+                .filters
+                .then(|| compute_filters_for_logical_column(data, logical_type, self.bloom)),
+        }
+    }
+
+    /// Encode the values only, without statistics and filters.
+    fn encode_leaves(&self, data: LogicalColumn) -> Result<Vec<EncodedLeaf>> {
         let error = |reason: String| ProtiumError::Schema {
             column: self.spec.name.clone(),
             reason,
         };
-        let logical_type = &self.spec.logical_type;
-
-        // Statistics and filters need the typed values, so compute them before
-        // decomposing the column.
-        let leaf_stats: Option<LeafStats> = self
-            .stats
-            .then(|| compute_stats_for_logical_column(&data, logical_type));
-        let leaf_filters: Option<Vec<Option<ContainmentFilter>>> = self
-            .filters
-            .then(|| compute_filters_for_logical_column(&data, logical_type, self.bloom));
-
-        let parts = data.decompose(logical_type).map_err(|e| match e {
-            ProtiumError::Schema { reason, .. } => error(reason),
-            other => other,
-        })?;
+        let parts = data
+            .decompose(&self.spec.logical_type)
+            .map_err(|e| match e {
+                ProtiumError::Schema { reason, .. } => error(reason),
+                other => other,
+            })?;
         if parts.len() != self.pipelines.len() {
             return Err(error(format!(
                 "decomposed to {} physical parts but schema has {} pipelines",
@@ -571,42 +586,42 @@ impl ColumnEncoder<'_> {
         }
 
         let mut leaves = Vec::with_capacity(parts.len());
-        for (i, (part, pipeline)) in parts.into_iter().zip(self.pipelines).enumerate() {
-            let has_non_finite = if self.stats {
-                leaf_has_non_finite(&part)
-            } else {
-                None
-            };
+        for (part, pipeline) in parts.into_iter().zip(self.pipelines) {
             let encoded = pipeline.encode(part).map_err(|e| error(e.to_string()))?;
             let ColumnData::Bytes(bytes) = encoded else {
                 unreachable!("pipeline output type validated as Bytes in new()");
             };
-            let (min, max, null_count) = leaf_stats
-                .as_ref()
-                .and_then(|s| s.get(i))
-                .cloned()
-                .unwrap_or((None, None, None));
-            let filter = leaf_filters
-                .as_ref()
-                .and_then(|f| f.get(i))
-                .and_then(|f| f.clone());
             leaves.push(EncodedLeaf {
                 location: PhysicalLocation {
-                    offset: 0,
                     length: bytes.len() as u64,
                     crc32c: crc32c::crc32c(&bytes),
-                    min,
-                    max,
-                    null_count,
-                    has_non_finite,
-                    filter,
-                    bloom: None,
+                    ..PhysicalLocation::default()
                 },
                 hash: blake3::hash(&bytes),
                 bytes,
             });
         }
         Ok(leaves)
+    }
+}
+
+/// What the footer says about the values of a column. Each list has one entry per leaf.
+struct ColumnSummary {
+    stats: Option<Vec<PhysicalColumnStats>>,
+    filters: Option<Vec<Option<ContainmentFilter>>>,
+}
+
+impl ColumnSummary {
+    fn attach(self, leaves: &mut [EncodedLeaf]) {
+        for (leaf, stats) in leaves.iter_mut().zip(self.stats.into_iter().flatten()) {
+            leaf.location.min = stats.min;
+            leaf.location.max = stats.max;
+            leaf.location.null_count = stats.null_count;
+            leaf.location.has_non_finite = stats.has_non_finite;
+        }
+        for (leaf, filter) in leaves.iter_mut().zip(self.filters.into_iter().flatten()) {
+            leaf.location.filter = filter;
+        }
     }
 }
 
@@ -839,7 +854,7 @@ impl<W: Write + Seek> ProtiumWriter<W> {
         self.check_row_count(name, data.row_count())?;
         if self.group_slot(idx).is_some() {
             self.add_to_group(idx, data);
-            return match self.encode_complete_groups()?.pop() {
+            return match self.take_complete_groups()?.pop() {
                 Some(group) => self.append_group(group),
                 None => Ok(()),
             };
@@ -914,7 +929,7 @@ impl<W: Write + Seek> ProtiumWriter<W> {
         }
         // A group is written in the place of its last column.
         let mut groups = Vec::new();
-        for group in self.encode_complete_groups()? {
+        for group in self.take_complete_groups()? {
             let last = columns
                 .iter()
                 .rposition(|(_, i, _)| group.columns.contains(i));
@@ -1004,23 +1019,26 @@ impl<W: Write + Seek> ProtiumWriter<W> {
         }
     }
 
-    /// Encode the groups that have all their columns, and stop keeping their data.
-    fn encode_complete_groups(&mut self) -> Result<Vec<EncodedGroup>> {
+    /// Take the groups that have all their columns, and encode their distinct rows.
+    fn take_complete_groups(&mut self) -> Result<Vec<CompleteGroup>> {
         let mut groups = Vec::new();
         for group in &mut self.groups {
             if group.waiting.iter().all(Option::is_some) {
-                let data: Vec<_> = group.waiting.iter_mut().filter_map(Option::take).collect();
-                groups.push((group.columns.clone(), data));
+                groups.push(CompleteGroup {
+                    columns: group.columns.clone(),
+                    data: group.waiting.iter_mut().filter_map(Option::take).collect(),
+                    table: None,
+                });
             }
         }
         if groups.is_empty() {
-            return Ok(Vec::new());
+            return Ok(groups);
         }
 
-        let all = groups.iter().flat_map(|(_, data)| data).collect();
+        let all = groups.iter().flat_map(|group| &group.data).collect();
         let mut numbered = parallel::map(all, self.threads, number_values).into_iter();
-        let numbered = groups.iter().map(|(columns, _)| {
-            let numbered = numbered.by_ref().take(columns.len());
+        let numbered = groups.iter().map(|group| {
+            let numbered = numbered.by_ref().take(group.columns.len());
             numbered.collect::<Vec<_>>()
         });
         let distinct = parallel::map(numbered.collect(), self.threads, |numbered| {
@@ -1028,94 +1046,127 @@ impl<W: Write + Seek> ProtiumWriter<W> {
             distinct_rows(&numbered?)
         });
 
-        // Encode everything both ways at once, so that no thread waits for a long column.
+        // Encode the parts of all tables at once, so that no thread waits for a long
+        // column.
         let mut jobs = Vec::new();
-        for ((columns, data), distinct) in groups.iter().zip(&distinct) {
-            let encoders = || {
-                columns
-                    .iter()
-                    .map(|&idx| self.column_encoder(idx))
-                    .zip(data)
-            };
-            jobs.extend(encoders().map(|(encoder, data)| GroupJob::Column(encoder, data)));
+        for (group, distinct) in groups.iter().zip(&distinct) {
             if let Some(rows) = distinct {
-                let table = encoders();
-                jobs.extend(table.map(|(encoder, data)| GroupJob::Table(encoder, data, rows)));
-                jobs.push(GroupJob::RowNumbers(rows));
+                let columns = group.columns.iter().zip(&group.data);
+                jobs.extend(
+                    columns
+                        .map(|(&idx, data)| TableJob::Column(self.column_encoder(idx), data, rows)),
+                );
+                jobs.push(TableJob::RowNumbers(rows));
             }
         }
-        let encoded = parallel::map(jobs, self.threads, GroupJob::run);
-        let encoded = encoded.into_iter().collect::<Result<Vec<_>>>()?;
-
-        let mut encoded = encoded.into_iter();
-        let mut results = Vec::with_capacity(groups.len());
-        for ((columns, _), distinct) in groups.into_iter().zip(&distinct) {
-            let mut group = EncodedGroup {
-                separate: Vec::with_capacity(columns.len()),
-                table: Vec::new(),
-                distinct: 0,
-                row_numbers: None,
-                columns,
-            };
-            let mut jobs = group.columns.len();
-            if let Some(rows) = distinct {
-                group.distinct = rows.first.len() as u64;
-                jobs = 2 * jobs + 1;
-            }
-            for part in encoded.by_ref().take(jobs) {
-                match part {
-                    GroupPart::Column(leaves) => group.separate.push(leaves),
-                    GroupPart::Table(leaves) => group.table.push(leaves),
-                    GroupPart::RowNumbers(encoding, ids) => {
-                        group.row_numbers = Some((encoding, ids));
+        let mut parts = parallel::map(jobs, self.threads, TableJob::run).into_iter();
+        for (group, distinct) in groups.iter_mut().zip(&distinct) {
+            let Some(rows) = distinct else { continue };
+            let mut columns = Vec::with_capacity(group.columns.len());
+            for part in parts.by_ref() {
+                match part? {
+                    TablePart::Column(leaves) => columns.push(leaves),
+                    // The last part of a table.
+                    TablePart::RowNumbers(encoding, row_numbers) => {
+                        group.table = Some(GroupTable {
+                            distinct: rows.first.len() as u64,
+                            columns,
+                            encoding,
+                            row_numbers,
+                        });
+                        break;
                     }
                 }
             }
-            results.push(group);
         }
-        Ok(results)
+        Ok(groups)
     }
 
     /// Write a group as a table of its distinct rows if that is smaller, and as separate
     /// columns if not.
-    fn append_group(&mut self, group: EncodedGroup) -> Result<()> {
-        let EncodedGroup {
+    fn append_group(&mut self, group: CompleteGroup) -> Result<()> {
+        let CompleteGroup {
             columns,
-            mut separate,
+            data,
             table,
-            distinct,
-            row_numbers,
         } = group;
-        if let Some((encoding, ids)) = row_numbers {
-            let grouped = self.stored.added_bytes(table.iter().flatten()) + ids.len() as u64;
-            let alone = self.stored.added_bytes(separate.iter().flatten());
-            if grouped + GROUP_OVERHEAD < alone {
-                let table = table.into_iter().flatten();
-                for (leaf, table) in separate.iter_mut().flatten().zip(table) {
-                    // Statistics come from the whole column.
-                    leaf.location.length = table.location.length;
-                    leaf.location.crc32c = table.location.crc32c;
-                    leaf.hash = table.hash;
-                    leaf.bytes = table.bytes;
-                }
-                let hash = blake3::hash(&ids);
-                let offset = self
-                    .stored
-                    .write(&mut self.inner, self.body_start, &ids, hash)?;
+        // Statistics and filters always describe the whole columns.
+        let encoders = columns.iter().map(|&idx| self.column_encoder(idx));
+        let summaries = parallel::map(
+            encoders.zip(&data).collect(),
+            self.threads,
+            |(encoder, data)| encoder.summarize(data),
+        );
+
+        let separate = self.encode_separately(&columns, &data, table.as_ref())?;
+        let encoded = match (separate, table) {
+            (Some(separate), _) => separate,
+            (None, Some(table)) => {
+                let hash = blake3::hash(&table.row_numbers);
+                let offset = self.stored.write(
+                    &mut self.inner,
+                    self.body_start,
+                    &table.row_numbers,
+                    hash,
+                )?;
                 self.current_groups.push(GroupLocation {
                     columns: columns.clone(),
-                    distinct,
+                    distinct: table.distinct,
                     offset,
-                    length: ids.len() as u64,
-                    crc32c: crc32c::crc32c(&ids),
-                    encoding,
+                    length: table.row_numbers.len() as u64,
+                    crc32c: crc32c::crc32c(&table.row_numbers),
+                    encoding: table.encoding,
                 });
+                table.columns
             }
-        }
-        for (idx, leaves) in columns.into_iter().zip(separate) {
+            // Without a table the columns are always separate.
+            (None, None) => Vec::new(),
+        };
+        for ((idx, mut leaves), summary) in columns.into_iter().zip(encoded).zip(summaries) {
+            summary.attach(&mut leaves);
             self.append_column(idx, leaves)?;
         }
         Ok(())
+    }
+
+    /// Encode the columns of a group one by one, unless `table` is smaller. In that case
+    /// this returns `None` as soon as the columns encoded so far need more bytes than the
+    /// table, which is often after a few of them.
+    fn encode_separately(
+        &self,
+        columns: &[usize],
+        data: &[LogicalColumn],
+        table: Option<&GroupTable>,
+    ) -> Result<Option<Vec<Vec<EncodedLeaf>>>> {
+        let mut order: Vec<usize> = (0..columns.len()).collect();
+        let mut at_once = order.len();
+        let mut limit = u64::MAX;
+        if let Some(table) = table {
+            // The columns that are large in the table reach the limit soonest.
+            let size = |leaves: &Vec<EncodedLeaf>| leaves.iter().map(|l| l.bytes.len()).sum();
+            let sizes: Vec<usize> = table.columns.iter().map(size).collect();
+            order.sort_by_key(|&column| Reverse(sizes[column]));
+            at_once = self.threads;
+            limit = self.stored.added_bytes(table.columns.iter().flatten())
+                + table.row_numbers.len() as u64
+                + GROUP_OVERHEAD;
+        }
+
+        let mut encoded: Vec<Vec<EncodedLeaf>> = columns.iter().map(|_| Vec::new()).collect();
+        for some in order.chunks(at_once.max(1)) {
+            let encoder = |&column: &usize| self.column_encoder(columns[column]);
+            let jobs = some.iter().map(encoder).zip(some).collect();
+            let results = parallel::map(jobs, self.threads, |(encoder, &column)| {
+                encoder.encode_leaves(data[column].clone())
+            });
+            for (&column, leaves) in some.iter().zip(results) {
+                encoded[column] = leaves?;
+            }
+            if self.stored.added_bytes(encoded.iter().flatten()) > limit {
+                return Ok(None);
+            }
+        }
+        Ok(Some(encoded))
     }
 
     /// Close the current stripe and start a new one. All columns must have
