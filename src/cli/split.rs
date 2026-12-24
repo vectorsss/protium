@@ -53,7 +53,7 @@ pub fn run(opts: &ConvertOptions<'_>, decoder: &BerDecoder) -> anyhow::Result<()
         .with_context(|| format!("opening BER file '{}'", opts.input.display()))?;
     let mut reader = decoder.reader(file);
     let mut parts: Vec<Option<Part>> = types.iter().map(|_| None).collect();
-    let rows = opts.stripe_rows.unwrap_or(0);
+    let rows = opts.rows_per_stripe();
     while let Some((kind, columns)) = reader
         .next_chunk_of_one_type(rows)
         .with_context(|| format!("loading data from '{}'", opts.input.display()))?
@@ -103,7 +103,7 @@ fn create(
 ) -> anyhow::Result<Part> {
     let schema = if opts.optimize {
         let rows = columns.first().map_or(0, LogicalColumn::row_count);
-        let rows = rows.min(optimize_sample_rows(opts.stripe_rows));
+        let rows = rows.min(optimize_sample_rows(opts.rows_per_stripe()));
         let mut sample = Vec::with_capacity(columns.len());
         for (spec, column) in schema.columns.iter().zip(columns) {
             let column = column.slice(0, rows)?;

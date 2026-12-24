@@ -291,6 +291,17 @@ def test_streaming_multistripe(tmp_path):
     assert out.combine_chunks().equals(tab.combine_chunks())
 
 
+def test_default_stripe_rows(tmp_path):
+    rows = 131_073
+    tab = pa.table({"x": pa.array(np.arange(rows, dtype=np.int64))})
+    path = str(tmp_path / "default.protium")
+    for options, stripes in [({}, 2), ({"stripe_rows": 0}, 1)]:
+        pyprotium.write_table(path, tab, **options)
+        out = pyprotium.read_table(path)
+        assert out.column("x").num_chunks == stripes
+        assert out.combine_chunks().equals(tab.combine_chunks())
+
+
 def test_bloom_filters(tmp_path):
     n = 2000
     tab = pa.table({"imsi": pa.array(np.arange(n, dtype=np.int64) * 7919)})

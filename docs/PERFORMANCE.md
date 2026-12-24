@@ -232,8 +232,7 @@ Build a file with 100 stripes once:
 ```bash
 cargo run --release --features cli -- \
   convert hits_1.parquet -o /tmp/hits_1_ms.protium --stripe-rows 10000
-# 100 stripes × 10k rows. 1.7 s wall-clock; peak RSS ~180 MB
-# (vs ~2.6 GB without --stripe-rows due to in-memory load).
+# 100 stripes × 10k rows
 ```
 
 All queries below run with:
@@ -262,28 +261,29 @@ Takeaways:
 - **Bloom filters pay off for lookups by a value with many distinct ones.** The three above add 2.2 MB to a 101.9 MB file. They are off by default, because on well-compressed columns they can be larger than the data.
 - Opening the 100-stripe file takes 0.2 ms. What is known about a column is read when a query needs that column.
 
-## 3. Memory profile — `convert` with chunked I/O
+## 3. Memory and size by rows per stripe
+
+`convert` reads and writes one stripe after the other, so its memory depends on the rows
+per stripe and not on the file:
 
 ```bash
-# Streaming (--stripe-rows N triggers chunked load + write):
 /usr/bin/time -l cargo run --release --features cli -- \
   convert hits_1.parquet -o /tmp/hits_1.protium --stripe-rows 10000
 
 # Look for "maximum resident set size" line.
 ```
 
-| Mode | Peak RSS | Wall-clock |
-|---|---:|---:|
-| **`--stripe-rows 10000` (streaming)** | **~180 MB** | 1.7 s |
-| `--stripe-rows 0` (default; in-memory) | ~2.6 GB | 1.7 s |
+| `--stripe-rows` | Peak RSS | Wall-clock | File |
+|---|---:|---:|---:|
+| `10000` | 0.19 GB | 1.6 s | 101.6 MB |
+| `131072` (default) | 0.74 GB | 1.6 s | 97.2 MB |
+| `0` (one stripe) | 2.7 GB | 1.6 s | 98.4 MB |
 
-**14 × less memory.**
+More rows per stripe do not always give a smaller file: encodings that adapt to the data,
+such as dictionaries, start again with every stripe.
 
-What that means for large files:
-- With streaming, memory depends on the rows per stripe and not on the file. Only the
-  footer grows, by about 3 KB per stripe with 105 columns.
-- Without streaming, all rows must fit in memory, here about 15 times the size of the
-  Parquet file. JSON files that are one large array are always read as a whole.
+With one stripe all rows must fit in memory, here about 15 times the size of the Parquet
+file. JSON files that are one large array are always read as a whole.
 
 ## 4. Standalone codec API
 

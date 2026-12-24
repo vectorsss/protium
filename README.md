@@ -50,13 +50,13 @@ numbers and how to reproduce them.
 cargo install --git https://github.com/vectorsss/protium --features cli,datafusion
 
 # 2. Convert a CSV / Parquet / JSON / Avro file to .protium.
-#    --stripe-rows 10000 splits into 10k-row stripes so SQL filter pushdown
-#    can skip irrelevant stripes at query time.
-protium convert events.csv -o events.protium --stripe-rows 10000
+#    The rows are read and written in stripes of 131,072. --stripe-rows changes that:
+#    SQL queries can skip more with smaller stripes.
+protium convert events.csv -o events.protium
 
 #    The schema comes from the file. --optimize measures the encodings on the
 #    first rows for a smaller result; the default encodings are faster to write.
-protium convert events.csv -o events.protium --stripe-rows 10000 --optimize
+protium convert events.csv -o events.protium --optimize
 
 # 2b. Slice out just the columns you need into a new file (zero-copy).
 protium slice events.protium -o subset.protium --columns ts,user_id,event_type
@@ -95,12 +95,12 @@ That's the end-to-end path. A few things worth knowing:
 - **Identifiers preserve case** by default (`SELECT WatchID`, not `watchid`)
   — overrides DataFusion's SQL-standard lowercasing because real `.protium` files
   imported from Parquet typically carry PascalCase column names.
-- **Pruning kicks in for free** when stripes are present: `WHERE EventTime >
+- **Pruning kicks in for free** when a file has several stripes: `WHERE EventTime >
   X` reads only the stripes whose `[min, max]` overlaps the predicate.
   `WHERE col = 'foo'` also skips stripes where the column has at most 256
   distinct values and `'foo'` is not among them. For columns with more values
   that you look up by value, such as subscriber IDs, ask for Bloom filters when
-  writing: `protium convert … --stripe-rows 100000 --bloom imsi,cell_id`.
+  writing: `protium convert … --bloom imsi,cell_id`.
 - **Columns that repeat together can be stored as one table**: every combination of
   their values, such as operator, frequency and cell ID, is stored once per stripe, with
   a number per row. `--optimize` finds such columns, which made two tables of a public

@@ -120,13 +120,13 @@ Name the columns that will be looked up by value and have many distinct values
 (subscriber or session IDs, say). Equality queries on them can then skip stripes:
 
 ```python
-pyprotium.write_table("calls.protium", table, stripe_rows=100_000, bloom_filters=["imsi"])
+pyprotium.write_table("calls.protium", table, bloom_filters=["imsi"])
 ```
 
 #### Streaming + projection (bounded memory)
 
-Write large tables in stripes (row groups) and read back only the columns /
-stripes you need:
+Tables are written in stripes (row groups) of 131,072 rows, or as many as you say. Read
+back only the columns / stripes you need:
 
 ```python
 # Multi-stripe write: at most 100k rows per stripe.

@@ -10,8 +10,9 @@ use super::loader::{
     Format, LoadOptions, LoadedData, check_null_values, load_data_for_fmt, load_data_sample,
 };
 
-/// Rows on which encodings are measured by default.
-pub const SAMPLE_ROWS: usize = 200_000;
+/// Rows on which encodings are measured by default: as many as `convert` writes in a
+/// stripe.
+pub const SAMPLE_ROWS: usize = protium::DEFAULT_STRIPE_ROWS;
 
 /// Rows to take from every input if there are several. Fewer say little about how well
 /// the data compresses.

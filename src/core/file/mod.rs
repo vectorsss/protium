@@ -71,6 +71,12 @@ pub use super::footer_stats::{
 pub use reader::{FileMetadata, ProtiumReader};
 pub use writer::ProtiumWriter;
 
+/// How many rows per stripe suit most data: what the `protium` command uses by default.
+///
+/// Stripes with more rows hardly make a file smaller, but need more memory to write, and
+/// queries can skip less.
+pub const DEFAULT_STRIPE_ROWS: usize = 8 * super::pages::PAGE_ROWS;
+
 /// Stable file-type magic — the first 7 bytes of every `.protium` file, identical
 /// across all format generations. A reader matches this first, so an unknown
 /// generation surfaces as "unsupported version" rather than a foreign magic.

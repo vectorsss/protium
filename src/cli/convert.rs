@@ -29,7 +29,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use protium::catalog::Catalog;
 use protium::schema::asn1::BerDecoder;
-use protium::{CoderRegistry, LogicalColumn, LogicalType, ProtiumReader, ProtiumWriter, Schema};
+use protium::{
+    CoderRegistry, DEFAULT_STRIPE_ROWS, LogicalColumn, LogicalType, ProtiumReader, ProtiumWriter,
+    Schema,
+};
 
 // ---------------------------------------------------------------------------
 // Format enum
@@ -114,7 +117,8 @@ pub struct ConvertOptions<'a> {
     pub catalog_dir: Option<&'a Path>,
     /// CSV-only: error on List/Map/Union types instead of JSON-stringifying them.
     pub csv_strict: bool,
-    /// Split the output into stripes of at most this many rows (0 = single stripe).
+    /// Split the output into stripes of at most this many rows (0 = single stripe)
+    /// instead of [`DEFAULT_STRIPE_ROWS`].
     pub stripe_rows: Option<usize>,
     /// Columns to write Bloom filters for (import only).
     pub bloom: &'a [String],
@@ -135,6 +139,17 @@ pub struct ConvertOptions<'a> {
     pub raw: &'a [String],
     /// Write a file for every kind of record (BER import only).
     pub split: bool,
+}
+
+impl ConvertOptions<'_> {
+    /// The rows of a stripe. All rows are in one stripe if there are fewer.
+    pub fn rows_per_stripe(&self) -> usize {
+        match self.stripe_rows {
+            None => DEFAULT_STRIPE_ROWS,
+            Some(0) => usize::MAX,
+            Some(rows) => rows,
+        }
+    }
 }
 
 /// Run the `convert` subcommand.
@@ -262,13 +277,13 @@ fn import_to_protium(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<
         optimize,
         output,
         catalog_dir,
-        stripe_rows,
         bloom,
         groups,
         delimiter,
         null_values,
         ..
     } = opts;
+    let stripe_rows = opts.rows_per_stripe();
 
     // Validate that the input format can be imported.
     if from_fmt == Fmt::Protium {
@@ -387,12 +402,9 @@ fn import_rows(
     input: &Path,
     fmt: super::loader::Format,
     schema: &Schema,
-    stripe_rows: Option<usize>,
+    stripe_rows: usize,
     opts: &super::loader::LoadOptions<'_>,
 ) -> anyhow::Result<Vec<String>> {
-    // One stripe of all rows by default. Otherwise, peak memory is
-    // O(chunk_rows × column_count).
-    let chunk_rows = stripe_rows.filter(|&n| n > 0).unwrap_or(usize::MAX);
     let mut first_chunk = true;
     let mut write = |chunk| {
         if !first_chunk {
@@ -401,7 +413,7 @@ fn import_rows(
         first_chunk = false;
         write_columns(writer, chunk)
     };
-    super::loader::load_data_chunked(input, fmt, schema, chunk_rows, opts, &mut write)
+    super::loader::load_data_chunked(input, fmt, schema, stripe_rows, opts, &mut write)
 }
 
 fn ber_decoder(opts: &ConvertOptions<'_>) -> anyhow::Result<BerDecoder> {
@@ -420,12 +432,8 @@ fn ber_decoder(opts: &ConvertOptions<'_>) -> anyhow::Result<BerDecoder> {
 /// Rows on which `--optimize` measures encodings: about one stripe, because a
 /// dictionary that pays off in a large stripe can cost space in a small one.
 /// Fewer than 10,000 rows say too little about the data.
-pub fn optimize_sample_rows(stripe_rows: Option<usize>) -> usize {
-    let most = super::optimize_schema::SAMPLE_ROWS;
-    match stripe_rows {
-        None | Some(0) => most,
-        Some(rows) => rows.clamp(10_000, most),
-    }
+pub fn optimize_sample_rows(stripe_rows: usize) -> usize {
+    stripe_rows.clamp(10_000, super::optimize_schema::SAMPLE_ROWS)
 }
 
 /// Let `write` create the output, and put it in its place when it is complete. After a

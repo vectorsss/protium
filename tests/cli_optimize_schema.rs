@@ -287,7 +287,7 @@ fn convert_optimize_equals_the_two_steps() {
     std::fs::write(path("in.csv"), &csv).unwrap();
 
     // The sample is one stripe, but at least 10,000 rows.
-    for (stripe_rows, sample_rows) in [("0", "200000"), ("15000", "15000"), ("1000", "10000")] {
+    for (stripe_rows, sample_rows) in [("0", "131072"), ("15000", "15000"), ("1000", "10000")] {
         run(&[
             "optimize-schema",
             &path("in.csv"),

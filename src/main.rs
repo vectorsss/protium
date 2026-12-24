@@ -107,7 +107,7 @@ enum Commands {
         strict_schema: bool,
         /// Choose the encodings by measuring them on the first rows of the input,
         /// for smaller files. Same as `optimize-schema` followed by `--schema`,
-        /// but measures on one stripe (10,000 to 200,000 rows). To convert many
+        /// but measures on one stripe (10,000 to 131,072 rows). To convert many
         /// files of the same kind, run `optimize-schema` once instead.
         /// Also finds columns that repeat together, as if given with `--group`, if that
         /// makes the sample at least 0.5 % smaller.
@@ -130,15 +130,16 @@ enum Commands {
         /// Struct types always flatten to dotted columns regardless of this flag.
         #[arg(long)]
         csv_strict: bool,
-        /// Split the output into stripes of at most N rows each.
-        /// Defaults to 0 (single stripe). Has no effect when exporting from .protium.
+        /// Split the output into stripes of at most N rows each. The default is 131072.
+        /// With 0 all rows are in one stripe, which needs memory for all of them. Has no
+        /// effect when exporting from .protium.
         #[arg(long, value_name = "N")]
         stripe_rows: Option<usize>,
         /// Columns to write Bloom filters for, comma-separated. SQL queries of the
         /// form `WHERE col = x` then skip stripes without the value. Worth it for
         /// columns with many distinct values that are looked up by value, such as
         /// subscriber IDs; costs about 1.2 bytes per distinct value per stripe.
-        /// Only useful together with --stripe-rows, and only when converting TO .protium.
+        /// Only when converting TO .protium.
         #[arg(long, value_name = "COLUMNS", value_delimiter = ',')]
         bloom: Vec<String>,
         /// Columns that repeat together, comma-separated, such as
@@ -219,7 +220,7 @@ enum Commands {
     /// Produce a measured-optimal schema by running the optimizer.
     ///
     /// Picks per-column encodings by measuring them on a representative prefix
-    /// of the data (the default `--sample-rows 200000`), then emits the schema
+    /// of the data (the default `--sample-rows 131072`), then emits the schema
     /// as JSON. Apply it to the full dataset with `convert --schema`. Use
     /// `--sample-rows 0` to measure on the whole file (slow on large inputs:
     /// the picker is O(rows × candidate encodings)).

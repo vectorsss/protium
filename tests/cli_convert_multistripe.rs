@@ -4,7 +4,7 @@
 //! 1. `--stripe-rows 1000000` on a 5-row CSV → single stripe (chunk ≥ total).
 //! 2. `--stripe-rows 2` on a 6-row CSV → 3 stripes of 2 rows each.
 //! 3. `--stripe-rows 3` on a 7-row CSV → 3 stripes (3+3+1).
-//! 4. `--stripe-rows 0` → single stripe (same as default).
+//! 4. `--stripe-rows 0` → single stripe, also of more rows than the default has.
 //! 5. Round-trip parity: CSV → protium (stripe-rows=2) → CSV must equal the input.
 //! 6. Nullable Parquet round-trip: OPTIONAL columns + stripe-rows=5 on 23 rows.
 //! 7. Per-stripe stats reflect each stripe's data.
@@ -119,27 +119,28 @@ fn stripe_rows_non_exact_multiple() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: --stripe-rows 0 → single stripe
+// Test 4: without --stripe-rows and with --stripe-rows 0
 // ---------------------------------------------------------------------------
 
 #[test]
-fn stripe_rows_zero_means_single_stripe() {
+fn default_stripe_rows() {
     let dir = TempDir::new().unwrap();
-    let csv_in = write_csv_n_rows(&dir, "data.csv", 10);
+    let rows = protium::DEFAULT_STRIPE_ROWS + 1;
+    let csv_in = write_csv_n_rows(&dir, "data.csv", rows);
     let protium_path = dir.path().join("out.protium");
-
-    protium_cmd()
-        .args(["convert"])
-        .arg(&csv_in)
-        .arg("-o")
-        .arg(&protium_path)
-        .args(["--stripe-rows", "0"])
-        .assert()
-        .success();
-
-    let (stripes, rows) = protium_meta(&protium_path);
-    assert_eq!(stripes, 1, "--stripe-rows 0 should produce single stripe");
-    assert_eq!(rows, 10);
+    let convert = |extra: &[&str]| {
+        protium_cmd()
+            .arg("convert")
+            .arg(&csv_in)
+            .arg("-o")
+            .arg(&protium_path)
+            .args(extra)
+            .assert()
+            .success();
+        protium_meta(&protium_path)
+    };
+    assert_eq!(convert(&[]), (2, rows as u64));
+    assert_eq!(convert(&["--stripe-rows", "0"]), (1, rows as u64));
 }
 
 // ---------------------------------------------------------------------------

@@ -37,7 +37,8 @@ pub use coder::{
 };
 pub use error::{ProtiumError, Result};
 pub use file::{
-    CATALOG_SCHEMA_SLOT_LEN, FORMAT_VERSION, FileMetadata, MAGIC, ProtiumReader, ProtiumWriter,
+    CATALOG_SCHEMA_SLOT_LEN, DEFAULT_STRIPE_ROWS, FORMAT_VERSION, FileMetadata, MAGIC,
+    ProtiumReader, ProtiumWriter,
 };
 pub use footer_stats::{
     ContainmentFilter, MinMaxValue, PhysicalColumnStats, bloom_might_contain,

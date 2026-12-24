@@ -28,7 +28,8 @@ This will be 0.1.0, the first release.
 ### Files
 - `.protium` files with the schema inside, or with a reference to a shared catalog of
   schemas.
-- Stripes with minimum, maximum, null count and small sets of distinct values, so that
+- Stripes of 131,072 rows unless asked for others, so that large inputs need little memory,
+  with minimum, maximum, null count and small sets of distinct values, so that
   queries can skip them. Bloom filters for the columns that ask for them.
 - Checksums over the schema, the footer and every column.
 - Reading and copying single columns without touching the others, and reading any range of

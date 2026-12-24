@@ -36,8 +36,8 @@ use protium::arrow::{
 };
 use protium::optimizer::{Optimizer, reshape_to_schema_type};
 use protium::{
-    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, LogicalColumn, ProtiumReader,
-    ProtiumWriter, Schema, f16,
+    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DEFAULT_STRIPE_ROWS, DataType, LogicalColumn,
+    ProtiumReader, ProtiumWriter, Schema, f16,
 };
 
 // ---------------------------------------------------------------------------
@@ -883,10 +883,10 @@ const DEFAULT_SAMPLE_ROWS: usize = 100_000;
 ///     When true, run Protium's optimizer to choose the smallest per-column
 ///     encoding pipeline (measured on a sample). When false, use fast default
 ///     encodings.
-/// stripe_rows : int, optional
-///     When set, the table is written in stripes (row groups) of at most this
-///     many rows. Enables bounded-memory streaming for large tables and gives
-///     readers per-stripe pruning. When unset the whole table is one stripe.
+/// stripe_rows : int, default 131_072
+///     The table is written in stripes (row groups) of at most this many rows.
+///     Readers can skip stripes, and read a file stripe by stripe. With 0 the
+///     whole table is one stripe.
 /// zstd_level : int, optional
 ///     Global zstd compression level (1–22) for the chosen pipelines. Omitted
 ///     uses the zstd default (3). The level is a single global setting, not
@@ -993,25 +993,20 @@ fn write_stripe(
 /// Split the batches into stripe slices of at most `stripe_rows` rows each.
 ///
 /// Returns a list of `(batch_idx, offset_within_batch, len)`. When
-/// `stripe_rows` is `None` each batch becomes exactly one stripe.
+/// `stripe_rows` is 0 each batch becomes exactly one stripe.
 fn plan_stripes(batches: &[RecordBatch], stripe_rows: Option<usize>) -> Vec<(usize, usize, usize)> {
+    let stripe_rows = match stripe_rows.unwrap_or(DEFAULT_STRIPE_ROWS) {
+        0 => usize::MAX,
+        rows => rows,
+    };
     let mut plan = Vec::new();
     for (bi, batch) in batches.iter().enumerate() {
         let rows = batch.num_rows();
-        if rows == 0 {
-            continue;
-        }
-        match stripe_rows {
-            None => plan.push((bi, 0, rows)),
-            Some(0) => plan.push((bi, 0, rows)),
-            Some(chunk) => {
-                let mut off = 0;
-                while off < rows {
-                    let len = chunk.min(rows - off);
-                    plan.push((bi, off, len));
-                    off += len;
-                }
-            }
+        let mut off = 0;
+        while off < rows {
+            let len = stripe_rows.min(rows - off);
+            plan.push((bi, off, len));
+            off += len;
         }
     }
     plan
