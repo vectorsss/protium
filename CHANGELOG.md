@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to this project are documented here. The format is based
+on [Keep a Changelog](https://keepachangelog.com/); the project follows
+[Semantic Versioning](https://semver.org/) with the usual pre-1.0 caveat —
+**0.x minor releases may include breaking API or on-disk format changes.**
+
+## [Unreleased]
+
+This will be 0.1.0, the first release.
+
+### Compression
+- Typed pipelines of coders: `delta`, `delta_of_delta`, `leb128`, `rle`, `deltamin`,
+  `bitpack_fixed`, `bitpack_auto`, `gorilla`, `elias_fano`, `zstd`, `lz4`, `snappy`,
+  `pcodec`, `decimal_float` for floats that come from decimal text, `datetime_text` for
+  dates and times that are text, and `uuid`.
+- `protium::compress` and `protium::decompress` for single arrays, without a schema.
+- An optimizer that chooses the encoding of every column by measuring candidates on a
+  sample, for one file or for several files of the same kind.
+- Columns that repeat together, such as the operator, frequency and ID of a cell, can be
+  stored as a table of their distinct rows and a number per row.
+
+### Types
+- Integers, `f16`, `f32`, `f64`, `Bool`, `Utf8`, `Binary`, `Decimal128`, `Decimal256`,
+  `Date`, `Datetime`, `Time`, `Duration` and `Uuid`.
+- `Struct`, `List`, `Map`, `Nullable`, `Union` and `Dictionary`, nested in any way.
+
+### Files
+- `.protium` files with the schema inside, or with a reference to a shared catalog of
+  schemas.
+- Stripes with minimum, maximum, null count and small sets of distinct values, so that
+  queries can skip them. Bloom filters for the columns that ask for them.
+- Checksums over the schema, the footer and every column.
+- Reading and copying single columns without touching the others.
+
+### Import, export and queries
+- CSV, JSON, Avro and Parquet in both directions, nested data included.
+- Records in BER and DER, such as the charging records in 3GPP TS 32.298, with the ASN.1
+  modules that describe them. Files can have the headers of TS 32.297.
+- A schema can be used for many files. Values that do not fit it widen the type of the
+  column with a warning, or are an error with `--strict-schema`. For CSV files it also
+  keeps the texts that mean null.
+- An Arrow bridge, and SQL through a DataFusion `TableProvider`.
+- The `protium` command: `convert`, `infer-schema`, `optimize-schema`, `compare`, `slice`,
+  `verify`, `stats`, `catalog` and `sql`.
+- In the repository, but not published yet: Python bindings and a DuckDB extension.

@@ -1,0 +1,28 @@
+[package]
+name = "protium-duckdb"
+version = "0.1.0"
+edition = "2024"
+description = "DuckDB loadable extension — read_protium(path) table function for .protium files"
+license = "MIT"
+repository = "https://github.com/vectorsss/protium"
+
+[lib]
+name = "protium_duckdb"
+crate-type = ["cdylib"]
+
+# Build note: `duckdb` with `loadable-extension` does NOT link against any
+# installed DuckDB shared library at build time — it uses an inline
+# `duckdb_ext_api_v1` C-API struct whose function pointers are filled in at
+# runtime by the DuckDB process that loads the extension.  The compiled .dylib
+# therefore has no DuckDB shared-library dependency in its link graph.
+[dependencies]
+duckdb = { version = "1", features = ["loadable-extension"] }
+duckdb-loadable-macros = "1"
+
+# Pull in the protium library from the parent directory. The path dependency picks
+# up local changes.
+protium = { path = "..", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

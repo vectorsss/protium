@@ -1,0 +1,65 @@
+//! Arrow bridge — bidirectional conversion between Protium and Apache Arrow.
+//!
+//! This module is gated behind the `arrow` cargo feature. It provides:
+//!
+//! - [`crate::arrow::to_arrow_array`] — convert a [`crate::LogicalColumn`] to an Arrow `ArrayRef`
+//! - [`crate::arrow::from_arrow_array`] — convert an Arrow `ArrayRef` to a [`crate::LogicalColumn`]
+//! - [`crate::arrow::schema_to_arrow`] — convert a Protium [`crate::Schema`] to an `arrow::datatypes::Schema`
+//! - [`crate::arrow::schema_from_arrow`] — convert an `arrow::datatypes::Schema` to a Protium [`crate::Schema`]
+//!
+//! # Type mapping
+//!
+//! | Protium `LogicalType` | Arrow `DataType` |
+//! |---|---|
+//! | `Primitive { I8 }` | `Int8` |
+//! | `Primitive { I16 }` | `Int16` |
+//! | `Primitive { I32 }` | `Int32` |
+//! | `Primitive { I64 }` | `Int64` |
+//! | `Primitive { U8 }` | `UInt8` |
+//! | `Primitive { U16 }` | `UInt16` |
+//! | `Primitive { U32 }` | `UInt32` |
+//! | `Primitive { U64 }` | `UInt64` |
+//! | `Primitive { F16 }` | `Float16` |
+//! | `Primitive { F32 }` | `Float32` |
+//! | `Primitive { F64 }` | `Float64` |
+//! | `Utf8` | `Utf8` |
+//! | `Binary` | `Binary` |
+//! | `Nullable<T>` | same as T's mapping, with a null buffer set from the present mask |
+//! | `List<T>` | `List<T-mapping>` (i32 offsets; errors if offsets exceed `i32::MAX`) |
+//! | `Map<Utf8, V>` | `Map(Struct{ keys: Utf8, values: V })` |
+//! | `Struct { fields }` | `Struct(fields)` |
+//! | `Union { variants }` | `Union(variants, dense)` — dense union |
+//! | `Dictionary { inner }` | `Dictionary(UInt32, inner)` |
+//! | `Bool` | `Boolean` |
+//! | `Decimal128`, `Decimal256` | the same |
+//! | `Date { unit }` | `Date32` or `Date64` |
+//! | `Datetime { unit, timezone }` | `Timestamp(unit, timezone)` |
+//! | `Time { unit }` | `Time32(unit)` or `Time64(unit)` |
+//! | `Duration { unit }` | `Duration(unit)` |
+//! | `Uuid` | `FixedSizeBinary(16)`, with the extension type `arrow.uuid` on the field |
+//!
+//! # Null handling
+//!
+//! Protium's `Nullable` wrapper stores values in **compact** form — only the
+//! non-null rows appear in the inner column's data. Arrow uses **expanded**
+//! representation with a null bitmap alongside a full-length value buffer.
+//!
+//! `to_arrow_array` expands the compact values to match Arrow's layout,
+//! inserting placeholder zeros (or empty strings) at null positions.
+//!
+//! `from_arrow_array` on an array with a null buffer always produces the
+//! recursive `Nullable { present, value }` form. The inner `value` is
+//! **compact** — only valid rows extracted.
+//!
+//! # Inverse direction note
+//!
+//! `from_arrow_array` always produces **recursive-shaped** `LogicalColumn`
+//! variants (`Nullable`, `List`, etc.).
+
+pub mod from_arrow;
+pub mod schema;
+pub mod to_arrow;
+
+pub use from_arrow::from_arrow_array;
+pub use schema::{decode_dictionaries, schema_from_arrow, schema_to_arrow};
+pub use to_arrow::{to_arrow_array, to_arrow_array_as};
