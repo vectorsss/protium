@@ -502,8 +502,8 @@ fn column_byte_sizes_count() {
 
     let reg = CoderRegistry::default();
     let f = File::open(&protium).unwrap();
-    let reader = ProtiumReader::new(f, &reg).unwrap();
-    let sizes = reader.column_byte_sizes();
+    let mut reader = ProtiumReader::new(f, &reg).unwrap();
+    let sizes = reader.column_byte_sizes().unwrap();
     assert_eq!(sizes.len(), 3, "should return 3 entries");
     assert_eq!(sizes[0].0, "id");
     assert_eq!(sizes[1].0, "name");

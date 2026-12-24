@@ -54,8 +54,7 @@ lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 pco = "~1.1"
 serde = { version = "1", features = ["derive"] }
 # Without `float_roundtrip`, about one average in eleven comes back with a
-# different last bit. The footer keeps float bounds and filters as JSON, and
-# queries compare against them; JSON input is parsed with it too.
+# different last bit. JSON input is parsed with it.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 snap = "1"
 thiserror = "2"

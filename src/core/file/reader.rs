@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use super::concat::concat_logical_columns;
 use super::footer::{
-    Footer, GroupLocation, LogicalLocation, PhysicalLocation, StripeIndex, corrupted_group,
-    write_schema, write_tail,
+    Footer, GroupLocation, LeafEntry, LeafLocation, StripeIndex, Tail, write_schema, write_tail,
 };
+use super::values::leaf_types;
 use super::writer::{StoredLeaves, resolve_and_validate_pipelines};
 use super::{
     CATALOG_SCHEMA_SLOT_LEN, FLAG_COLUMN_GROUPS, FLAG_EXTERNAL_SCHEMA, FLAGS_AT,
@@ -40,13 +40,19 @@ pub struct ProtiumReader<R: Read + Seek> {
     row_numbers: HashMap<(u64, u64), Arc<Vec<u32>>>,
 }
 
+/// How much of the end of a file is read at once when it is opened.
+const TAIL_LEN: u64 = 64 * 1024;
+
+/// What errors in a column group name.
+const COLUMN_GROUP: &str = "<column group>";
+
 /// How many row numbers a reader keeps: 64 MB. Beyond that it starts again.
 const MAX_ROW_NUMBERS: usize = 16 << 20;
 
 /// The parsed header and footer of a `.protium` file.
 ///
-/// Parsing them dominates the cost of opening a file: the footer holds an entry
-/// per stripe per physical column, including statistics and filters. A caller
+/// Where the columns are, their statistics and their filters are read when a column is
+/// first needed, and are then kept for all readers with the same metadata. A caller
 /// that needs several readers over one file (for example one per stripe, on
 /// different threads) should open it once, take [`ProtiumReader::metadata`], and
 /// build the others with [`ProtiumReader::from_metadata`].
@@ -66,7 +72,7 @@ impl fmt::Debug for FileMetadata {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FileMetadata")
             .field("columns", &self.0.schema.columns.len())
-            .field("stripes", &self.0.stripes.len())
+            .field("stripes", &self.0.footer.stripes())
             .field("file_len", &self.0.file_len)
             .finish_non_exhaustive()
     }
@@ -80,9 +86,9 @@ struct MetadataInner {
     /// [`ProtiumReader::region_sizes`] and to detect a replaced file in
     /// [`ProtiumReader::from_metadata`].
     file_len: u64,
-    /// On-disk byte length of the (zstd-compressed) footer payload.
-    footer_len: u64,
-    stripes: Vec<StripeIndex>,
+    footer: Footer,
+    /// The column groups of every stripe.
+    groups: Vec<Vec<GroupLocation>>,
     /// Pipelines of the row numbers, per stripe and group.
     group_pipelines: Vec<Vec<Pipeline>>,
     /// On-disk format generation.
@@ -96,7 +102,7 @@ impl<R: Read + Seek> fmt::Debug for ProtiumReader<R> {
         f.debug_struct("ProtiumReader")
             .field("schema", &self.meta.schema)
             .field("version", &self.meta.version)
-            .field("stripes", &self.meta.stripes.len())
+            .field("stripes", &self.meta.footer.stripes())
             .field("total_rows", &self.row_count())
             .finish_non_exhaustive()
     }
@@ -210,33 +216,36 @@ impl<R: Read + Seek> ProtiumReader<R> {
         if file_len < body_start + TRAILER_LEN {
             return Err(ProtiumError::Format("file truncated: no footer".into()));
         }
-        inner.seek(SeekFrom::End(-(TRAILER_LEN as i64)))?;
-        let mut fl_buf = [0u8; 8];
-        inner.read_exact(&mut fl_buf)?;
-        let footer_len = u64::from_le_bytes(fl_buf);
-
-        let mut crc_buf = [0u8; 4];
-        inner.read_exact(&mut crc_buf)?;
-        let stored_crc = u32::from_le_bytes(crc_buf);
-
-        let mut end_magic = [0u8; HEADER_LEN];
-        inner.read_exact(&mut end_magic)?;
+        // The metadata is usually short enough to come with this first read.
+        let tail_start = file_len.saturating_sub(TAIL_LEN).max(body_start);
+        let mut tail = read_range(&mut inner, tail_start, file_len)?;
+        let trailer = tail.split_off(tail.len() - TRAILER_LEN as usize);
+        let (footer_len, rest) = trailer.split_at(8);
+        let (stored_crc, end_magic) = rest.split_at(4);
         if end_magic != header {
             return Err(ProtiumError::Format(format!(
                 "bad end magic: {end_magic:02x?}"
             )));
         }
-        if footer_len > file_len - TRAILER_LEN - body_start {
+        let footer_len = u64::from_le_bytes(footer_len.try_into().unwrap_or_default());
+        let stored_crc = u32::from_le_bytes(stored_crc.try_into().unwrap_or_default());
+        let footer_end = file_len - TRAILER_LEN;
+        if footer_len > footer_end - body_start {
             return Err(ProtiumError::Format(format!(
                 "footer length {footer_len} overruns body"
             )));
         }
-        inner.seek(SeekFrom::Start(file_len - TRAILER_LEN - footer_len))?;
-        let mut footer_bytes = vec![0u8; footer_len as usize];
-        inner.read_exact(&mut footer_bytes)?;
-        // CRC is over the on-disk (zstd-compressed) bytes, so corruption is
-        // caught before decompression.
-        let actual = crc32c::crc32c(&footer_bytes);
+        let mut tail = Tail {
+            start: tail_start,
+            bytes: tail,
+        };
+        if footer_len > tail.bytes.len() as u64 {
+            tail.start = footer_end - footer_len;
+            tail.bytes = read_range(&mut inner, tail.start, footer_end)?;
+        }
+        let footer_len = footer_len as usize;
+        let footer = &tail.bytes[tail.bytes.len() - footer_len..];
+        let actual = crc32c::crc32c(footer);
         if actual != stored_crc {
             return Err(ProtiumError::Corrupted {
                 coder: "<footer>".into(),
@@ -245,53 +254,30 @@ impl<R: Read + Seek> ProtiumReader<R> {
                 ),
             });
         }
-        // zstd-decompress the footer before parsing JSON.
-        let footer_json: Vec<u8> = zstd::decode_all(&footer_bytes[..])
-            .map_err(|e| ProtiumError::Format(format!("zstd decompress footer: {e}")))?;
-        let footer: Footer = serde_json::from_slice(&footer_json)?;
-
-        if let (Some(stored), Some(actual)) = (footer.schema_crc32c, schema_crc32c)
-            && stored != actual
-        {
-            return Err(ProtiumError::Corrupted {
-                coder: "<schema>".into(),
-                reason: format!("schema CRC32C mismatch: stored {stored:#x}, computed {actual:#x}"),
-            });
+        if let Some(actual) = schema_crc32c {
+            let stored = Footer::schema_checksum(footer)?;
+            if stored != actual {
+                return Err(ProtiumError::Corrupted {
+                    coder: "<schema>".into(),
+                    reason: format!(
+                        "schema CRC32C mismatch: stored {stored:#x}, computed {actual:#x}"
+                    ),
+                });
+            }
         }
         let schema = schema?;
         let pipelines = schema.resolve_all(registry)?;
+        let types = schema.columns.iter().map(|c| leaf_types(&c.logical_type));
+        let footer = Footer::parse(tail, footer_len, body_start, types.collect())?;
+        let groups = footer.groups(&mut inner)?;
 
-        if footer.stripes.is_empty() {
-            return Err(ProtiumError::Format("footer has no stripes".into()));
-        }
-        for (s_idx, stripe) in footer.stripes.iter().enumerate() {
-            if stripe.columns.len() != schema.columns.len() {
-                return Err(ProtiumError::Format(format!(
-                    "stripe {s_idx} has {} column entries but schema has {}",
-                    stripe.columns.len(),
-                    schema.columns.len()
-                )));
-            }
-            for (c_idx, (spec, loc)) in schema.columns.iter().zip(stripe.columns.iter()).enumerate()
-            {
-                let expected = spec.logical_type.physical_fields().len();
-                if loc.physical.len() != expected {
-                    return Err(ProtiumError::Format(format!(
-                        "stripe {s_idx} column {c_idx} ('{}') has {} physical entries, expected {expected}",
-                        spec.name,
-                        loc.physical.len()
-                    )));
-                }
-            }
-        }
-
-        let mut group_pipelines = Vec::with_capacity(footer.stripes.len());
-        for (s_idx, stripe) in footer.stripes.iter().enumerate() {
+        let mut group_pipelines = Vec::with_capacity(groups.len());
+        for (s_idx, (groups, &row_count)) in groups.iter().zip(&footer.row_counts).enumerate() {
             let mut used = HashSet::new();
-            let mut pipelines = Vec::with_capacity(stripe.groups.len());
-            for group in &stripe.groups {
+            let mut pipelines = Vec::with_capacity(groups.len());
+            for group in groups {
                 let valid = flags & FLAG_COLUMN_GROUPS != 0
-                    && group.distinct <= stripe.row_count
+                    && group.distinct <= row_count
                     && group.columns.iter().all(|&column| {
                         used.insert(column)
                             && schema
@@ -323,8 +309,8 @@ impl<R: Read + Seek> ProtiumReader<R> {
                 pipelines,
                 body_start,
                 file_len,
-                footer_len,
-                stripes: footer.stripes,
+                footer,
+                groups,
                 group_pipelines,
                 version,
                 external_schema,
@@ -371,54 +357,49 @@ impl<R: Read + Seek> ProtiumReader<R> {
 
     /// Total row count across all stripes.
     pub fn row_count(&self) -> u64 {
-        self.meta.stripes.iter().map(|s| s.row_count).sum()
+        self.meta.footer.row_counts.iter().sum()
     }
 
     /// Number of stripes in this file.
     pub fn stripe_count(&self) -> usize {
-        self.meta.stripes.len()
+        self.meta.footer.stripes()
     }
 
     /// Row count for a specific stripe (0-indexed).
     ///
     /// Returns `None` if `stripe_idx` is out of range.
     pub fn stripe_row_count(&self, stripe_idx: usize) -> Option<u64> {
-        self.meta.stripes.get(stripe_idx).map(|s| s.row_count)
+        self.meta.footer.row_counts.get(stripe_idx).copied()
     }
 
     /// Per-stripe row counts, in order.
     pub fn stripe_row_counts(&self) -> Vec<u64> {
-        self.meta.stripes.iter().map(|s| s.row_count).collect()
+        self.meta.footer.row_counts.clone()
     }
 
     /// Per-stripe per-physical-column statistics for a logical column.
     ///
     /// Returns one [`PhysicalColumnStats`] per **physical** leaf of the
     /// logical column, in the same order as
-    /// `Schema::column().logical_type.physical_fields()`. Returns `None`
-    /// if `stripe_idx` is out of range or `column_name` is not in the
-    /// schema.
+    /// `Schema::column().logical_type.physical_fields()`. All fields inside are `None`
+    /// for files written without statistics.
     ///
-    /// All fields inside a [`PhysicalColumnStats`] are `None` for files
-    /// written without stats.
+    /// # Errors
+    ///
+    /// Returns an error if the column or stripe does not exist, or if the statistics
+    /// cannot be read.
     pub fn stripe_column_stats(
-        &self,
+        &mut self,
         stripe_idx: usize,
         column_name: &str,
-    ) -> Option<Vec<PhysicalColumnStats>> {
-        let col_idx = self.meta.schema.column_index(column_name)?;
-        let stripe = self.meta.stripes.get(stripe_idx)?;
-        let locs = &stripe.columns[col_idx].physical;
-        Some(
-            locs.iter()
-                .map(|loc| PhysicalColumnStats {
-                    min: loc.min.clone(),
-                    max: loc.max.clone(),
-                    null_count: loc.null_count,
-                    has_non_finite: loc.has_non_finite,
-                })
-                .collect(),
-        )
+    ) -> Result<Vec<PhysicalColumnStats>> {
+        let column = self.locate(column_name, stripe_idx)?;
+        let leaves = self.leaf_count(column);
+        let meta = &self.meta;
+        Ok(match meta.footer.statistics(&mut self.inner, column)? {
+            Some(stats) => stats[stripe_idx * leaves..][..leaves].to_vec(),
+            None => vec![PhysicalColumnStats::default(); leaves],
+        })
     }
 
     /// The equality filters of a logical column in one stripe.
@@ -441,9 +422,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
         column_name: &str,
     ) -> Result<Vec<Option<ContainmentFilter>>> {
         let col_idx = self.locate(column_name, stripe_idx)?;
-        let leaves = self.meta.stripes[stripe_idx].columns[col_idx]
-            .physical
-            .len();
+        let leaves = self.leaf_count(col_idx);
         (0..leaves)
             .map(|leaf| self.leaf_filter(stripe_idx, col_idx, leaf))
             .collect()
@@ -457,7 +436,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
         leaf: usize,
     ) -> Result<Vec<Option<ContainmentFilter>>> {
         let col_idx = self.locate(column_name, 0)?;
-        (0..self.meta.stripes.len())
+        (0..self.stripe_count())
             .map(|stripe_idx| self.leaf_filter(stripe_idx, col_idx, leaf))
             .collect()
     }
@@ -468,12 +447,18 @@ impl<R: Read + Seek> ProtiumReader<R> {
         col_idx: usize,
         leaf: usize,
     ) -> Result<Option<ContainmentFilter>> {
+        let entry = stripe_idx * self.leaf_count(col_idx) + leaf;
         let meta = &self.meta;
-        let loc = &meta.stripes[stripe_idx].columns[col_idx].physical[leaf];
-        match &loc.bloom {
-            Some(bloom) => bloom.read(&mut self.inner, meta.body_start).map(Some),
-            None => Ok(loc.filter.clone()),
+        let blooms = meta.footer.bloom_filters(&mut self.inner, col_idx)?;
+        if let Some(bloom) = blooms.and_then(|blooms| blooms[entry]) {
+            return bloom.read(&mut self.inner, meta.body_start).map(Some);
         }
+        let sets = meta.footer.value_sets(&mut self.inner, col_idx)?;
+        Ok(sets.and_then(|sets| sets[entry].clone()))
+    }
+
+    fn leaf_count(&self, column: usize) -> usize {
+        self.meta.pipelines[column].len()
     }
 
     /// The index of a column, after checking that `stripe_idx` exists too.
@@ -486,25 +471,29 @@ impl<R: Read + Seek> ProtiumReader<R> {
                     column: column_name.into(),
                     reason: "column not in schema".into(),
                 })?;
-        if stripe_idx >= self.meta.stripes.len() {
+        if stripe_idx >= self.stripe_count() {
             return Err(ProtiumError::Format(format!(
                 "stripe index {stripe_idx} out of range (have {})",
-                self.meta.stripes.len()
+                self.stripe_count()
             )));
         }
         Ok(col_idx)
     }
 
-    /// Bytes of Bloom filters stored outside the footer.
-    pub fn bloom_filter_bytes(&self) -> u64 {
-        self.meta
-            .stripes
-            .iter()
-            .flat_map(|s| &s.columns)
-            .flat_map(|c| &c.physical)
-            .filter_map(|p| p.bloom.as_ref())
-            .map(|b| b.length)
-            .sum()
+    /// Bytes of all Bloom filters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the metadata of a column cannot be read.
+    pub fn bloom_filter_bytes(&mut self) -> Result<u64> {
+        let meta = &self.meta;
+        let mut total = 0;
+        for column in 0..meta.pipelines.len() {
+            let blooms = meta.footer.bloom_filters(&mut self.inner, column)?;
+            let blooms = blooms.into_iter().flatten().flatten();
+            total += blooms.map(|bloom| bloom.bits.length).sum::<u64>();
+        }
+        Ok(total)
     }
 
     /// Bytes saved because equal physical columns are stored once.
@@ -512,33 +501,40 @@ impl<R: Read + Seek> ProtiumReader<R> {
     /// [`column_byte_sizes`](ProtiumReader::column_byte_sizes) and
     /// [`group_bytes`](ProtiumReader::group_bytes) count such bytes every time they are
     /// used, so their sum exceeds the stored bytes by this much.
-    pub fn shared_bytes(&self) -> u64 {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the metadata of a column cannot be read.
+    pub fn shared_bytes(&mut self) -> Result<u64> {
+        let meta = &self.meta;
         let mut seen = HashSet::new();
-        self.meta
-            .stripes
-            .iter()
-            .flat_map(|s| {
-                let leaves = s.columns.iter().flat_map(|c| &c.physical);
-                let groups = s.groups.iter().map(|g| (g.offset, g.length));
-                leaves.map(|p| (p.offset, p.length)).chain(groups)
-            })
-            .filter(|&(offset, length)| length > 0 && !seen.insert(offset))
-            .map(|(_, length)| length)
-            .sum()
+        let mut shared = 0;
+        let mut count = |location: &LeafLocation| {
+            if location.length > 0 && !seen.insert(location.offset) {
+                shared += location.length;
+            }
+        };
+        for column in 0..meta.pipelines.len() {
+            let locations = meta.footer.locations(&mut self.inner, column)?;
+            locations.iter().for_each(&mut count);
+        }
+        let groups = meta.groups.iter().flatten();
+        groups.for_each(|group| count(&group.row_numbers));
+        Ok(shared)
     }
 
     /// Bytes of the row numbers of column groups, which belong to no single column.
     /// Zero if the file has no groups. See [`Schema::with_column_groups`].
     pub fn group_bytes(&self) -> u64 {
-        let groups = self.meta.stripes.iter().flat_map(|s| &s.groups);
-        groups.map(|g| g.length).sum()
+        let groups = self.meta.groups.iter().flatten();
+        groups.map(|g| g.row_numbers.length).sum()
     }
 
     /// The column groups of a stripe: the names of their columns, and how many distinct
     /// rows they have. Empty if `stripe_idx` is out of range.
     pub fn stripe_column_groups(&self, stripe_idx: usize) -> Vec<(Vec<&str>, u64)> {
         let name = |&column: &usize| self.meta.schema.columns[column].name.as_str();
-        let groups = self.meta.stripes.get(stripe_idx).map(|s| &s.groups);
+        let groups = self.meta.groups.get(stripe_idx);
         groups
             .into_iter()
             .flatten()
@@ -561,28 +557,28 @@ impl<R: Read + Seek> ProtiumReader<R> {
     ///
     /// Useful for `protium stats` and any other tool that needs to understand
     /// the storage breakdown of a `.protium` file without reading the column data.
-    pub fn column_byte_sizes(&self) -> Vec<(String, u64)> {
-        self.meta
-            .schema
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(col_idx, spec)| {
-                let total: u64 = self
-                    .meta
-                    .stripes
-                    .iter()
-                    .map(|stripe| {
-                        stripe.columns[col_idx]
-                            .physical
-                            .iter()
-                            .map(|loc| loc.length)
-                            .sum::<u64>()
-                    })
-                    .sum();
-                (spec.name.clone(), total)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the metadata of a column cannot be read.
+    pub fn column_byte_sizes(&mut self) -> Result<Vec<(String, u64)>> {
+        let meta = &self.meta;
+        let columns = meta.schema.columns.iter().enumerate();
+        columns
+            .map(|(column, spec)| {
+                let locations = meta.footer.locations(&mut self.inner, column)?;
+                let total = locations.iter().map(|location| location.length).sum();
+                Ok((spec.name.clone(), total))
             })
             .collect()
+    }
+
+    /// The entry of [`column_byte_sizes`](ProtiumReader::column_byte_sizes) for one column.
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn column_bytes(&mut self, name: &str) -> Result<u64> {
+        let column = self.locate(name, 0)?;
+        let locations = self.meta.footer.locations(&mut self.inner, column)?;
+        Ok(locations.iter().map(|location| location.length).sum())
     }
 
     /// Approximate on-disk region sizes: `(header_bytes, body_bytes, footer_bytes)`.
@@ -591,18 +587,16 @@ impl<R: Read + Seek> ProtiumReader<R> {
     ///   the first stripe: magic + schema slot).
     /// - `body_bytes` = total file size minus header and footer regions. This
     ///   includes [`bloom_filter_bytes`](ProtiumReader::bloom_filter_bytes).
-    /// - `footer_bytes` = on-disk footer payload length plus the 21-byte
-    ///   trailer (footer_len field + CRC32C field + end magic).
-    ///
-    /// These numbers are derived from metadata cached at open time — no extra
-    /// I/O is required.
+    /// - `footer_bytes` = everything after that: the metadata of the columns, the footer
+    ///   and the 21-byte trailer.
     pub fn region_sizes(&self) -> (u64, u64, u64) {
-        let footer_region = self.meta.footer_len + TRAILER_LEN;
-        let body_bytes = self
-            .meta
-            .file_len
-            .saturating_sub(self.meta.body_start + footer_region);
-        (self.meta.body_start, body_bytes, footer_region)
+        let meta = &self.meta;
+        let blocks_start = meta.footer.blocks_start;
+        (
+            meta.body_start,
+            blocks_start - meta.body_start,
+            meta.file_len - blocks_start,
+        )
     }
 
     /// Return a human-readable format descriptor for display (e.g. `protium
@@ -639,7 +633,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
                 column: name.into(),
                 reason: "column not in schema".into(),
             })?;
-        let stripe_count = self.meta.stripes.len();
+        let stripe_count = self.stripe_count();
         if stripe_count == 1 {
             return self.read_column_piece(idx, 0);
         }
@@ -711,86 +705,55 @@ impl<R: Read + Seek> ProtiumReader<R> {
             col_indices.push(idx);
         }
 
-        // Snapshot the leaf metadata we need (offsets/length/crc/stats), which
-        // releases the borrow on `self` so we can read from `self.inner` below.
-        let body_start = self.meta.body_start;
-        let plan: Vec<(u64, Vec<LogicalLocation>, Vec<GroupLocation>)> = self
-            .meta
-            .stripes
-            .iter()
-            .map(|s| {
-                let cols: Vec<LogicalLocation> = col_indices
-                    .iter()
-                    .map(|&ci| s.columns[ci].clone())
-                    .collect();
-                let groups = s.groups.iter().filter_map(|group| {
-                    let mut group = group.clone();
-                    let kept = |old| col_indices.iter().position(|&ci| ci == old);
-                    group.columns = group.columns.into_iter().filter_map(kept).collect();
-                    (!group.columns.is_empty()).then_some(group)
-                });
-                (s.row_count, cols, groups.collect())
-            })
-            .collect();
+        // The columns of a group stay in it.
+        let kept = |old| col_indices.iter().position(|&ci| ci == old);
+        let groups = self.meta.groups.iter().map(|groups| {
+            let groups = groups.iter().filter_map(|group| {
+                let mut group = group.clone();
+                group.columns = group.columns.into_iter().filter_map(kept).collect();
+                (!group.columns.is_empty()).then_some(group)
+            });
+            groups.collect::<Vec<_>>()
+        });
+        let groups: Vec<_> = groups.collect();
 
         // --- Write the self-contained header ---
-        let grouped = plan.iter().any(|(_, _, groups)| !groups.is_empty());
+        let grouped = groups.iter().any(|groups| !groups.is_empty());
         let header = file_header(if grouped { FLAG_COLUMN_GROUPS } else { 0 });
         dst.write_all(&header)?;
         let schema_crc32c = write_schema(&mut dst, &subset)?;
         let new_body_start = dst.stream_position()?;
 
         // --- Copy leaf bytes verbatim, recomputing offsets, reusing metadata ---
-        let mut buf: Vec<u8> = Vec::new();
+        let body_start = self.meta.body_start;
         let mut stored = StoredLeaves::default();
-        let mut new_stripes = Vec::with_capacity(plan.len());
-        for (row_count, src_cols, mut groups) in plan {
-            let mut new_columns = Vec::with_capacity(src_cols.len());
-            for loc in &src_cols {
-                let mut new_physical = Vec::with_capacity(loc.physical.len());
-                for p in &loc.physical {
-                    self.inner.seek(SeekFrom::Start(body_start + p.offset))?;
-                    buf.resize(p.length as usize, 0);
-                    self.inner.read_exact(&mut buf)?;
-                    let actual = crc32c::crc32c(&buf);
-                    if actual != p.crc32c {
-                        return Err(ProtiumError::Corrupted {
-                            coder: "<slice>".into(),
-                            reason: format!(
-                                "source leaf CRC32C mismatch during slice: stored {:#x}, got {actual:#x}",
-                                p.crc32c
-                            ),
-                        });
-                    }
-                    let new_offset =
-                        stored.write(&mut dst, new_body_start, &buf, blake3::hash(&buf))?;
-                    let filter = match &p.bloom {
-                        Some(bloom) => Some(bloom.read(&mut self.inner, body_start)?),
-                        None => p.filter.clone(),
-                    };
-                    new_physical.push(PhysicalLocation {
-                        offset: new_offset,
-                        length: p.length,
-                        crc32c: p.crc32c,
-                        min: p.min.clone(),
-                        max: p.max.clone(),
-                        null_count: p.null_count,
-                        has_non_finite: p.has_non_finite,
-                        filter,
-                        bloom: None,
+        let mut new_stripes = Vec::with_capacity(groups.len());
+        for (stripe_idx, mut groups) in groups.into_iter().enumerate() {
+            let mut new_columns = Vec::with_capacity(col_indices.len());
+            for (&column, name) in col_indices.iter().zip(columns) {
+                let stats = self.stripe_column_stats(stripe_idx, name)?;
+                let mut leaves = Vec::with_capacity(stats.len());
+                for (leaf, stats) in stats.into_iter().enumerate() {
+                    let mut location = self.location(stripe_idx, column, leaf)?;
+                    let bytes = location.read(&mut self.inner, body_start, "<slice>")?;
+                    location.offset =
+                        stored.write(&mut dst, new_body_start, &bytes, blake3::hash(&bytes))?;
+                    leaves.push(LeafEntry {
+                        location,
+                        stats,
+                        filter: self.leaf_filter(stripe_idx, column, leaf)?,
                     });
                 }
-                new_columns.push(LogicalLocation {
-                    physical: new_physical,
-                });
+                new_columns.push(leaves);
             }
             for group in &mut groups {
-                let bytes = group.read_bytes(&mut self.inner, body_start)?;
-                group.offset =
+                let numbers = &mut group.row_numbers;
+                let bytes = numbers.read(&mut self.inner, body_start, COLUMN_GROUP)?;
+                numbers.offset =
                     stored.write(&mut dst, new_body_start, &bytes, blake3::hash(&bytes))?;
             }
             new_stripes.push(StripeIndex {
-                row_count,
+                row_count: self.meta.footer.row_counts[stripe_idx],
                 columns: new_columns,
                 groups,
             });
@@ -799,7 +762,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
         write_tail(
             &mut dst,
             new_body_start,
-            new_stripes,
+            &new_stripes,
             Some(schema_crc32c),
             &header,
         )?;
@@ -855,10 +818,10 @@ impl<R: Read + Seek> ProtiumReader<R> {
     ) -> Result<arrow::record_batch::RecordBatch> {
         use crate::arrow::{schema_to_arrow, to_arrow_array};
 
-        if stripe_idx >= self.meta.stripes.len() {
+        if stripe_idx >= self.stripe_count() {
             return Err(ProtiumError::Format(format!(
                 "stripe index {stripe_idx} out of range (have {})",
-                self.meta.stripes.len()
+                self.stripe_count()
             )));
         }
 
@@ -883,18 +846,17 @@ impl<R: Read + Seek> ProtiumReader<R> {
     }
 
     fn read_column_piece(&mut self, col_idx: usize, stripe_idx: usize) -> Result<LogicalColumn> {
-        let spec = &self.meta.schema.columns[col_idx];
-        let pipes = &self.meta.pipelines[col_idx];
-        let stripe = &self.meta.stripes[stripe_idx];
-        let locs = &stripe.columns[col_idx].physical;
-        let group = stripe
-            .groups
+        let meta = Arc::clone(&self.meta);
+        let spec = &meta.schema.columns[col_idx];
+        let pipes = &meta.pipelines[col_idx];
+        let groups = &meta.groups[stripe_idx];
+        let group = groups
             .iter()
             .position(|group| group.columns.contains(&col_idx));
         // A group stores only its distinct rows.
         let row_count = match group {
-            Some(group) => stripe.groups[group].distinct as usize,
-            None => stripe.row_count as usize,
+            Some(group) => groups[group].distinct as usize,
+            None => meta.footer.row_counts[stripe_idx] as usize,
         };
         let column_name = spec.name.clone();
 
@@ -903,36 +865,24 @@ impl<R: Read + Seek> ProtiumReader<R> {
         // failing leaf.
         let physical_field_names = spec.logical_type.physical_fields();
 
-        let mut physical_parts = Vec::with_capacity(locs.len());
-        for ((loc, pipe), field) in locs
-            .iter()
-            .zip(pipes.iter())
-            .zip(physical_field_names.iter())
-        {
-            self.inner
-                .seek(SeekFrom::Start(self.meta.body_start + loc.offset))?;
-            let mut bytes = vec![0u8; loc.length as usize];
-            self.inner
-                .read_exact(&mut bytes)
-                .map_err(|e| ProtiumError::Schema {
-                    column: column_name.clone(),
-                    reason: format!(
-                        "reading physical column bytes for leaf '{}': {e}",
-                        field.role
-                    ),
+        let mut physical_parts = Vec::with_capacity(pipes.len());
+        for (leaf, (pipe, field)) in pipes.iter().zip(&physical_field_names).enumerate() {
+            let location = self.location(stripe_idx, col_idx, leaf)?;
+            let bytes = location
+                .read(&mut self.inner, meta.body_start, &column_name)
+                .map_err(|e| match e {
+                    ProtiumError::Corrupted { coder, reason } => ProtiumError::Corrupted {
+                        coder,
+                        reason: format!("stripe {stripe_idx} leaf '{}' {reason}", field.role),
+                    },
+                    e => ProtiumError::Schema {
+                        column: column_name.clone(),
+                        reason: format!(
+                            "reading physical column bytes for leaf '{}': {e}",
+                            field.role
+                        ),
+                    },
                 })?;
-            // Files always carry a per-leaf CRC32C.
-            let actual = crc32c::crc32c(&bytes);
-            if actual != loc.crc32c {
-                return Err(ProtiumError::Corrupted {
-                    coder: column_name.clone(),
-                    reason: format!(
-                        "stripe {stripe_idx} leaf '{}' CRC32C mismatch: \
-                         stored {:#x}, computed {actual:#x}",
-                        field.role, loc.crc32c
-                    ),
-                });
-            }
             let decoded =
                 pipe.decode(ColumnData::Bytes(bytes))
                     .map_err(|e| ProtiumError::Schema {
@@ -956,23 +906,29 @@ impl<R: Read + Seek> ProtiumReader<R> {
         }
     }
 
+    fn location(&mut self, stripe_idx: usize, column: usize, leaf: usize) -> Result<LeafLocation> {
+        let entry = stripe_idx * self.leaf_count(column) + leaf;
+        let locations = self.meta.footer.locations(&mut self.inner, column)?;
+        Ok(locations[entry])
+    }
+
     /// The row numbers of a column group.
     fn row_numbers(&mut self, stripe_idx: usize, group_idx: usize) -> Result<Arc<Vec<u32>>> {
-        let stripe = &self.meta.stripes[stripe_idx];
-        let group = &stripe.groups[group_idx];
-        let rows = stripe.row_count as usize;
-        let key = (group.offset, group.length);
+        let numbers = &self.meta.groups[stripe_idx][group_idx].row_numbers;
+        let rows = self.meta.footer.row_counts[stripe_idx] as usize;
+        let key = (numbers.offset, numbers.length);
         if let Some(ids) = self.row_numbers.get(&key).filter(|ids| ids.len() == rows) {
             return Ok(Arc::clone(ids));
         }
-        let bytes = group.read_bytes(&mut self.inner, self.meta.body_start)?;
+        let bytes = numbers.read(&mut self.inner, self.meta.body_start, COLUMN_GROUP)?;
         let pipeline = &self.meta.group_pipelines[stripe_idx][group_idx];
         let ids = match pipeline.decode(ColumnData::Bytes(bytes))? {
             ColumnData::U32(ids) if ids.len() == rows => Arc::new(ids),
             _ => {
-                return Err(corrupted_group(format!(
-                    "stripe {stripe_idx} does not have {rows} row numbers"
-                )));
+                return Err(ProtiumError::Corrupted {
+                    coder: COLUMN_GROUP.into(),
+                    reason: format!("stripe {stripe_idx} does not have {rows} row numbers"),
+                });
             }
         };
         let kept: usize = self.row_numbers.values().map(|ids| ids.len()).sum();
@@ -982,4 +938,11 @@ impl<R: Read + Seek> ProtiumReader<R> {
         self.row_numbers.insert(key, Arc::clone(&ids));
         Ok(ids)
     }
+}
+
+fn read_range<R: Read + Seek>(inner: &mut R, start: u64, end: u64) -> Result<Vec<u8>> {
+    inner.seek(SeekFrom::Start(start))?;
+    let mut bytes = vec![0u8; (end - start) as usize];
+    inner.read_exact(&mut bytes)?;
+    Ok(bytes)
 }

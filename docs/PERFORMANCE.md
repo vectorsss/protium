@@ -246,21 +246,21 @@ Wall time of the whole command, after one warm-up run:
 
 | Query | 100 stripes | 1 stripe | What it reads |
 |---|---:|---:|---|
-| `SELECT count(*) FROM hits_1_ms` | 0.04 s | 0.01 s | metadata only — `Statistics::num_rows` constant-folded by DataFusion |
-| `SELECT max(EventTime), min(EventTime) FROM hits_1_ms` | 0.04 s | 0.01 s | metadata only — `ColumnStatistics::{min,max}_value` constant-folded |
-| `SELECT WatchID, EventTime FROM hits_1_ms LIMIT 5` | 0.04 s | 0.03 s | reads only the projected columns |
-| `SELECT count(*) FROM hits_1_ms WHERE EventTime > 9999999999` | 0.04 s | 0.01 s | all stripes pruned by min/max — body bytes never read |
-| `SELECT count(*) FROM hits_1_ms WHERE EventTime > 1373893800` | 0.04 s | 0.02 s | matches ~22 % of rows; reads only EventTime (column pruning) |
-| `SELECT count(*) FROM hits_1_ms WHERE RegionID = 9999999` | 0.04 s | 0.01 s | impossible value, all stripes pruned |
-| `SELECT count(*) FROM hits_1_ms WHERE RegionID = 229` | 0.04 s | 0.03 s | matches ~20 % of rows; no stripe can be skipped |
-| `SELECT URL, Title FROM hits_1_ms WHERE WatchID = <one row>` | 0.12 s | 0.40 s | every stripe's range covers the value, so all are read |
-| same, written with `--bloom WatchID,UserID,URLHash` | 0.04 s | — | reads the one stripe that holds the value |
+| `SELECT count(*) FROM hits_1_ms` | 0.01 s | 0.01 s | metadata only — `Statistics::num_rows` constant-folded by DataFusion |
+| `SELECT max(EventTime), min(EventTime) FROM hits_1_ms` | 0.01 s | 0.01 s | metadata only — `ColumnStatistics::{min,max}_value` constant-folded |
+| `SELECT WatchID, EventTime FROM hits_1_ms LIMIT 5` | 0.01 s | 0.02 s | reads only the projected columns |
+| `SELECT count(*) FROM hits_1_ms WHERE EventTime > 9999999999` | 0.01 s | 0.01 s | all stripes pruned by min/max — body bytes never read |
+| `SELECT count(*) FROM hits_1_ms WHERE EventTime > 1373893800` | 0.01 s | 0.02 s | matches ~22 % of rows; reads only EventTime (column pruning) |
+| `SELECT count(*) FROM hits_1_ms WHERE RegionID = 9999999` | 0.01 s | 0.01 s | impossible value, all stripes pruned |
+| `SELECT count(*) FROM hits_1_ms WHERE RegionID = 229` | 0.01 s | 0.02 s | matches ~20 % of rows; no stripe can be skipped |
+| `SELECT URL, Title FROM hits_1_ms WHERE WatchID = <one row>` | 0.08 s | 0.37 s | every stripe's range covers the value, so all are read |
+| same, written with `--bloom WatchID,UserID,URLHash` | 0.02 s | — | reads the one stripe that holds the value |
 
 Takeaways:
 - **`COUNT(*)` / `MIN` / `MAX` are O(1)** — they read footer bytes only. No data scan.
 - **Range pushdown works** — `WHERE EventTime > X` stripes whose `[min, max]` doesn't intersect get skipped.
-- **Bloom filters pay off for lookups by a value with many distinct ones.** The three above add 2.3 MB to a 102.2 MB file. They are off by default, because on well-compressed columns they can be larger than the data.
-- Opening the 100-stripe file parses a 0.5 MB footer, which is most of the 0.04 s.
+- **Bloom filters pay off for lookups by a value with many distinct ones.** The three above add 2.2 MB to a 101.9 MB file. They are off by default, because on well-compressed columns they can be larger than the data.
+- Opening the 100-stripe file takes 0.2 ms. What is known about a column is read when a query needs that column.
 
 ## 3. Memory profile — `convert` with chunked I/O
 
@@ -281,7 +281,7 @@ Takeaways:
 
 What that means for large files:
 - With streaming, memory depends on the rows per stripe and not on the file. Only the
-  footer grows, by about 5 KB per stripe with 105 columns.
+  footer grows, by about 3 KB per stripe with 105 columns.
 - Without streaming, all rows must fit in memory, here about 15 times the size of the
   Parquet file. JSON files that are one large array are always read as a whole.
 
@@ -318,15 +318,15 @@ For a 1 M-row × 105-column `.protium` file with default writer settings:
 
 | Component | Size | % of file | Notes |
 |---|---:|---:|---|
-| Schema header (zstd-compressed JSON) | 1.1 KB | < 0.01 % | `SCHEMA_ZSTD_LEVEL = 3` |
+| Schema header (zstd-compressed JSON) | 1.1 KB | < 0.01 % | `METADATA_ZSTD_LEVEL = 3` |
 | Body (encoded column data) | ~95 MB | > 99 % | Per-column pipeline output |
-| Footer (zstd-compressed JSON) | 16 KB single-stripe / 0.5 MB at 100 stripes | < 0.6 % | Per-stripe per-column index entries, min/max and small sets of distinct values |
-| Per-stripe min/max stats | included in footer | — | ~3 bytes per leaf after zstd |
+| Footer and metadata blocks | 10 KB single-stripe / 0.26 MB at 100 stripes | < 0.3 % | Per-stripe per-column index entries, min/max and small sets of distinct values |
+| Per-stripe min/max stats | included in footer | — | a few bytes per leaf |
 | Per-stripe distinct values | included in footer | — | At most 256 values and 8 KB of text per column per stripe |
 | Bloom filters | 0 by default | — | Opt-in per column; ~1.2 bytes per distinct value per stripe, outside the footer |
 
 On `hits_1.protium` with `--stripe-rows 10000`:
-- `protium stats hits_1_ms.protium` takes ~30 ms: sizes, minima and maxima come from the footer. Only files without statistics are read completely.
+- `protium stats hits_1_ms.protium` takes ~10 ms: sizes, minima and maxima come from the footer. Only files without statistics are read completely.
 
 ## 6. Reproducing this document
 
@@ -369,6 +369,5 @@ done
 
 Honest accounting of where the current implementation underperforms:
 
-- **Opening a many-stripe file**: the footer is one JSON document that must be parsed in full, about 25 ms for 100 stripes × 105 columns. This is the floor for every query on such a file.
 - **All coders are scalar.** SIMD bit-packing (the TurboPFor family) is not implemented; for encode/decode-throughput-bound workloads expect a 1–2 order-of-magnitude headroom unrealized.
 - **No external storage backend.** Local filesystem only; `object_store` (S3 / GCS) is a follow-up.

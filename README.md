@@ -65,11 +65,11 @@ protium slice events.protium -o subset.protium --columns ts,user_id,event_type
 protium stats events.protium --no-values
 # File:     events.protium
 # Format:   v1
-# Size:     102,173,198 bytes total
-#   Schema header: 1,127 bytes
-#   Body:          101,660,222 bytes
-#   Shared:        345,698 bytes counted for several columns or stripes, stored once
-#   Footer:        511,849 bytes
+# Size:     101,858,649 bytes total
+#   Schema header: 1,129 bytes
+#   Body:          101,592,924 bytes
+#   Shared:        305,196 bytes counted for several columns or stripes, stored once
+#   Footer:        264,596 bytes
 # Stripes:  100
 # Rows:     1,000,000
 # ...
@@ -125,7 +125,7 @@ That's the end-to-end path. A few things worth knowing:
   have, stops the conversion with the column and row, and no file is written.
 - **`COUNT(*)` and `MIN` / `MAX` are metadata-only** — file-level
   `Statistics` is exposed to DataFusion's optimizer, so those queries
-  constant-fold (no scan; the cost is parsing the footer).
+  constant-fold (no scan, only metadata).
 - **Library use**: with the features `arrow` and `datafusion`, build a
   `ProtiumTableProvider::try_new(path)?` and register it in your own
   `SessionContext`. See `examples/datafusion_smoke.rs`.
@@ -838,7 +838,7 @@ for s in 0..reader.stripe_count() {
 ```
 
 **Column pruning**: `read_column` only touches the bytes for the requested
-logical column. Header and footer are always read on open, but the body
+logical column. The header and the last 64 KB are read on open, but the body
 bytes of unselected columns are never loaded. Verified by the test suite's
 counted-reader check.
 
@@ -896,7 +896,7 @@ can isolate *which* column/stage failed. Common variants:
 | `Schema { column, reason }` | schema validation (duplicate names, shape mismatches, encodings count) |
 | `Format(String)` | file-level: bad magic, unsupported version, truncated, malformed footer |
 | `Io(std::io::Error)` | underlying writer/reader IO |
-| `Json(serde_json::Error)` | schema or footer JSON couldn't be parsed |
+| `Json(serde_json::Error)` | schema JSON couldn't be parsed |
 
 Errors carry enough context (column name, stage ID, position) to pinpoint
 the problem. Example: a single-byte corruption inside a column's data
@@ -1105,10 +1105,9 @@ source when upgrading.)
 
 ### Self-contained layout (default)
 
-The schema JSON in the header **and** the footer JSON are both
-zstd-compressed. `footer_len` is the compressed length; `footer_crc32c` is
-over the compressed bytes, so corruption is caught before decompression. The
-footer holds the CRC32C of the compressed schema.
+The schema JSON in the header is compressed with zstd. What a reader needs to know
+about the columns is at the end of the file, in binary form: metadata blocks, and a
+short footer that says where they are.
 
 ```
 [0..7]          magic = b"PROTIUM"
@@ -1122,57 +1121,51 @@ body_start = 13 + S
 [body_start..]  per-stripe runs of physical-column encoded bytes; equal bytes are
                 stored once and have the same offset in the footer
 
-[..footer]      Bloom filters of the columns that asked for them, if any: one bit
+[..blocks]      Bloom filters of the columns that asked for them, if any: one bit
                 array per stripe, those of one column next to each other
 
-[..tail-21]     zstd-compressed footer JSON; decompressed contents:
-                {
-                  "schema_crc32c": <u32>,
-                  "stripes": [
-                    {
-                      "row_count": <u64>,
-                      "columns": [
-                        { "physical": [ { "offset": <u64>, "length": <u64>, "crc32c": <u32> }, ... ] },
-                        ...
-                      ]
-                    },
-                    ...
-                  ]
-                }
-[tail-21..-13]  footer_len: u64 LE          (compressed footer length)
-[tail-13..-9]   footer_crc32c: u32 LE       (CRC32C of the compressed footer bytes)
+[..footer]      metadata blocks: the places of the data, statistics, distinct values,
+                the places of the Bloom filters, column groups
+
+[..tail-21]     footer
+[tail-21..-13]  footer_len: u64 LE
+[tail-13..-9]   footer_crc32c: u32 LE
 [tail-9..]      the 9-byte header, echoed as a completeness sentinel
 ```
 
-A `physical` entry can also hold statistics (`min`, `max`, `null_count`,
-`has_non_finite`), the leaf's distinct values (`filter`), and the place of its
-Bloom filter (`bloom`: offset, length, CRC32C, number of hash functions).
+The footer holds the CRC32C of the compressed schema, the row count of every stripe, and
+for every metadata block its kind, the number of columns, its length on disk and in
+memory, and its CRC32C. A block has one kind of information about columns that follow
+each other in the schema, for all stripes:
+
+| Kind | For every physical column of every stripe |
+|---|---|
+| places | offset, length and CRC32C of its bytes |
+| statistics | minimum, maximum, number of nulls, whether there are NaNs or infinities |
+| distinct values | all its values, if there are at most 256 |
+| Bloom filters | offset, length, CRC32C and number of hash functions of its filter |
+| column groups | (per stripe) see below |
+
+A block ends at the first column after 32 KB and is compressed with zstd where that makes
+it smaller. So opening a file with thousands of columns or stripes reads little more than
+the footer, and reading a column needs only the blocks with that column. Readers ignore
+kinds of blocks that they do not know. The exact bytes are described in
+`src/core/file/footer.rs`.
 
 The `null_values` of the schema, if any, are the texts that mean null in the CSV files
 that it is for. The data in the `.protium` file has real nulls.
 
 The `column_groups` of the schema name columns that repeat together. A stripe where
-storing them as one table saves space has an entry in `groups`:
-
-```
-"groups": [
-  { "columns": [<position in the schema>, ...], "distinct": <u64>,
-    "offset": <u64>, "length": <u64>, "crc32c": <u32>, "encoding": [<coder>, ...] }
-]
-```
-
-The `physical` entries of these columns then hold only the `distinct` rows of the group,
-while their statistics and filters describe all rows. The bytes at `offset` decode to a
-`u32` per row of the stripe: which of the distinct rows it is.
-
-Footer-compression savings on a wide schema (50 columns × 3 stripes):
-9.6 KB raw → 0.7 KB on disk (~92%).
+storing them as one table saves space has an entry in the block of the column groups: the
+columns, the number of distinct rows, and the place and encoding of the row numbers. The
+physical columns of the group then hold only its distinct rows, while their statistics and
+filters describe all rows. The row numbers are a `u32` per row of the stripe: which of the
+distinct rows it is.
 
 ### Catalog-mode layout (opt-in)
 
 Same as self-contained except `flags` has bit 0 set and the header carries a
-36-byte schema-hash slot instead of the embedded schema; the footer is
-zstd-compressed identically.
+36-byte schema-hash slot instead of the embedded schema.
 
 ```
 [0..7]          magic = b"PROTIUM"
@@ -1186,11 +1179,8 @@ body_start = 45
 [body_start..]  per-stripe runs of physical-column encoded bytes
                 (identical to self-contained)
 
-[..footer]      Bloom filters, if any (identical to self-contained)
-
-[..tail-21]     zstd-compressed footer JSON (identical to self-contained)
-[tail-21..-13]  footer_len: u64 LE          (compressed footer length)
-[tail-13..-9]   footer_crc32c: u32 LE
+[..tail-9]      Bloom filters, metadata blocks, footer, footer length and CRC32C
+                (identical to self-contained)
 [tail-9..]      the 9-byte header, echoed as a completeness sentinel
 ```
 
@@ -1203,7 +1193,7 @@ schema-slot CRC mismatch error than the per-column body CRC would.
 > Any unrecognized magic or unsupported version is rejected with
 > `ProtiumError::Format`.
 
-### Why compress the schema and footer?
+### Why compress the schema?
 
 For files with few rows, the schema JSON is a meaningful fraction of the
 total file size. For deeply-nested types (Struct/List/Map), the schema
@@ -1212,23 +1202,16 @@ coder IDs, etc.) — a workload zstd handles very well. Compressing the
 schema header trims 70-80% off the schema overhead on representative
 shapes.
 
-The footer JSON has the same shape — `"offset"`, `"length"`, `"crc32c"`,
-`"physical"`, `"columns"`, `"row_count"` repeat once per physical column
-per stripe. On wide schemas the savings are larger still (~90%), with
-negligible impact on read latency (one extra zstd decompression at
-file-open, after the existing CRC check).
-
 ### Integrity on read
 
 On read the reader:
 
 1. Verifies start magic + end magic.
-2. Verifies `CRC32C(footer_bytes_on_disk) == footer_crc32c` **before**
-   any decompression — detects tampering of the index structure before the
-   compressed footer is decoded.
+2. Verifies `CRC32C(footer) == footer_crc32c` before it looks at the footer.
 3. Verifies the CRC32C of the schema in the header, or of the schema hash in
    catalog mode.
-4. For every physical column it reads, verifies `CRC32C(bytes) ==
+4. Verifies the CRC32C of every metadata block and Bloom filter that it needs.
+5. For every physical column it reads, verifies `CRC32C(bytes) ==
    stored_crc32c` before handing bytes to the decode pipeline — detects
    single-byte flips in the body.
 
@@ -1237,7 +1220,8 @@ CRC failures surface as `ProtiumError::Corrupted { coder, reason }` where
 dotted leaf path (e.g. `"outer.item.values"`) so operators can pinpoint
 the failing leaf even in a deeply nested type.
 
-For a damaged schema or footer, `coder` is `<schema>` or `<footer>`.
+For a damaged schema, `coder` is `<schema>`; for a damaged footer or metadata block, it is
+`<footer>`.
 
 ---
 

@@ -330,7 +330,7 @@ fn project_preserves_source_stats() {
         .project_to(&["id", "ts"], Cursor::new(&mut out), &registry())
         .unwrap();
 
-    let r2 = ProtiumReader::new(Cursor::new(out), &registry()).unwrap();
+    let mut r2 = ProtiumReader::new(Cursor::new(out), &registry()).unwrap();
     let out_stats = r2.stripe_column_stats(0, "id").unwrap();
     assert_eq!(out_stats.len(), src_stats.len());
     assert_eq!(out_stats[0].min, src_stats[0].min, "min carried over");

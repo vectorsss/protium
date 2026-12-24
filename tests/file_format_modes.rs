@@ -141,127 +141,53 @@ fn self_contained_multi_stripe_round_trip() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Footer-compression effective: wide schema, ≥30% smaller on disk
+// 3. Metadata of a file with many columns
 // ---------------------------------------------------------------------------
 
 #[test]
-fn footer_compressed_smaller_than_raw_json() {
-    // Build a wide schema: 50 primitive columns (10 each of I32, I64, F32, F64, U32).
-    let mut cols = Vec::new();
-    for idx in 0..10usize {
-        cols.push(ColumnSpec::primitive(
-            format!("col_i32_{idx:02}"),
-            DataType::I32,
-            delta_leb_zstd(),
-        ));
-    }
-    for idx in 0..10usize {
-        cols.push(ColumnSpec::primitive(
-            format!("col_i64_{idx:02}"),
-            DataType::I64,
-            delta_leb_zstd(),
-        ));
-    }
-    for idx in 0..10usize {
-        cols.push(ColumnSpec::primitive(
-            format!("col_u32_{idx:02}"),
-            DataType::U32,
-            delta_leb_zstd(),
-        ));
-    }
-    for idx in 0..10usize {
-        cols.push(ColumnSpec::primitive(
-            format!("col_f32_{idx:02}"),
-            DataType::F32,
-            vec![CoderSpec::new("gorilla"), zstd()],
-        ));
-    }
-    for idx in 0..10usize {
-        cols.push(ColumnSpec::primitive(
-            format!("col_f64_{idx:02}"),
-            DataType::F64,
-            vec![CoderSpec::new("gorilla"), zstd()],
-        ));
-    }
-    assert_eq!(cols.len(), 50);
-    let schema = Schema::new(cols);
-    let reg = registry();
-
-    // Write 3 stripes. Use an owned Cursor so finish() returns the Cursor.
-    let inner_buf = Cursor::new(Vec::<u8>::new());
-    let mut w = ProtiumWriter::new(inner_buf, schema.clone(), &reg).expect("writer");
-    for stripe in 0..3 {
-        for col in schema.columns.iter() {
-            let n = 100_usize;
-            let base = stripe as i64 * 100;
-            let data = match col.logical_type {
-                protium::LogicalType::Primitive {
-                    data_type: DataType::I32,
-                } => LogicalColumn::Primitive(ColumnData::I32(
-                    (0..n).map(|i| (base + i as i64) as i32).collect(),
-                )),
-                protium::LogicalType::Primitive {
-                    data_type: DataType::I64,
-                } => LogicalColumn::Primitive(ColumnData::I64(
-                    (0..n).map(|i| base + i as i64).collect(),
-                )),
-                protium::LogicalType::Primitive {
-                    data_type: DataType::U32,
-                } => LogicalColumn::Primitive(ColumnData::U32(
-                    (0..n).map(|i| (base + i as i64) as u32).collect(),
-                )),
-                protium::LogicalType::Primitive {
-                    data_type: DataType::F32,
-                } => LogicalColumn::Primitive(ColumnData::F32(
-                    (0..n).map(|i| (base as f32) + i as f32 * 0.1).collect(),
-                )),
-                protium::LogicalType::Primitive {
-                    data_type: DataType::F64,
-                } => LogicalColumn::Primitive(ColumnData::F64(
-                    (0..n).map(|i| (base as f64) + i as f64 * 0.1).collect(),
-                )),
-                _ => unreachable!("only primitives in this test"),
-            };
-            w.write_column(&col.name, data).expect("write");
+fn wide_file_reads_only_what_a_column_needs() {
+    let columns = 3000;
+    let name = |column: usize| format!("measurement_{column}");
+    let specs =
+        (0..columns).map(|c| ColumnSpec::primitive(name(c), DataType::I64, delta_leb_zstd()));
+    let schema = Schema::new(specs.collect());
+    let mut writer = ProtiumWriter::new(Cursor::new(Vec::new()), schema, &registry()).unwrap();
+    let data = |column: usize, stripe: usize| {
+        let row = |row: usize| (row * (column + 1) + stripe) as i64 * 7919;
+        LogicalColumn::Primitive(ColumnData::I64((0..50).map(row).collect()))
+    };
+    let stripes = 5;
+    for stripe in 0..stripes {
+        for column in 0..columns {
+            writer
+                .write_column(&name(column), data(column, stripe))
+                .unwrap();
         }
-        if stripe < 2 {
-            w.finish_stripe().expect("stripe");
-        }
+        writer.finish_stripe().unwrap();
     }
-    let file_bytes = w.finish().expect("finish").into_inner();
+    let bytes = writer.finish().unwrap().into_inner();
 
-    // Extract the on-disk footer length from the file.
-    // Trailer is 21 bytes: [footer_len(8) | footer_crc(4) | header(9)].
-    let file_len = file_bytes.len();
-    let footer_len_on_disk = u64::from_le_bytes(
-        file_bytes[file_len - 21..file_len - 13]
-            .try_into()
-            .expect("footer_len slice"),
-    ) as usize;
-
-    // Compute what the raw uncompressed footer JSON would be. We can do this
-    // by building an equivalent self-contained file (raw footer) and measuring its footer
-    // JSON length. Alternatively, we measure the compressed bytes vs the
-    // decompressed bytes.
-    let compressed_footer = &file_bytes[file_len - 21 - footer_len_on_disk..file_len - 21];
-    let raw_footer_json =
-        zstd::decode_all(compressed_footer).expect("zstd decompress footer for measurement");
-    let raw_len = raw_footer_json.len();
-    let compressed_len = footer_len_on_disk;
-
-    let savings_pct = ((raw_len as f64 - compressed_len as f64) / raw_len as f64) * 100.0;
-    eprintln!(
-        "[footer compression] wide-50col × 3 stripes: \
-         raw_footer={raw_len} bytes, compressed={compressed_len} bytes, \
-         savings={savings_pct:.1}%"
-    );
-
-    // Require at least 30% savings (design requirement).
-    assert!(
-        savings_pct >= 30.0,
-        "footer compression must be at least 30% smaller than raw JSON; \
-         raw={raw_len}, compressed={compressed_len}, savings={savings_pct:.1}%"
-    );
+    let mut source = CountingReader {
+        inner: Cursor::new(bytes),
+        read: 0,
+    };
+    let mut reader = ProtiumReader::new(&mut source, &registry()).unwrap();
+    let (header, body, footer) = reader.region_sizes();
+    // Per leaf 4 bytes of checksum, and at most as many as the values need for the rest.
+    let leaves = (columns * stripes) as u64;
+    assert!(footer < leaves * 20, "{footer} bytes for {leaves} leaves");
+    assert!(body > 300_000 && footer > 150_000, "{body} {footer}");
+    for column in [0, 1234, columns - 1] {
+        let read = reader.read_column_at_stripe(&name(column), 3).unwrap();
+        assert_eq!(read, data(column, 3));
+        let stats = reader.stripe_column_stats(3, &name(column)).unwrap();
+        let first = 3 * 7919;
+        assert_eq!(stats[0].min, Some(protium::MinMaxValue::I64(first)));
+    }
+    drop(reader);
+    // The end of the file, and for every column a part of the metadata.
+    let read = source.read as u64;
+    assert!(read < header + 64 * 1024 + 3 * 60_000, "{read} bytes read");
 }
 
 // ---------------------------------------------------------------------------
@@ -379,13 +305,14 @@ impl std::io::Seek for &mut CountingReader {
     }
 }
 
-/// A reader built from shared metadata must not re-read the header or footer:
-/// the only bytes it reads are those of the requested column.
+/// A reader built from shared metadata must not read the header or footer again, nor
+/// the metadata of columns that another reader already needed: the only bytes it reads
+/// are those of the requested column.
 #[test]
 fn from_metadata_reads_only_column_bytes() {
     let bytes = write_simple_self_contained();
     let mut first = ProtiumReader::new(Cursor::new(bytes.clone()), &registry()).unwrap();
-    let (name, size) = first.column_byte_sizes().remove(0);
+    let (name, size) = first.column_byte_sizes().unwrap().remove(0);
     let expected = first.read_column(&name).unwrap();
 
     let mut source = CountingReader {

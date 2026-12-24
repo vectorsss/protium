@@ -232,8 +232,13 @@ fn every_type_comes_back() {
             }
         }
         // Everything in the body is accounted for.
-        let columns: u64 = reader.column_byte_sizes().iter().map(|(_, n)| n).sum();
-        let used = columns + reader.group_bytes() - reader.shared_bytes();
+        let columns: u64 = reader
+            .column_byte_sizes()
+            .unwrap()
+            .iter()
+            .map(|(_, n)| n)
+            .sum();
+        let used = columns + reader.group_bytes() - reader.shared_bytes().unwrap();
         assert_eq!(used, reader.region_sizes().1);
     }
 }
@@ -288,7 +293,8 @@ fn statistics_describe_the_whole_column() {
     let [mut plain, mut grouped] = files.each_ref().map(|bytes| open(bytes));
     for name in names {
         for stripe in 0..3 {
-            let [a, b] = [&plain, &grouped].map(|r| r.stripe_column_stats(stripe, name).unwrap());
+            let [a, b] =
+                [&mut plain, &mut grouped].map(|r| r.stripe_column_stats(stripe, name).unwrap());
             assert_eq!(format!("{a:?}"), format!("{b:?}"), "{name}");
             let [a, b] =
                 [&mut plain, &mut grouped].map(|r| r.stripe_column_filter(stripe, name).unwrap());

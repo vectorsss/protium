@@ -7,8 +7,8 @@ use protium::schema::encodings::default_encodings;
 #[cfg(feature = "schema-avro")]
 use protium::schema::{read_avro_data, write_avro_data};
 use protium::{
-    CoderRegistry, ColumnSpec, DataType, LogicalColumn, LogicalType, MinMaxValue, ProtiumReader,
-    ProtiumWriter, Schema,
+    CoderRegistry, ColumnSpec, DataType, LogicalColumn, LogicalType, ProtiumReader, ProtiumWriter,
+    Schema,
 };
 
 fn nullable(inner: LogicalType) -> LogicalType {
@@ -51,8 +51,6 @@ fn schema_json_is_frozen() {
         serde_json::from_str::<LogicalType>(&json).unwrap(),
         LogicalType::Bool
     );
-    let min = serde_json::to_string(&MinMaxValue::Bool(false)).unwrap();
-    assert_eq!(min, r#"{"kind":"bool","value":false}"#);
 
     let leaves = LogicalType::Bool.physical_fields();
     assert_eq!(leaves.len(), 1);

@@ -325,7 +325,8 @@ fn column_pruning_reads_only_requested_bytes() {
     let registry = CoderRegistry::default();
     let mut reader = ProtiumReader::new(counting, &registry).unwrap();
     let after_open = counter.load(Ordering::Relaxed);
-    assert!(after_open < full_file_len);
+    // Opening reads the last 64 KB, which is all of such a small file.
+    assert!(after_open <= full_file_len);
 
     let got = reader.read_column("tag").unwrap();
     assert_eq!(got, LogicalColumn::Primitive(ColumnData::I64(s.tag)));
@@ -1084,7 +1085,8 @@ fn multi_stripe_column_pruning_reads_only_target_bytes() {
     };
     let mut r = ProtiumReader::new(reader, &registry).unwrap();
     let after_open = counter.load(Ordering::Relaxed);
-    assert!(after_open < full_len);
+    // Opening reads the last 64 KB, which is all of such a small file.
+    assert!(after_open <= full_len);
 
     // Read just "name" from all stripes.
     let _ = r.read_column("name").unwrap();
@@ -1616,10 +1618,18 @@ fn equal_physical_columns_are_stored_once() {
                 assert_eq!(read, column(name, stripe as u64), "{name}, stripe {stripe}");
             }
         }
-        let used: u64 = r.column_byte_sizes().iter().map(|(_, bytes)| bytes).sum();
+        let used: u64 = r
+            .column_byte_sizes()
+            .unwrap()
+            .iter()
+            .map(|(_, bytes)| bytes)
+            .sum();
         let (_, body, _) = r.region_sizes();
-        assert_eq!(used - r.shared_bytes(), body);
-        (r.shared_bytes(), r.column_byte_sizes()[0].1)
+        assert_eq!(used - r.shared_bytes().unwrap(), body);
+        (
+            r.shared_bytes().unwrap(),
+            r.column_byte_sizes().unwrap()[0].1,
+        )
     };
     let (shared, a) = check(file.clone(), &["a", "b", "other"]);
     // All of `a` in stripe 1, and the flags of `b` in both stripes.

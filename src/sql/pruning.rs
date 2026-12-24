@@ -46,7 +46,7 @@ use datafusion::common::ScalarValue;
 use datafusion::physical_optimizer::pruning::PruningStatistics;
 
 use crate::core::file::{FileMetadata, ProtiumReader};
-use crate::core::footer_stats::{encode_binary_stat, equality_leaf};
+use crate::core::footer_stats::{equality_leaf, truncate_bytes};
 use crate::core::schema::{DateUnit, LogicalType, TimeUnit};
 use crate::{ContainmentFilter, MinMaxValue, PhysicalColumnStats};
 
@@ -164,31 +164,48 @@ pub struct ProtiumPruningStatistics {
     pub stripe_count: usize,
     /// Per-stripe row counts (used by `row_counts()`).
     pub stripe_row_counts: Vec<u64>,
-    /// `column_name → per-stripe physical leaf stats`.
-    ///
-    /// Outer key is the logical column name.  The `Vec<Vec<PhysicalColumnStats>>`
-    /// has `stripe_count` outer elements; each inner `Vec` contains one entry
-    /// per physical leaf in declaration order.
-    pub column_stats: HashMap<String, Vec<Vec<PhysicalColumnStats>>>,
     /// Logical type per column — used to pick the right leaf and build the
     /// correct Arrow array type.
     pub column_types: HashMap<String, LogicalType>,
-    /// Equality filters, loaded per column on first use.
-    pub(super) filters: FilterCache,
+    /// Bounds and null counts.
+    pub(super) stats: ColumnCache<Vec<Vec<PhysicalColumnStats>>>,
+    /// Equality filters.
+    pub(super) filters: ColumnCache<Vec<Option<ContainmentFilter>>>,
 }
 
-/// One filter per stripe; `None` where the stripe has none.
-type StripeFilters = Arc<Vec<Option<ContainmentFilter>>>;
+impl ProtiumPruningStatistics {
+    /// The statistics of a column: for every stripe, one entry per physical leaf. `None`
+    /// if they cannot be read.
+    pub fn column_stats(&self, column: &str) -> Option<Arc<Vec<Vec<PhysicalColumnStats>>>> {
+        let load = |reader: &mut ProtiumReader<File>| {
+            (0..self.stripe_count)
+                .map(|stripe| reader.stripe_column_stats(stripe, column))
+                .collect()
+        };
+        self.stats.get(column, load).ok()
+    }
 
-/// Loads the equality filters of the columns that queries compare.
+    /// One filter per stripe, or `None` where the stripe has none. `leaf` holds the values.
+    fn column_filters(
+        &self,
+        column: &str,
+        leaf: usize,
+    ) -> crate::Result<Arc<Vec<Option<ContainmentFilter>>>> {
+        self.filters
+            .get(column, |reader| reader.leaf_filters(column, leaf))
+    }
+}
+
+/// What the file knows about the columns that queries use, by the name of the column.
+/// Loaded when it is first needed.
 #[derive(Debug)]
-pub(super) struct FilterCache {
+pub(super) struct ColumnCache<T> {
     path: PathBuf,
     metadata: FileMetadata,
-    loaded: Mutex<HashMap<String, StripeFilters>>,
+    loaded: Mutex<HashMap<String, Arc<T>>>,
 }
 
-impl FilterCache {
+impl<T> ColumnCache<T> {
     pub(super) fn new(path: PathBuf, metadata: FileMetadata) -> Self {
         Self {
             path,
@@ -197,17 +214,20 @@ impl FilterCache {
         }
     }
 
-    /// The filters of `column`, whose values are in physical leaf `leaf`.
-    fn get(&self, column: &str, leaf: usize) -> crate::Result<StripeFilters> {
+    fn get(
+        &self,
+        column: &str,
+        load: impl FnOnce(&mut ProtiumReader<File>) -> crate::Result<T>,
+    ) -> crate::Result<Arc<T>> {
         let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(filters) = loaded.get(column) {
-            return Ok(Arc::clone(filters));
+        if let Some(known) = loaded.get(column) {
+            return Ok(Arc::clone(known));
         }
         let file = File::open(&self.path)?;
         let mut reader = ProtiumReader::from_metadata(file, self.metadata.clone())?;
-        let filters = Arc::new(reader.leaf_filters(column, leaf)?);
-        loaded.insert(column.to_owned(), Arc::clone(&filters));
-        Ok(filters)
+        let known = Arc::new(load(&mut reader)?);
+        loaded.insert(column.to_owned(), Arc::clone(&known));
+        Ok(known)
     }
 }
 
@@ -521,11 +541,7 @@ struct LeafSelection<'a> {
 }
 
 impl<'a> LeafSelection<'a> {
-    fn new(
-        logical_type: &'a LogicalType,
-        stripe_stats: &'a Vec<Vec<PhysicalColumnStats>>,
-        _stripe_count: usize,
-    ) -> Self {
+    fn new(logical_type: &'a LogicalType, stripe_stats: &'a Vec<Vec<PhysicalColumnStats>>) -> Self {
         Self {
             logical_type,
             stripe_stats,
@@ -651,25 +667,25 @@ impl PruningStatistics for ProtiumPruningStatistics {
 
     fn min_values(&self, column: &Column) -> Option<ArrayRef> {
         let col_name = &column.name;
-        let stats = self.column_stats.get(col_name.as_str())?;
+        let stats = self.column_stats(col_name)?;
         let lt = self.column_types.get(col_name.as_str())?;
-        let sel = LeafSelection::new(lt, stats, self.stripe_count);
+        let sel = LeafSelection::new(lt, &stats);
         sel.min_values()
     }
 
     fn max_values(&self, column: &Column) -> Option<ArrayRef> {
         let col_name = &column.name;
-        let stats = self.column_stats.get(col_name.as_str())?;
+        let stats = self.column_stats(col_name)?;
         let lt = self.column_types.get(col_name.as_str())?;
-        let sel = LeafSelection::new(lt, stats, self.stripe_count);
+        let sel = LeafSelection::new(lt, &stats);
         sel.max_values()
     }
 
     fn null_counts(&self, column: &Column) -> Option<ArrayRef> {
         let col_name = &column.name;
-        let stats = self.column_stats.get(col_name.as_str())?;
+        let stats = self.column_stats(col_name)?;
         let lt = self.column_types.get(col_name.as_str())?;
-        let sel = LeafSelection::new(lt, stats, self.stripe_count);
+        let sel = LeafSelection::new(lt, &stats);
         sel.null_counts()
     }
 
@@ -703,7 +719,7 @@ impl PruningStatistics for ProtiumPruningStatistics {
         //
         // Filters only save work, so one that cannot be read means "unknown"
         // rather than a failed query.
-        let filters = self.filters.get(col_name, leaf).ok()?;
+        let filters = self.column_filters(col_name, leaf).ok()?;
         let result: Vec<Option<bool>> = filters
             .iter()
             .map(|filter| {
@@ -752,7 +768,7 @@ fn scalar_to_min_max_value(sv: &ScalarValue) -> Option<MinMaxValue> {
         | ScalarValue::Utf8View(Some(s)) => Some(MinMaxValue::Utf8(s.clone())),
         ScalarValue::Binary(Some(b))
         | ScalarValue::LargeBinary(Some(b))
-        | ScalarValue::BinaryView(Some(b)) => Some(MinMaxValue::Binary(encode_binary_stat(b))),
+        | ScalarValue::BinaryView(Some(b)) => Some(MinMaxValue::Binary(truncate_bytes(b).to_vec())),
         ScalarValue::Dictionary(_, value) => scalar_to_min_max_value(value),
         // Date32: days since epoch stored as i32
         ScalarValue::Date32(Some(v)) => Some(MinMaxValue::I32(*v)),

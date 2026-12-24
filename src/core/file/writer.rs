@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::{Seek, SeekFrom, Write};
 
 use super::footer::{
-    GroupLocation, LogicalLocation, PhysicalLocation, StripeIndex, write_schema, write_tail,
+    GroupLocation, LeafEntry, LeafLocation, StripeIndex, write_schema, write_tail,
 };
 use super::{FLAG_COLUMN_GROUPS, FLAG_EXTERNAL_SCHEMA, FLAGS_AT, HEADER_LEN, file_header};
 use crate::core::coder::{ColumnData, DataType};
@@ -72,7 +72,7 @@ pub struct ProtiumWriter<W: Write + Seek> {
     pipelines: Vec<Vec<Pipeline>>,
     column_index: HashMap<String, usize>,
     body_start: u64,
-    current_written: Vec<Option<LogicalLocation>>,
+    current_written: Vec<Option<Vec<LeafEntry>>>,
     current_row_count: Option<usize>,
     stripes: Vec<StripeIndex>,
     stored: StoredLeaves,
@@ -168,8 +168,8 @@ enum Prepared {
 struct EncodedLeaf {
     bytes: Vec<u8>,
     hash: blake3::Hash,
-    /// `offset` is set when the bytes are written.
-    location: PhysicalLocation,
+    /// The offset is set when the bytes are written.
+    entry: LeafEntry,
 }
 
 /// Where the encoded leaves of a file are, by the hash of their bytes.
@@ -186,7 +186,7 @@ impl StoredLeaves {
         let mut new = HashSet::new();
         leaves
             .filter(|leaf| !self.0.contains_key(&leaf.hash) && new.insert(leaf.hash))
-            .map(|leaf| leaf.location.length)
+            .map(|leaf| leaf.bytes.len() as u64)
             .sum()
     }
 
@@ -258,10 +258,13 @@ impl ColumnEncoder<'_> {
                 unreachable!("pipeline output type validated as Bytes in new()");
             };
             leaves.push(EncodedLeaf {
-                location: PhysicalLocation {
-                    length: bytes.len() as u64,
-                    crc32c: crc32c::crc32c(&bytes),
-                    ..PhysicalLocation::default()
+                entry: LeafEntry {
+                    location: LeafLocation {
+                        offset: 0,
+                        length: bytes.len() as u64,
+                        crc32c: crc32c::crc32c(&bytes),
+                    },
+                    ..LeafEntry::default()
                 },
                 hash: blake3::hash(&bytes),
                 bytes,
@@ -280,13 +283,10 @@ struct ColumnSummary {
 impl ColumnSummary {
     fn attach(self, leaves: &mut [EncodedLeaf]) {
         for (leaf, stats) in leaves.iter_mut().zip(self.stats.into_iter().flatten()) {
-            leaf.location.min = stats.min;
-            leaf.location.max = stats.max;
-            leaf.location.null_count = stats.null_count;
-            leaf.location.has_non_finite = stats.has_non_finite;
+            leaf.entry.stats = stats;
         }
         for (leaf, filter) in leaves.iter_mut().zip(self.filters.into_iter().flatten()) {
-            leaf.location.filter = filter;
+            leaf.entry.filter = filter;
         }
     }
 }
@@ -303,9 +303,8 @@ impl<W: Write + Seek> fmt::Debug for ProtiumWriter<W> {
 }
 
 impl<W: Write + Seek> ProtiumWriter<W> {
-    /// Open a writer that emits self-contained magic + zstd-compressed schema
-    /// JSON in the header and zstd-compressed footer JSON (the default
-    /// single-file mode).
+    /// Open a writer for a self-contained file: its header holds the schema as
+    /// zstd-compressed JSON. This is the default.
     pub fn new(mut inner: W, schema: Schema, registry: &CoderRegistry) -> Result<Self> {
         schema.validate()?;
         let pipelines = resolve_and_validate_pipelines(&schema, registry)?;
@@ -662,12 +661,12 @@ impl<W: Write + Seek> ProtiumWriter<W> {
     fn append_column(&mut self, idx: usize, encoded: Vec<EncodedLeaf>) -> Result<()> {
         let mut physical = Vec::with_capacity(encoded.len());
         for mut leaf in encoded {
-            leaf.location.offset =
+            leaf.entry.location.offset =
                 self.stored
                     .write(&mut self.inner, self.body_start, &leaf.bytes, leaf.hash)?;
-            physical.push(leaf.location);
+            physical.push(leaf.entry);
         }
-        self.current_written[idx] = Some(LogicalLocation { physical });
+        self.current_written[idx] = Some(physical);
         Ok(())
     }
 
@@ -779,9 +778,11 @@ impl<W: Write + Seek> ProtiumWriter<W> {
                 self.current_groups.push(GroupLocation {
                     columns: columns.clone(),
                     distinct: table.distinct,
-                    offset,
-                    length: table.row_numbers.len() as u64,
-                    crc32c: crc32c::crc32c(&table.row_numbers),
+                    row_numbers: LeafLocation {
+                        offset,
+                        length: table.row_numbers.len() as u64,
+                        crc32c: crc32c::crc32c(&table.row_numbers),
+                    },
                     encoding: table.encoding,
                 });
                 table.columns
@@ -856,7 +857,7 @@ impl<W: Write + Seek> ProtiumWriter<W> {
         }
         let row_count = self.current_row_count.unwrap_or(0) as u64;
         // All entries are Some — verified by the loop above.
-        let columns: Vec<LogicalLocation> = self
+        let columns: Vec<Vec<LeafEntry>> = self
             .current_written
             .iter_mut()
             .filter_map(Option::take)
@@ -891,7 +892,7 @@ impl<W: Write + Seek> ProtiumWriter<W> {
         write_tail(
             &mut self.inner,
             self.body_start,
-            stripes,
+            &stripes,
             self.schema_crc32c,
             &self.end_magic,
         )?;

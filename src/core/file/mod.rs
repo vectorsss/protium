@@ -28,9 +28,8 @@
 //! together as a table of their distinct rows and a row number per row. See
 //! [`Schema::with_column_groups`].
 //!
-//! In both modes the schema header (when present) and the footer JSON are
-//! zstd-compressed, every physical column and the footer carry a CRC32C, and
-//! readers reject any file whose CRC fails — errors include the column/stripe
+//! Every physical column, the schema, the metadata blocks and the footer carry a CRC32C,
+//! and readers reject any bytes whose CRC fails — errors include the column/stripe
 //! context so a caller can isolate the bad byte range.
 //!
 //! # Self-contained binary layout
@@ -43,11 +42,9 @@
 //! [13..13+S]      zstd-compressed schema JSON
 //! [body_start..]  stripes laid out in order; each stripe is a contiguous run
 //!                 of its logical columns' physical-column encoded bytes.
-//! [..tail-21]     footer bytes (zstd-compressed); they hold the CRC32C of the
-//!                 compressed schema bytes
-//! [tail-21..-13]  footer_len: u64 LE  (= compressed byte length)
-//! [tail-13..-9]   footer_crc32c: u32 LE  (CRC32C over the on-disk compressed bytes;
-//!                 corruption is caught before decompression)
+//! [..tail-21]     Bloom filters, metadata blocks and footer (see `footer.rs`)
+//! [tail-21..-13]  footer_len: u64 LE
+//! [tail-13..-9]   footer_crc32c: u32 LE
 //! [tail-9..]      the 9-byte header, echoed as a completeness sentinel
 //! ```
 //!
@@ -61,6 +58,7 @@
 mod concat;
 mod footer;
 mod reader;
+mod values;
 mod writer;
 
 use super::error::Result;
@@ -120,15 +118,9 @@ fn file_header(flags: u8) -> [u8; HEADER_LEN] {
     h
 }
 
-/// zstd compression level for the schema header bytes and the footer
-/// JSON bytes. Level 3 is zstd's default — payloads are small and
-/// entropy is high (lots of repeated tag names), so the marginal gain at
-/// higher levels is tiny while encoding time grows. Frozen alongside the magic.
-const SCHEMA_ZSTD_LEVEL: i32 = 3;
-
-/// zstd compression level for the footer JSON bytes.
-/// Same rationale as `SCHEMA_ZSTD_LEVEL`: small payload, high key repetition.
-const FOOTER_ZSTD_LEVEL: i32 = 3;
+/// zstd level for the schema and the metadata blocks. They are small, and higher levels
+/// save next to nothing.
+const METADATA_ZSTD_LEVEL: i32 = 3;
 
 /// Total size of the catalog-mode schema slot on disk: 32 bytes raw
 /// BLAKE3 hash plus 4 bytes CRC32C of the hash bytes (LE).

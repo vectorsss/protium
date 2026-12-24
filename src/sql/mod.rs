@@ -66,9 +66,8 @@ pub use exec::ProtiumExec;
 pub use pruning::ProtiumPruningStatistics;
 
 use std::any::Any;
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ::async_trait::async_trait;
 use ::datafusion::catalog::{Session, TableProvider};
@@ -86,16 +85,14 @@ use crate::arrow::{decode_dictionaries, schema_to_arrow};
 use crate::core::file::FileMetadata;
 use crate::core::registry::CoderRegistry;
 use crate::core::schema::Schema as ProtiumSchema;
-use crate::sql::pruning::{FilterCache, min_max_to_scalar};
+use crate::sql::pruning::{ColumnCache, min_max_to_scalar};
 
 /// DataFusion [`TableProvider`] for a `.protium` file.
 ///
 /// Created with [`ProtiumTableProvider::try_new`]. The file is opened once at
-/// construction time to read the schema, stripe count, total row count, and
-/// per-stripe per-column min/max statistics (used for stripe-level predicate
-/// pruning at scan time).
-///
-/// Body bytes are not loaded until a query is executed.
+/// construction time to read the schema, the stripe count and the total row count.
+/// Statistics and filters of a column are read when a query first needs them, and
+/// the data when it is executed.
 ///
 /// Register with [`SessionContext::register_table`] and query via SQL.
 ///
@@ -116,20 +113,12 @@ pub struct ProtiumTableProvider {
     /// Per-stripe row counts (needed by `ProtiumExec` for zero-column projections
     /// and for `PruningStatistics::row_counts`).
     stripe_row_counts: Vec<u64>,
-    /// Pre-built pruning statistics (one entry per logical column, per stripe).
+    /// The statistics and filters of the columns, per stripe.
     /// Used in `scan()` to evaluate `PruningPredicate`s before constructing
     /// `ProtiumExec`, allowing us to skip stripes with no matching rows.
     pruning_stats: ProtiumPruningStatistics,
-    /// File-wide DataFusion [`Statistics`] pre-computed at open time.
-    ///
-    /// `num_rows` is `Exact` (from footer). `total_byte_size` is `Exact`
-    /// (on-disk encoded size — acceptable for cost-model purposes; it is the
-    /// compressed size, not the in-memory decoded size, but DF uses it only
-    /// for cost estimates, not for correctness). Per-column min/max and
-    /// null_count are `Exact` when every stripe has stats for that column,
-    /// otherwise `Absent` (we never emit `Inexact` — partial stats are
-    /// misleading for the planner).
-    protium_statistics: Statistics,
+    /// See [`file_statistics`](Self::file_statistics).
+    file_statistics: OnceLock<Statistics>,
 }
 
 impl ProtiumTableProvider {
@@ -207,61 +196,15 @@ impl ProtiumTableProvider {
             t.is_primitive() || matches!(t, DataType::FixedSizeBinary(_))
         }));
 
-        let mut column_stats: HashMap<String, Vec<Vec<crate::PhysicalColumnStats>>> =
-            HashMap::new();
-        let mut column_types: HashMap<String, crate::LogicalType> = HashMap::new();
-
-        for col_spec in &protium_schema.columns {
-            let mut per_stripe_stats: Vec<Vec<crate::PhysicalColumnStats>> =
-                Vec::with_capacity(stripe_count);
-            for stripe_idx in 0..stripe_count {
-                let leaves = reader
-                    .stripe_column_stats(stripe_idx, &col_spec.name)
-                    .unwrap_or_default();
-                per_stripe_stats.push(leaves);
-            }
-            column_stats.insert(col_spec.name.clone(), per_stripe_stats);
-            column_types.insert(col_spec.name.clone(), col_spec.logical_type.clone());
-        }
-
+        let columns = protium_schema.columns.iter();
         let pruning_stats = ProtiumPruningStatistics {
             stripe_count,
             stripe_row_counts: stripe_row_counts.clone(),
-            column_stats,
-            column_types,
-            filters: FilterCache::new(path.clone(), metadata.clone()),
-        };
-
-        // ----------------------------------------------------------------
-        // Pre-compute file-wide DataFusion Statistics from footer metadata.
-        // ----------------------------------------------------------------
-        let total_byte_size: u64 = reader.group_bytes()
-            + reader
-                .column_byte_sizes()
-                .iter()
-                .map(|(_, sz)| sz)
-                .sum::<u64>();
-
-        let column_statistics: Vec<ColumnStatistics> = protium_schema
-            .columns
-            .iter()
-            .map(|col_spec| {
-                build_column_statistics(
-                    &col_spec.name,
-                    &col_spec.logical_type,
-                    pruning_stats.column_stats.get(&col_spec.name),
-                    stripe_count,
-                )
-            })
-            .collect();
-
-        let protium_statistics = Statistics {
-            num_rows: Precision::Exact(total_rows as usize),
-            // total_byte_size is the on-disk encoded (compressed) size.
-            // DataFusion uses this for cost estimation, not correctness,
-            // so the compressed size is an acceptable approximation.
-            total_byte_size: Precision::Exact(total_byte_size as usize),
-            column_statistics,
+            column_types: columns
+                .map(|column| (column.name.clone(), column.logical_type.clone()))
+                .collect(),
+            stats: ColumnCache::new(path.clone(), metadata.clone()),
+            filters: ColumnCache::new(path.clone(), metadata.clone()),
         };
 
         Ok(Self {
@@ -272,8 +215,40 @@ impl ProtiumTableProvider {
             total_rows,
             stripe_row_counts,
             pruning_stats,
-            protium_statistics,
+            file_statistics: OnceLock::new(),
         })
+    }
+
+    /// Statistics where only `columns` are known. The size is the encoded size of these
+    /// columns. DataFusion uses it to estimate costs, so it need not be the size in
+    /// memory.
+    fn statistics_of(&self, columns: impl Iterator<Item = usize>) -> Statistics {
+        let schema = self.metadata.schema();
+        let mut column_statistics = vec![ColumnStatistics::new_unknown(); schema.columns.len()];
+        let mut names = Vec::new();
+        for column in columns {
+            let spec = &schema.columns[column];
+            let stats = self.pruning_stats.column_stats(&spec.name);
+            column_statistics[column] = build_column_statistics(
+                &spec.name,
+                &spec.logical_type,
+                stats.as_deref(),
+                self.stripe_count,
+            );
+            names.push(spec.name.as_str());
+        }
+        let bytes = || -> crate::Result<u64> {
+            let file = std::fs::File::open(&self.path)?;
+            let mut reader = crate::ProtiumReader::from_metadata(file, self.metadata.clone())?;
+            let sizes = names.iter().map(|name| reader.column_bytes(name));
+            let columns: u64 = sizes.sum::<crate::Result<u64>>()?;
+            Ok(columns + reader.group_bytes())
+        };
+        Statistics {
+            num_rows: Precision::Exact(self.total_rows as usize),
+            total_byte_size: bytes().map_or(Precision::Absent, |b| Precision::Exact(b as usize)),
+            column_statistics,
+        }
     }
 
     /// The Protium schema as read from the `.protium` file header.
@@ -286,7 +261,7 @@ impl ProtiumTableProvider {
         &self.arrow_schema
     }
 
-    /// The pre-built stripe-level pruning statistics.
+    /// The stripe-level pruning statistics.
     ///
     /// Exposed for testing and tooling that wants to inspect stats directly.
     pub fn pruning_stats(&self) -> &ProtiumPruningStatistics {
@@ -303,11 +278,12 @@ impl ProtiumTableProvider {
         self.stripe_count
     }
 
-    /// File-wide DataFusion [`Statistics`] pre-computed at open time.
+    /// DataFusion [`Statistics`] of all columns.
     ///
     /// Exposed for testing and tooling that wants to inspect statistics directly.
     pub fn file_statistics(&self) -> &Statistics {
-        &self.protium_statistics
+        self.file_statistics
+            .get_or_init(|| self.statistics_of(0..self.metadata.schema().columns.len()))
     }
 }
 
@@ -404,6 +380,11 @@ impl TableProvider for ProtiumTableProvider {
             .map(|(i, _)| i)
             .collect();
 
+        // Only the statistics of the columns that the query needs are read.
+        let statistics = match projection {
+            Some(columns) => self.statistics_of(columns.iter().copied()),
+            None => self.file_statistics().clone(),
+        };
         let exec = ProtiumExec::new(
             self.path.clone(),
             Arc::clone(&self.arrow_schema),
@@ -413,7 +394,7 @@ impl TableProvider for ProtiumTableProvider {
             self.stripe_row_counts.clone(),
             Some(keep_stripes),
             self.metadata.clone(),
-            self.protium_statistics.clone(),
+            statistics,
         );
 
         Ok(Arc::new(exec))
@@ -437,7 +418,7 @@ impl TableProvider for ProtiumTableProvider {
             .collect())
     }
 
-    /// Return file-wide statistics pre-computed at open time.
+    /// Return the statistics of all columns.
     ///
     /// - `num_rows`: `Exact` — sum of per-stripe row counts from the footer.
     /// - `total_byte_size`: `Exact` — total on-disk encoded (compressed) size
@@ -448,7 +429,7 @@ impl TableProvider for ProtiumTableProvider {
     /// - Per-column `null_count`: same rule as min/max.
     /// - `distinct_count` and `sum_value`: always `Absent` (not tracked).
     fn statistics(&self) -> Option<Statistics> {
-        Some(self.protium_statistics.clone())
+        Some(self.file_statistics().clone())
     }
 }
 

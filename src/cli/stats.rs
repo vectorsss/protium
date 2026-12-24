@@ -46,19 +46,21 @@ pub fn run(
             .with_context(|| format!("reading '{}'", path.display()))?
     };
 
-    // Gather structural metadata (no I/O beyond what was done at open time).
+    // Gather structural metadata. This does not read any column data.
+    let bloom_filter_bytes = reader.bloom_filter_bytes()?;
+    let shared_bytes = reader.shared_bytes()?;
+    let col_byte_sizes = reader.column_byte_sizes()?;
     let meta = FileMeta {
         path: path.display().to_string(),
         format_version: reader.version_str().to_string(),
         row_count: reader.row_count(),
         stripe_count: reader.stripe_count(),
         region: reader.region_sizes(),
-        bloom_filter_bytes: reader.bloom_filter_bytes(),
-        shared_bytes: reader.shared_bytes(),
+        bloom_filter_bytes,
+        shared_bytes,
         group_bytes: reader.group_bytes(),
         groups: column_groups(&reader),
     };
-    let col_byte_sizes = reader.column_byte_sizes();
     let schema = reader.schema().clone();
 
     if meta.row_count == 0 || meta.stripe_count == 0 {
@@ -85,7 +87,7 @@ pub fn run(
         for (i, spec) in schema.columns.iter().enumerate() {
             // Try to read from footer stats first (zero I/O on column data).
             if let Some((mn, mx, null_count)) =
-                stats_from_footer(&reader, &spec.name, meta.stripe_count)
+                stats_from_footer(&mut reader, &spec.name, meta.stripe_count)
             {
                 let non_null = meta.row_count.saturating_sub(null_count);
                 col_stats[i].min = mn;
@@ -217,7 +219,7 @@ struct ColumnStats {
 /// across all stripes, and total_null_count is the sum of per-stripe null
 /// counts from the "best" physical leaf.
 fn stats_from_footer(
-    reader: &ProtiumReader<File>,
+    reader: &mut ProtiumReader<File>,
     column_name: &str,
     stripe_count: usize,
 ) -> Option<(StatValue, StatValue, u64)> {
@@ -228,7 +230,7 @@ fn stats_from_footer(
     let mut any_stats = false;
 
     for s_idx in 0..stripe_count {
-        let phys = reader.stripe_column_stats(s_idx, column_name)?;
+        let phys = reader.stripe_column_stats(s_idx, column_name).ok()?;
         // Find the first physical leaf that has actual min/max stats.
         // For numeric Primitive columns this is leaf 0 (the only leaf).
         // For Utf8, it's leaf 1 (data). For Nullable, it's leaf 1 (values).
@@ -484,7 +486,8 @@ fn mmv_to_stat(v: Option<MinMaxValue>) -> StatValue {
         Some(MinMaxValue::F64(x)) => StatValue::Number(x),
         Some(MinMaxValue::Utf8(s)) => StatValue::Str(s),
         Some(MinMaxValue::Binary(b)) => {
-            StatValue::Str(format!("<base64:{}>", &b[..b.len().min(16)]))
+            let start = b.iter().take(12).map(|byte| format!("{byte:02x}"));
+            StatValue::Str(format!("<hex:{}>", start.collect::<String>()))
         }
         Some(MinMaxValue::Decimal128 {
             high, low, scale, ..

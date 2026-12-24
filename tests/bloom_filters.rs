@@ -73,7 +73,7 @@ fn filter(
 fn only_requested_columns_get_bloom_filters() {
     let plain = write(&[]);
     let mut r = open(&plain);
-    assert_eq!(r.bloom_filter_bytes(), 0);
+    assert_eq!(r.bloom_filter_bytes().unwrap(), 0);
     assert!(filter(&mut r, 0, "id").is_none());
     assert!(matches!(
         filter(&mut r, 0, "kind"),
@@ -97,7 +97,7 @@ fn only_requested_columns_get_bloom_filters() {
 
     // The filters are the only difference, and they do not grow the footer by
     // more than their locations.
-    let bloom_bytes = r.bloom_filter_bytes();
+    let bloom_bytes = r.bloom_filter_bytes().unwrap();
     let ((h0, b0, f0), (h1, b1, f1)) = (open(&plain).region_sizes(), r.region_sizes());
     assert_eq!(h0, h1);
     assert_eq!(b0 + bloom_bytes, b1);
@@ -140,7 +140,7 @@ fn repeated_values_do_not_enlarge_the_filter() {
         .unwrap();
     let bytes = w.finish().unwrap().into_inner();
     // 1000 distinct values at 1.2 bytes each.
-    let size = open(&bytes).bloom_filter_bytes();
+    let size = open(&bytes).bloom_filter_bytes().unwrap();
     assert!((1100..1300).contains(&size), "{size} bytes");
 }
 
@@ -214,7 +214,7 @@ fn filters_disabled_wins_over_a_bloom_request() {
     }
     let bytes = w.finish().unwrap().into_inner();
     let mut r = open(&bytes);
-    assert_eq!(r.bloom_filter_bytes(), 0);
+    assert_eq!(r.bloom_filter_bytes().unwrap(), 0);
     assert!(filter(&mut r, 0, "kind").is_none());
 }
 
@@ -230,7 +230,10 @@ fn slices_keep_bloom_filters() {
         .unwrap()
         .into_inner();
     let (mut source, mut slice) = (open(&bytes), open(&sliced));
-    assert_eq!(source.bloom_filter_bytes(), 2 * slice.bloom_filter_bytes());
+    assert_eq!(
+        source.bloom_filter_bytes().unwrap(),
+        2 * slice.bloom_filter_bytes().unwrap()
+    );
     for stripe in 0..STRIPES as usize {
         for name in ["other", "kind"] {
             assert_eq!(

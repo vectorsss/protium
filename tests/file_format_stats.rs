@@ -28,7 +28,7 @@ fn write_single_col(schema: Schema, col: LogicalColumn) -> Vec<u8> {
 
 fn read_stats(bytes: Vec<u8>, col_name: &str) -> Vec<PhysicalColumnStats> {
     let registry = CoderRegistry::default();
-    let reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
+    let mut reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
     reader
         .stripe_column_stats(0, col_name)
         .expect("stripe_column_stats returned None")
@@ -173,7 +173,7 @@ fn stats_nullable_i64() {
     let bytes = write_single_col(schema, data);
 
     let registry = CoderRegistry::default();
-    let reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
+    let mut reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
     let stats = reader
         .stripe_column_stats(0, "col")
         .expect("stripe_column_stats");
@@ -209,7 +209,7 @@ fn stats_utf8_lex_order() {
     let bytes = write_single_col(schema, data);
 
     let registry = CoderRegistry::default();
-    let reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
+    let mut reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
     let stats = reader.stripe_column_stats(0, "col").expect("stats");
     // physical fields: [offsets: U32, data: Bytes]
     // Offsets carry no stats; data carries the string lex min/max.
@@ -240,7 +240,7 @@ fn stats_utf8_truncation() {
     let bytes = write_single_col(schema, data);
 
     let registry = CoderRegistry::default();
-    let reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
+    let mut reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
     let stats = reader.stripe_column_stats(0, "col").expect("stats");
     let data_stats = &stats[1];
 
@@ -293,7 +293,7 @@ fn stats_multi_stripe() {
     .expect("write stripe 1");
     let bytes = w.finish().expect("finish").into_inner();
 
-    let reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
+    let mut reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
     assert_eq!(reader.stripe_count(), 2);
 
     let s0 = reader
@@ -338,7 +338,7 @@ fn stats_struct_two_leaves() {
     let bytes = write_single_col(schema, data);
 
     let registry = CoderRegistry::default();
-    let reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
+    let mut reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
     // Physical fields for Struct{a:I32, b:Utf8}: [a.values, b.offsets, b.data]
     let stats = reader.stripe_column_stats(0, "col").expect("stats");
     assert_eq!(stats.len(), 3, "Struct{{I32, Utf8}} -> 3 physical leaves");
@@ -380,7 +380,7 @@ fn stats_list_i32() {
     let bytes = write_single_col(schema, data);
 
     let registry = CoderRegistry::default();
-    let reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
+    let mut reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
     // Physical fields: [offsets: U32, item.values: I32]
     let stats = reader.stripe_column_stats(0, "col").expect("stats");
     assert_eq!(stats.len(), 2);
@@ -418,7 +418,7 @@ fn stats_disabled_writer() {
     .expect("write");
     let bytes = w.finish().expect("finish").into_inner();
 
-    let reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
+    let mut reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
     let stats = reader.stripe_column_stats(0, "col").expect("stats");
     assert_eq!(stats.len(), 1);
     assert_eq!(stats[0].min, None, "stats disabled → min is None");
@@ -434,7 +434,7 @@ fn stats_disabled_writer() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn stats_of_unknown_stripe_or_column_are_none() {
+fn stats_of_unknown_stripe_or_column_are_errors() {
     let schema = Schema::new(vec![ColumnSpec::primitive(
         "col",
         DataType::I32,
@@ -450,21 +450,17 @@ fn stats_of_unknown_stripe_or_column_are_none() {
     .expect("write");
     let bytes = w.finish().expect("finish").into_inner();
 
-    // Verify that reading the file works correctly (stats present), and that
-    // stripe_column_stats returns None for out-of-range stripes.
-    let reader = ProtiumReader::new(Cursor::new(bytes.clone()), &registry).expect("reader");
+    let mut reader = ProtiumReader::new(Cursor::new(bytes.clone()), &registry).expect("reader");
     // Valid stats for the one stripe.
     let stats = reader.stripe_column_stats(0, "col").expect("stats present");
     assert_eq!(stats[0].min, Some(MinMaxValue::I32(42)));
-    // Out-of-range stripe → returns None, not panic.
     assert!(
-        reader.stripe_column_stats(99, "col").is_none(),
-        "out-of-range stripe returns None"
+        reader.stripe_column_stats(99, "col").is_err(),
+        "out-of-range stripe"
     );
-    // Unknown column → returns None, not panic.
     assert!(
-        reader.stripe_column_stats(0, "nonexistent").is_none(),
-        "unknown column returns None"
+        reader.stripe_column_stats(0, "nonexistent").is_err(),
+        "unknown column"
     );
 }
 
@@ -472,8 +468,7 @@ fn stats_of_unknown_stripe_or_column_are_none() {
 // 12. Footer size sanity — 10-column × 3-stripe file
 // ---------------------------------------------------------------------------
 
-/// Documents the footer-size overhead of per-column stats for a 10-column
-/// I32 × 3-stripe file. The overhead should be bounded (a few hundred bytes).
+/// How much larger statistics make a file.
 #[test]
 fn stats_footer_size_overhead() {
     let n_cols = 10usize;
@@ -533,21 +528,11 @@ fn stats_footer_size_overhead() {
     ProtiumReader::new(Cursor::new(without_stats_bytes.clone()), &registry)
         .expect("read without stats");
 
-    // The overhead should be positive but bounded reasonably.
-    // For 10 cols × 3 stripes = 30 leaves, each with two numbers + null_count
-    // in JSON, typical overhead is a few hundred bytes (often compressed well).
-    // We assert it stays within 10 KB total delta as a sanity check.
+    // A leaf has two bounds of up to 5 bytes and a byte that says what is known.
     let overhead = with_size.saturating_sub(without_size);
-    // Print for the report (visible with `cargo test -- --nocapture`).
-    println!(
-        "Footer overhead: with_stats={with_size}B without_stats={without_size}B overhead={overhead}B \
-         ({n_cols}cols×{n_stripes}stripes = {} I32 leaves)",
-        n_cols * n_stripes
-    );
-    assert!(
-        overhead < 10_000,
-        "Stats overhead {overhead}B exceeds sanity threshold of 10KB"
-    );
+    let leaves = n_cols * n_stripes;
+    println!("statistics of {leaves} leaves: {overhead} bytes");
+    assert!((leaves..leaves * 11).contains(&overhead), "{overhead}");
 }
 
 // ---------------------------------------------------------------------------
@@ -570,7 +555,7 @@ fn stats_empty_column() {
     w.write_column("col", data).expect("write");
     let bytes = w.finish().expect("finish").into_inner();
 
-    let reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
+    let mut reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
     let stats = reader.stripe_column_stats(0, "col").expect("stats");
     assert_eq!(stats[0].min, None, "empty column → min is None");
     assert_eq!(stats[0].max, None, "empty column → max is None");

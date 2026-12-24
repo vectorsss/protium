@@ -378,20 +378,9 @@ fn deep_schema_multi_stripe() {
 /// Returns `(body_start, body_end)` where the body is everything between the
 /// schema header and the start of the footer JSON.
 fn body_region(bytes: &[u8]) -> (usize, usize) {
-    // schema_len at bytes[9..13]
-    let schema_len =
-        u32::from_le_bytes(bytes[9..13].try_into().expect("schema_len slice")) as usize;
-    let body_start = 13 + schema_len;
-    // trailer is 21 bytes: footer_len(8) + footer_crc(4) + header(9)
-    let trailer_start = bytes.len() - 21;
-    // footer_len at bytes[trailer_start..trailer_start+8]
-    let footer_len = u64::from_le_bytes(
-        bytes[trailer_start..trailer_start + 8]
-            .try_into()
-            .expect("footer_len slice"),
-    ) as usize;
-    let body_end = trailer_start - footer_len;
-    (body_start, body_end)
+    let reader = ProtiumReader::new(Cursor::new(bytes), &registry()).expect("reader");
+    let (header, body, _) = reader.region_sizes();
+    (header as usize, (header + body) as usize)
 }
 
 #[test]

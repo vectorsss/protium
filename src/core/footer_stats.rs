@@ -13,7 +13,6 @@
 use std::hash::Hash;
 
 use foldhash::HashSet;
-use serde::{Deserialize, Serialize};
 
 use super::coder::ColumnData;
 use super::float_order::{TotalOrder, finite_bounds};
@@ -46,17 +45,8 @@ pub(super) const MAX_BLOOM_BYTES: usize = 1024 * 1024;
 
 /// A typed min or max value stored per physical column in the footer.
 ///
-/// The `kind` tag is stable JSON wire format (frozen once any `.protium` file is
-/// written); do not rename or repurpose variants. `content` carries the
-/// actual value.
-///
-/// # Wire-format stability
-///
-/// All existing variant names (`i8`..`binary`) are frozen.  The semantic
-/// variants (`bool`, `decimal128`, `date`, `datetime`) are likewise frozen — do not
-/// rename them.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+/// The footer stores only the values. Their types follow from the schema.
+#[derive(Debug, Clone, PartialEq)]
 pub enum MinMaxValue {
     /// Signed 8-bit integer.
     I8(i8),
@@ -84,9 +74,8 @@ pub enum MinMaxValue {
     F64(f64),
     /// UTF-8 string. Truncated to 256 bytes if longer (respects UTF-8 boundaries).
     Utf8(String),
-    /// Binary blob, base64-encoded for JSON safety. Truncated to
-    /// 256 bytes **before** encoding if longer.
-    Binary(String),
+    /// Binary blob. Truncated to 256 bytes if longer.
+    Binary(Vec<u8>),
     /// Decimal128 value stored as (high, low) i64 halves with precision/scale
     /// metadata for unambiguous reconstruction.
     ///
@@ -146,23 +135,7 @@ pub enum MinMaxValue {
         scale: u8,
     },
     /// UUID; see [`LogicalColumn::Uuid`].
-    Uuid(#[serde(with = "uuid_text")] u128),
-}
-
-/// JSON numbers have no 128 bits, so UUIDs are written as text.
-mod uuid_text {
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
-
-    use crate::core::{format_uuid, parse_uuid};
-
-    pub(super) fn serialize<S: Serializer>(value: &u128, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&format_uuid(*value))
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
-        let text = String::deserialize(d)?;
-        parse_uuid(&text).ok_or_else(|| D::Error::custom("not a UUID"))
-    }
+    Uuid(u128),
 }
 
 impl MinMaxValue {
@@ -173,7 +146,7 @@ impl MinMaxValue {
     fn may_be_truncated(&self) -> bool {
         match self {
             Self::Utf8(s) => s.len() + 3 >= STATS_TRUNCATE_BYTES,
-            Self::Binary(b64) => b64.len() >= STATS_TRUNCATE_BYTES.div_ceil(3) * 4,
+            Self::Binary(bytes) => bytes.len() >= STATS_TRUNCATE_BYTES,
             _ => false,
         }
     }
@@ -256,20 +229,12 @@ impl PhysicalColumnStats {
 /// ([`crate::ProtiumWriter::with_bloom_filters`]) and is stored outside the footer,
 /// so readers that do not use it do not load it.
 ///
-/// # Wire format
-///
-/// The `kind` tag is **frozen** once any `.protium` file is written with this
-/// filter — do not rename or repurpose variants without a file-format version
-/// bump.  The `content` field carries the variant payload. Files written before
-/// Bloom filters moved out of the footer carry them inline in this form.
-///
 /// # False negatives
 ///
 /// `DistinctSet` is exact.  `Bloom` may have false positives (about 1 % unless
 /// the stripe exceeds the size limit) but **never** false negatives — if a value
 /// is present it will always be reported as `might_contain = true`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ContainmentFilter {
     /// Exact set of distinct values.  Used when cardinality ≤ 256.
     /// Lookup is `O(N)` where N ≤ 256.  Zero false positives or false negatives.
@@ -388,7 +353,7 @@ pub fn min_max_value_to_hash_bytes(v: &MinMaxValue) -> Vec<u8> {
         MinMaxValue::F16(x) | MinMaxValue::F32(x) => x.to_le_bytes().to_vec(),
         MinMaxValue::F64(x) => x.to_le_bytes().to_vec(),
         MinMaxValue::Utf8(s) => s.as_bytes().to_vec(),
-        MinMaxValue::Binary(b64) => b64.as_bytes().to_vec(),
+        MinMaxValue::Binary(bytes) => bytes.clone(),
         MinMaxValue::Decimal128 {
             high,
             low,
@@ -513,7 +478,7 @@ fn build_number_filter<K: Copy + Eq + Hash>(
 }
 
 /// [`build_filter`] for floats, told apart by their bits. NaN and infinities are left
-/// out: JSON cannot represent them, and readers do not ask filters about them.
+/// out, as in the bounds, and readers do not ask filters about them.
 fn build_float_filter<F: TotalOrder>(
     values: &[F],
     to_value: impl Fn(F) -> MinMaxValue,
@@ -729,8 +694,8 @@ pub(super) fn compute_filters_for_logical_column(
             // offsets leaf: no filter; data leaf: Binary
             let filter = build_filter(
                 blobs.iter().map(|b| truncate_bytes(b)),
-                |b| base64_len(b.len()),
-                |b| MinMaxValue::Binary(encode_binary_stat(b)),
+                |b| b.len(),
+                |b| MinMaxValue::Binary(truncate_bytes(b).to_vec()),
                 bloom,
             );
             vec![None, filter]
@@ -850,41 +815,8 @@ fn truncate_str(s: &str) -> String {
 }
 
 /// The part of a binary value that statistics keep.
-fn truncate_bytes(b: &[u8]) -> &[u8] {
+pub(crate) fn truncate_bytes(b: &[u8]) -> &[u8] {
     &b[..b.len().min(STATS_TRUNCATE_BYTES)]
-}
-
-/// How many characters base64 needs for `len` bytes.
-fn base64_len(len: usize) -> usize {
-    len.div_ceil(3) * 4
-}
-
-/// Encode binary data for storage: truncate then base64.
-pub(crate) fn encode_binary_stat(b: &[u8]) -> String {
-    use std::fmt::Write as FmtWrite;
-    let slice = truncate_bytes(b);
-    // Simple base64 encoding without an external dep.
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(base64_len(slice.len()));
-    for chunk in slice.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        let _ = write!(out, "{}", CHARS[(n >> 18) as usize] as char);
-        let _ = write!(out, "{}", CHARS[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            let _ = write!(out, "{}", CHARS[((n >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            let _ = write!(out, "{}", CHARS[(n & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 /// The statistics of a leaf without nulls whose values are described by `min` and `max`.
@@ -912,8 +844,8 @@ fn bounded_leaf<T: Ord>(values: &[T], to_value: impl Fn(&T) -> MinMaxValue) -> P
 
 /// The statistics of a leaf of floats.
 ///
-/// JSON cannot represent NaN or infinity, so the bounds leave them out, and
-/// `has_non_finite` tells whether there are any. -0.0 is before 0.0, as in Arrow's
+/// NaN has no place between the other values, and infinities would make bounds useless,
+/// so the bounds leave them out, and `has_non_finite` tells whether there are any. -0.0 is before 0.0, as in Arrow's
 /// comparisons.
 fn float_leaf<F: TotalOrder>(
     values: &[F],
@@ -969,7 +901,7 @@ pub(super) fn compute_stats_for_logical_column(
             vec![structure_leaf(), data]
         }
         (LC::Binary(blobs), LT::Binary) => {
-            let data = bounded_leaf(blobs, |b| MinMaxValue::Binary(encode_binary_stat(b)));
+            let data = bounded_leaf(blobs, |b| MinMaxValue::Binary(truncate_bytes(b).to_vec()));
             vec![structure_leaf(), data]
         }
         // The dictionary's entries are the column's values. The indices come last.
