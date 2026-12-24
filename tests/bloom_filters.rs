@@ -6,9 +6,9 @@
 use std::io::Cursor;
 
 use protium::{
-    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, ContainmentFilter, DataType, FieldSpec,
-    LogicalColumn, LogicalType, MinMaxValue, ProtiumError, ProtiumReader, ProtiumWriter, Schema,
-    filter_might_contain_mmv,
+    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, ContainmentFilter, DataType, DateUnit,
+    FieldSpec, LogicalColumn, LogicalType, MinMaxValue, ProtiumError, ProtiumReader, ProtiumWriter,
+    Schema, TimeUnit, filter_might_contain_mmv,
 };
 
 const STRIPES: i64 = 3;
@@ -262,4 +262,100 @@ fn damaged_filter_is_reported_and_data_stays_readable() {
     assert!(matches!(err, ProtiumError::Corrupted { .. }), "{err}");
     assert!(r.read_column("id").is_ok());
     assert!(r.stripe_column_filter(last + 1, "id").is_err());
+}
+
+/// Sets and Bloom filters are asked with the values that statistics have.
+#[test]
+fn values_of_every_type_are_found() {
+    use LogicalColumn as LC;
+    use LogicalType as LT;
+    use MinMaxValue as V;
+    let (days, unit) = (DateUnit::Days, TimeUnit::Millis);
+    let timezone = Some("UTC".to_owned());
+    // Long, and with the same start.
+    let blob = |n: i64| [&[7; 400][..], &n.to_be_bytes()].concat();
+    let ints = |count: i64| (0..count).map(|n| n * 5 - 100);
+    let columns = |count: i64| {
+        let values: Vec<i64> = ints(count).collect();
+        let dates = ints(count).map(|n| n as i32).collect();
+        let datetime = LT::Datetime {
+            unit,
+            timezone: timezone.clone(),
+        };
+        let millis = DateUnit::Millis;
+        [
+            (LT::Date { unit: days }, LC::Date32 { values: dates }),
+            (
+                LT::Date { unit: millis },
+                LC::Date64 {
+                    values: values.clone(),
+                },
+            ),
+            (
+                datetime,
+                LC::Datetime {
+                    values: values.clone(),
+                },
+            ),
+            (
+                LT::Time { unit },
+                LC::Time {
+                    values: values.clone(),
+                },
+            ),
+            (LT::Duration { unit }, LC::Duration { values }),
+            (LT::Uuid, LC::Uuid(ints(count).map(|n| n as u128).collect())),
+            (LT::Binary, LC::binary(ints(count).map(blob)).unwrap()),
+        ]
+    };
+    let value = |column: usize, value: i64| match column {
+        0 => V::Date { value, unit: days },
+        1 => V::Date {
+            value,
+            unit: DateUnit::Millis,
+        },
+        2 => V::Datetime {
+            value,
+            unit,
+            timezone: timezone.clone(),
+        },
+        3 => V::Time { value, unit },
+        4 => V::Duration { value, unit },
+        5 => V::Uuid(value as u128),
+        _ => V::Binary(blob(value)),
+    };
+    let registry = CoderRegistry::default();
+    for (count, bloom) in [(15, false), (1000, true)] {
+        let columns = columns(count);
+        let spec = |(i, (lt, _)): (usize, &(LogicalType, LogicalColumn))| {
+            let leaves = lt.physical_fields();
+            let encodings = leaves.iter().map(|leaf| match leaf.data_type {
+                DataType::Bytes => vec![CoderSpec::new("zstd")],
+                _ => vec![CoderSpec::new("pcodec")],
+            });
+            let encodings = encodings.take(lt.expected_encodings_len()).collect();
+            let uuid = vec![vec![CoderSpec::new("uuid")]];
+            let encodings = if *lt == LT::Uuid { uuid } else { encodings };
+            ColumnSpec::new(i.to_string(), lt.clone(), encodings)
+        };
+        let schema = Schema::new(columns.iter().enumerate().map(spec).collect());
+        let names: Vec<String> = (0..columns.len()).map(|i| i.to_string()).collect();
+        let writer = ProtiumWriter::new(Cursor::new(Vec::new()), schema, &registry).unwrap();
+        let mut writer = writer.with_bloom_filters(&names).unwrap();
+        for (name, (_, column)) in names.iter().zip(columns) {
+            writer.write_column(name, column).unwrap();
+        }
+        let file = writer.finish().unwrap().into_inner();
+        let mut reader = open(&file);
+        for (i, name) in names.iter().enumerate() {
+            let filters = reader.stripe_column_filter(0, name).unwrap();
+            let filter = filters.into_iter().flatten().next().unwrap();
+            let is_bloom = matches!(filter, ContainmentFilter::Bloom { .. });
+            assert_eq!(is_bloom, bloom, "column {i}");
+            let found = |n: i64| filter_might_contain_mmv(&filter, &value(i, n));
+            assert!(ints(count).all(found), "column {i}");
+            let wrong = ints(count).filter(|n| found(n + 1)).count();
+            assert!(wrong < 50, "column {i}: {wrong} values too many");
+        }
+    }
 }

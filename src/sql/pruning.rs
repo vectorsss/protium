@@ -46,7 +46,7 @@ use datafusion::common::ScalarValue;
 use datafusion::physical_optimizer::pruning::PruningStatistics;
 
 use crate::core::file::{FileMetadata, ProtiumReader};
-use crate::core::footer_stats::{equality_leaf, truncate_bytes};
+use crate::core::footer_stats::equality_leaf;
 use crate::core::schema::{DateUnit, LogicalType, TimeUnit};
 use crate::{ContainmentFilter, MinMaxValue, PhysicalColumnStats};
 
@@ -768,7 +768,7 @@ fn scalar_to_min_max_value(sv: &ScalarValue) -> Option<MinMaxValue> {
         | ScalarValue::Utf8View(Some(s)) => Some(MinMaxValue::Utf8(s.clone())),
         ScalarValue::Binary(Some(b))
         | ScalarValue::LargeBinary(Some(b))
-        | ScalarValue::BinaryView(Some(b)) => Some(MinMaxValue::Binary(truncate_bytes(b).to_vec())),
+        | ScalarValue::BinaryView(Some(b)) => Some(MinMaxValue::Binary(b.clone())),
         ScalarValue::Dictionary(_, value) => scalar_to_min_max_value(value),
         // Date32: days since epoch stored as i32
         ScalarValue::Date32(Some(v)) => Some(MinMaxValue::I32(*v)),

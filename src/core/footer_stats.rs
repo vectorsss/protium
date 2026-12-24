@@ -332,13 +332,11 @@ pub fn bloom_might_contain(bits: &[u8], m: u32, k: u8, key: &[u8]) -> bool {
     bloom_positions(murmur64(key), m, k).all(|pos| bits[pos / 8] & (1 << (pos % 8)) != 0)
 }
 
-/// Encode a `MinMaxValue` as the canonical byte sequence used for Bloom
-/// filter hashing.
+/// The bytes of a value that a Bloom filter hashes.
 ///
-/// For numeric types: little-endian binary encoding.
-/// For strings: UTF-8 bytes.
-/// For binary: raw bytes.
-/// For semantic types: a type-prefixed little-endian encoding.
+/// Numbers are little-endian in the width of their type, with `f16` as `f32`. Dates, times
+/// and durations are the integers that they are stored as, whatever their unit is. Decimals
+/// and UUIDs are big-endian, and texts and byte strings are what they are.
 pub fn min_max_value_to_hash_bytes(v: &MinMaxValue) -> Vec<u8> {
     match v {
         MinMaxValue::I8(x) => x.to_le_bytes().to_vec(),
@@ -354,53 +352,18 @@ pub fn min_max_value_to_hash_bytes(v: &MinMaxValue) -> Vec<u8> {
         MinMaxValue::F64(x) => x.to_le_bytes().to_vec(),
         MinMaxValue::Utf8(s) => s.as_bytes().to_vec(),
         MinMaxValue::Binary(bytes) => bytes.clone(),
-        MinMaxValue::Decimal128 {
-            high,
-            low,
-            precision,
-            scale,
-        } => {
-            // Encode as: high(8) + low(8) + precision(1) + scale(1) = 18 bytes.
-            let mut out = Vec::with_capacity(18);
-            out.extend_from_slice(&high.to_le_bytes());
-            out.extend_from_slice(&low.to_le_bytes());
-            out.push(*precision);
-            out.push(*scale);
-            out
+        MinMaxValue::Decimal128 { high, low, .. } => {
+            [high.to_be_bytes(), low.to_be_bytes()].concat()
         }
-        MinMaxValue::Date { value, unit } => {
-            let unit_byte: u8 = match unit {
-                DateUnit::Days => 0,
-                DateUnit::Millis => 1,
-            };
-            let mut out = Vec::with_capacity(9);
-            out.push(unit_byte);
-            out.extend_from_slice(&value.to_le_bytes());
-            out
-        }
-        MinMaxValue::Datetime {
+        // The days of a column are `i32`.
+        MinMaxValue::Date {
             value,
-            unit,
-            timezone,
-        } => {
-            let unit_byte: u8 = match unit {
-                TimeUnit::Seconds => 0,
-                TimeUnit::Millis => 1,
-                TimeUnit::Micros => 2,
-                TimeUnit::Nanos => 3,
-            };
-            let mut out = Vec::with_capacity(9 + timezone.as_deref().map_or(0, |tz| tz.len()));
-            out.push(unit_byte);
-            out.extend_from_slice(&value.to_le_bytes());
-            if let Some(tz) = timezone {
-                out.extend_from_slice(tz.as_bytes());
-            }
-            out
-        }
-        // Filters hold the raw integers of these.
-        MinMaxValue::Time { value, .. } | MinMaxValue::Duration { value, .. } => {
-            value.to_le_bytes().to_vec()
-        }
+            unit: DateUnit::Days,
+        } => (*value as i32).to_le_bytes().to_vec(),
+        MinMaxValue::Date { value, .. }
+        | MinMaxValue::Datetime { value, .. }
+        | MinMaxValue::Time { value, .. }
+        | MinMaxValue::Duration { value, .. } => value.to_le_bytes().to_vec(),
         MinMaxValue::Decimal256 { value, .. } => value.to_be_bytes().to_vec(),
         MinMaxValue::Uuid(x) => x.to_be_bytes().to_vec(),
     }
@@ -410,9 +373,29 @@ pub fn min_max_value_to_hash_bytes(v: &MinMaxValue) -> Vec<u8> {
 ///
 /// Returns `true` if the value **might** be in the filter (conservative),
 /// `false` only if it is definitely absent.
+///
+/// The value must have the type of the column. Filters hold dates, times and durations as
+/// integers, which can be asked for too.
 pub fn filter_might_contain_mmv(filter: &ContainmentFilter, value: &MinMaxValue) -> bool {
     match filter {
-        ContainmentFilter::DistinctSet(set) => set.iter().any(|v| v == value),
+        ContainmentFilter::DistinctSet(set) => {
+            let integer = match *value {
+                MinMaxValue::Date {
+                    value,
+                    unit: DateUnit::Days,
+                } => match i32::try_from(value) {
+                    Ok(days) => Some(MinMaxValue::I32(days)),
+                    // No column can have it.
+                    Err(_) => return false,
+                },
+                MinMaxValue::Date { value, .. }
+                | MinMaxValue::Datetime { value, .. }
+                | MinMaxValue::Time { value, .. }
+                | MinMaxValue::Duration { value, .. } => Some(MinMaxValue::I64(value)),
+                _ => None,
+            };
+            set.contains(integer.as_ref().unwrap_or(value))
+        }
         ContainmentFilter::Bloom { bits, m, k } => {
             bloom_might_contain(bits, *m, *k, &min_max_value_to_hash_bytes(value))
         }
@@ -693,9 +676,9 @@ pub(super) fn compute_filters_for_logical_column(
         (LogicalColumn::Binary(blobs), LogicalType::Binary) => {
             // lengths leaf: no filter; data leaf: Binary
             let filter = build_filter(
-                blobs.iter().map(truncate_bytes),
-                |b| b.len(),
-                |b| MinMaxValue::Binary(truncate_bytes(b).to_vec()),
+                blobs.iter(),
+                <[u8]>::len,
+                |b| MinMaxValue::Binary(b.to_vec()),
                 bloom,
             );
             vec![None, filter]
@@ -815,7 +798,7 @@ fn truncate_str(s: &str) -> String {
 }
 
 /// The part of a binary value that statistics keep.
-pub(crate) fn truncate_bytes(b: &[u8]) -> &[u8] {
+fn truncate_bytes(b: &[u8]) -> &[u8] {
     &b[..b.len().min(STATS_TRUNCATE_BYTES)]
 }
 
