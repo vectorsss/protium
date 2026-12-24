@@ -26,6 +26,7 @@ pub(crate) mod rows;
 /// [`Schema`], [`LogicalType`], [`LogicalColumn`] and physical-field decomposition.
 pub mod schema;
 mod uuid;
+pub(crate) mod varint;
 
 pub use canonicalize::{canonicalize_json, schema_hash};
 pub use coder::{

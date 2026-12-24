@@ -1,10 +1,10 @@
-use pco::ChunkConfig;
 use pco::data_types::Number;
-use pco::standalone::{simple_compress, simple_decompress};
 
+use super::pco_chunks;
 use super::pcodec::Pcodec;
 use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType};
 use crate::core::error::{ProtiumError, Result};
+use crate::core::varint::{read_varint, write_varint};
 
 const ID: &str = "decimal_float";
 
@@ -34,7 +34,7 @@ const ID: &str = "decimal_float";
 /// exceptions: [positions: pco u32, with length] [bits: pco u64, with length]
 /// ```
 ///
-/// Lengths are little-endian `u32`. An empty list of exceptions is one zero length.
+/// Lengths are varints. An empty list of exceptions is one zero length.
 /// The exponents of layout 2 are stored plus `EXPONENT_BIAS`.
 pub struct DecimalFloat {
     data_type: DataType,
@@ -322,13 +322,13 @@ fn encode_decimals<F: Float>(xs: &[F], layout: Layout) -> Result<(Vec<u8>, usize
         out.extend([FIXED_PLACES, places as u8]);
     } else {
         out.push(FIXED_DIGITS);
-        push_section(&mut out, &compress(&exponents)?)?;
+        push_section(&mut out, &compress(&exponents)?);
     }
     if positions.is_empty() {
-        push_section(&mut out, &[])?;
+        push_section(&mut out, &[]);
     } else {
-        push_section(&mut out, &compress(&positions)?)?;
-        push_section(&mut out, &compress(&bits)?)?;
+        push_section(&mut out, &compress(&positions)?);
+        push_section(&mut out, &compress(&bits)?);
     }
     out.extend(compress(&integers)?);
     Ok((out, positions.len()))
@@ -391,38 +391,27 @@ fn decode_decimals<F: Float>(layout: u8, mut src: &[u8]) -> Result<Vec<F>> {
     Ok(out)
 }
 
-fn push_section(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
-    let len = u32::try_from(bytes.len()).map_err(|_| ProtiumError::CoderFailed {
-        coder: ID.into(),
-        reason: "section exceeds 4 GiB".into(),
-    })?;
-    out.extend(len.to_le_bytes());
+fn push_section(out: &mut Vec<u8>, bytes: &[u8]) {
+    write_varint(out, bytes.len() as u64);
     out.extend(bytes);
-    Ok(())
 }
 
 fn take_section<'a>(src: &mut &'a [u8]) -> Result<&'a [u8]> {
-    let (len, rest) = src
-        .split_first_chunk::<4>()
-        .ok_or_else(|| corrupt("truncated"))?;
-    let len = u32::from_le_bytes(*len) as usize;
-    let (section, rest) = rest
-        .split_at_checked(len)
+    let len = read_varint(src).ok_or_else(|| corrupt("truncated"))?;
+    let (section, rest) = usize::try_from(len)
+        .ok()
+        .and_then(|len| src.split_at_checked(len))
         .ok_or_else(|| corrupt("truncated"))?;
     *src = rest;
     Ok(section)
 }
 
 fn compress<T: Number>(values: &[T]) -> Result<Vec<u8>> {
-    let config = ChunkConfig::default().with_enable_8_bit(true);
-    simple_compress(values, &config).map_err(|e| ProtiumError::CoderFailed {
-        coder: ID.into(),
-        reason: e.to_string(),
-    })
+    pco_chunks::compress(ID, values, &pco_chunks::config(None))
 }
 
 fn decompress<T: Number>(bytes: &[u8]) -> Result<Vec<T>> {
-    simple_decompress(bytes).map_err(|e| corrupt(&e.to_string()))
+    pco_chunks::decompress(ID, bytes)
 }
 
 fn corrupt(reason: &str) -> ProtiumError {

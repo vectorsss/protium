@@ -49,7 +49,9 @@ foldhash = "0.1"
 # The 16-bit float type that pco and arrow use too.
 half = "2"
 lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
-pco = "1.1"
+# Only bug fixes: a later version may write a newer format, which older versions of
+# Protium could not read. See `src/coders/pco_chunks.rs`.
+pco = "~1.1"
 serde = { version = "1", features = ["derive"] }
 # Without `float_roundtrip`, about one average in eleven comes back with a
 # different last bit. The footer keeps float bounds and filters as JSON, and

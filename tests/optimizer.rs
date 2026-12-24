@@ -1596,8 +1596,9 @@ fn random_numbers(seed: u64) -> impl FnMut() -> u64 {
 #[test]
 fn files_are_measured_one_by_one() {
     let mut random = random_numbers(1);
-    // 9 bits tell the numbers apart, and 12 bits store them without a dictionary.
-    let numbers: Vec<i64> = (0..300).map(|_| random() as i64 % 4096).collect();
+    // 11 bits tell the numbers apart, and 14 bits store them without a dictionary. One
+    // file has few of them twice.
+    let numbers: Vec<i64> = (0..1500).map(|_| random() as i64 % 16384).collect();
     let column = |rows: Vec<i64>| {
         let data_type = DataType::I64;
         let rows = LogicalColumn::Primitive(ColumnData::I64(rows));

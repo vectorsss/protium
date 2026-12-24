@@ -16,6 +16,7 @@ mod gorilla;
 mod leb128;
 mod lz4;
 mod numeric;
+mod pco_chunks;
 mod pcodec;
 mod rle;
 mod snappy;

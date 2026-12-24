@@ -1,8 +1,10 @@
 use pco::ChunkConfig;
-use pco::standalone::{simple_compress, simple_decompress};
 
+use super::pco_chunks::{self, compress, decompress};
 use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType};
 use crate::core::error::{ProtiumError, Result};
+
+const ID: &str = "pcodec";
 
 /// pcodec / pco. Typed-numeric block compressor for every integer width
 /// (`i8`…`i64`, `u8`…`u64`) plus `f16`, `f32` and `f64`.
@@ -32,27 +34,21 @@ impl Pcodec {
                 | DataType::F64
         ) {
             return Err(ProtiumError::InvalidParam {
-                coder: "pcodec".into(),
+                coder: ID.into(),
                 param: "<input_type>".into(),
                 reason: format!(
                     "pcodec supports integer (i8..i64, u8..u64) and f16/f32/f64, got {data_type:?}"
                 ),
             });
         }
-        // pco gates 8-bit types behind an opt-in ("often a mistake"); Protium's
-        // optimizer only selects pcodec when it measures smallest, so enabling
-        // them here is safe and lets i8/u8 columns use pcodec when it wins.
-        let mut config = ChunkConfig::default().with_enable_8_bit(true);
-        if let Some(l) = level {
-            config = config.with_compression_level(l);
-        }
+        let config = pco_chunks::config(level);
         Ok(Self { data_type, config })
     }
 }
 
 impl Coder for Pcodec {
     fn id(&self) -> &'static str {
-        "pcodec"
+        ID
     }
     fn kind(&self) -> CoderKind {
         CoderKind::Block
@@ -65,56 +61,20 @@ impl Coder for Pcodec {
     }
 }
 
-fn fail(e: pco::errors::PcoError) -> ProtiumError {
-    ProtiumError::CoderFailed {
-        coder: "pcodec".into(),
-        reason: e.to_string(),
-    }
-}
-
-fn corrupt(e: pco::errors::PcoError) -> ProtiumError {
-    ProtiumError::Corrupted {
-        coder: "pcodec".into(),
-        reason: e.to_string(),
-    }
-}
-
 impl BlockCoder for Pcodec {
     fn encode_block(&self, input: &ColumnData) -> Result<ColumnData> {
         let bytes = match (self.data_type, input) {
-            (DataType::I8, ColumnData::I8(xs)) => {
-                simple_compress::<i8>(xs, &self.config).map_err(fail)?
-            }
-            (DataType::I16, ColumnData::I16(xs)) => {
-                simple_compress::<i16>(xs, &self.config).map_err(fail)?
-            }
-            (DataType::I32, ColumnData::I32(xs)) => {
-                simple_compress::<i32>(xs, &self.config).map_err(fail)?
-            }
-            (DataType::I64, ColumnData::I64(xs)) => {
-                simple_compress::<i64>(xs, &self.config).map_err(fail)?
-            }
-            (DataType::U8, ColumnData::U8(xs)) => {
-                simple_compress::<u8>(xs, &self.config).map_err(fail)?
-            }
-            (DataType::U16, ColumnData::U16(xs)) => {
-                simple_compress::<u16>(xs, &self.config).map_err(fail)?
-            }
-            (DataType::U32, ColumnData::U32(xs)) => {
-                simple_compress::<u32>(xs, &self.config).map_err(fail)?
-            }
-            (DataType::U64, ColumnData::U64(xs)) => {
-                simple_compress::<u64>(xs, &self.config).map_err(fail)?
-            }
-            (DataType::F16, ColumnData::F16(xs)) => {
-                simple_compress::<half::f16>(xs, &self.config).map_err(fail)?
-            }
-            (DataType::F32, ColumnData::F32(xs)) => {
-                simple_compress::<f32>(xs, &self.config).map_err(fail)?
-            }
-            (DataType::F64, ColumnData::F64(xs)) => {
-                simple_compress::<f64>(xs, &self.config).map_err(fail)?
-            }
+            (DataType::I8, ColumnData::I8(xs)) => compress::<i8>(ID, xs, &self.config)?,
+            (DataType::I16, ColumnData::I16(xs)) => compress::<i16>(ID, xs, &self.config)?,
+            (DataType::I32, ColumnData::I32(xs)) => compress::<i32>(ID, xs, &self.config)?,
+            (DataType::I64, ColumnData::I64(xs)) => compress::<i64>(ID, xs, &self.config)?,
+            (DataType::U8, ColumnData::U8(xs)) => compress::<u8>(ID, xs, &self.config)?,
+            (DataType::U16, ColumnData::U16(xs)) => compress::<u16>(ID, xs, &self.config)?,
+            (DataType::U32, ColumnData::U32(xs)) => compress::<u32>(ID, xs, &self.config)?,
+            (DataType::U64, ColumnData::U64(xs)) => compress::<u64>(ID, xs, &self.config)?,
+            (DataType::F16, ColumnData::F16(xs)) => compress::<half::f16>(ID, xs, &self.config)?,
+            (DataType::F32, ColumnData::F32(xs)) => compress::<f32>(ID, xs, &self.config)?,
+            (DataType::F64, ColumnData::F64(xs)) => compress::<f64>(ID, xs, &self.config)?,
             _ => {
                 return Err(ProtiumError::RuntimeType {
                     coder: self.id().into(),
@@ -133,17 +93,17 @@ impl BlockCoder for Pcodec {
             });
         };
         Ok(match self.data_type {
-            DataType::I8 => ColumnData::I8(simple_decompress::<i8>(src).map_err(corrupt)?),
-            DataType::I16 => ColumnData::I16(simple_decompress::<i16>(src).map_err(corrupt)?),
-            DataType::I32 => ColumnData::I32(simple_decompress::<i32>(src).map_err(corrupt)?),
-            DataType::I64 => ColumnData::I64(simple_decompress::<i64>(src).map_err(corrupt)?),
-            DataType::U8 => ColumnData::U8(simple_decompress::<u8>(src).map_err(corrupt)?),
-            DataType::U16 => ColumnData::U16(simple_decompress::<u16>(src).map_err(corrupt)?),
-            DataType::U32 => ColumnData::U32(simple_decompress::<u32>(src).map_err(corrupt)?),
-            DataType::U64 => ColumnData::U64(simple_decompress::<u64>(src).map_err(corrupt)?),
-            DataType::F16 => ColumnData::F16(simple_decompress::<half::f16>(src).map_err(corrupt)?),
-            DataType::F32 => ColumnData::F32(simple_decompress::<f32>(src).map_err(corrupt)?),
-            DataType::F64 => ColumnData::F64(simple_decompress::<f64>(src).map_err(corrupt)?),
+            DataType::I8 => ColumnData::I8(decompress::<i8>(ID, src)?),
+            DataType::I16 => ColumnData::I16(decompress::<i16>(ID, src)?),
+            DataType::I32 => ColumnData::I32(decompress::<i32>(ID, src)?),
+            DataType::I64 => ColumnData::I64(decompress::<i64>(ID, src)?),
+            DataType::U8 => ColumnData::U8(decompress::<u8>(ID, src)?),
+            DataType::U16 => ColumnData::U16(decompress::<u16>(ID, src)?),
+            DataType::U32 => ColumnData::U32(decompress::<u32>(ID, src)?),
+            DataType::U64 => ColumnData::U64(decompress::<u64>(ID, src)?),
+            DataType::F16 => ColumnData::F16(decompress::<half::f16>(ID, src)?),
+            DataType::F32 => ColumnData::F32(decompress::<f32>(ID, src)?),
+            DataType::F64 => ColumnData::F64(decompress::<f64>(ID, src)?),
             _ => unreachable!("validated in new()"),
         })
     }
