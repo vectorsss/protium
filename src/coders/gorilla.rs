@@ -12,6 +12,8 @@
 use crate::coders::bitstream::{BitReader, BitWriter};
 use crate::core::coder::{Coder, CoderKind, ColumnData, DataType, NonBlockCoder};
 use crate::core::error::{ProtiumError, Result};
+use crate::core::sections::take_count;
+use crate::core::varint::write_varint;
 
 /// Gorilla XOR encoder for `f32` / `f64` columns.
 pub struct GorillaXor {
@@ -90,7 +92,7 @@ const F32_MF_FIELD_BITS: u32 = 5;
 
 fn encode_f64(xs: &[f64]) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&(xs.len() as u64).to_le_bytes());
+    write_varint(&mut out, xs.len() as u64);
     if xs.is_empty() {
         return out;
     }
@@ -196,7 +198,7 @@ fn decode_f64(bytes: &[u8]) -> Result<Vec<f64>> {
 
 fn encode_f32(xs: &[f32]) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&(xs.len() as u64).to_le_bytes());
+    write_varint(&mut out, xs.len() as u64);
     if xs.is_empty() {
         return out;
     }
@@ -296,24 +298,13 @@ fn decode_f32(bytes: &[u8]) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-fn read_count<'a>(bytes: &'a [u8], coder_id: &'static str) -> Result<(usize, &'a [u8])> {
-    if bytes.len() < 8 {
-        return Err(ProtiumError::Corrupted {
-            coder: coder_id.into(),
-            reason: format!("header truncated: got {} bytes, need 8", bytes.len()),
-        });
-    }
-    // SAFETY: bytes.len() >= 8 is checked above; bytes[..8] is exactly 8 bytes.
-    let count = u64::from_le_bytes(bytes[..8].try_into().map_err(|_| ProtiumError::Corrupted {
-        coder: coder_id.into(),
-        reason: "header read failed".into(),
-    })?) as usize;
-    let rest = &bytes[8..];
+fn read_count<'a>(mut bytes: &'a [u8], coder_id: &'static str) -> Result<(usize, &'a [u8])> {
+    let count = take_count(coder_id, &mut bytes)?;
     // Every value takes at least one bit.
-    if count > rest.len().saturating_mul(8) {
+    if count > bytes.len().saturating_mul(8) {
         return Err(truncated(coder_id));
     }
-    Ok((count, rest))
+    Ok((count, bytes))
 }
 
 fn truncated(coder_id: &'static str) -> ProtiumError {
@@ -331,8 +322,10 @@ mod tests {
     fn wrong_counts_are_errors() {
         let mut block = encode_f64(&[1.0, 1.0, 1.5]);
         assert_eq!(decode_f64(&block).unwrap(), [1.0, 1.0, 1.5]);
-        block[6] = 1;
-        assert!(decode_f64(&block).is_err());
-        assert!(decode_f32(&block).is_err());
+        for count in [100, 127] {
+            block[0] = count;
+            assert!(decode_f64(&block).is_err());
+            assert!(decode_f32(&block).is_err());
+        }
     }
 }

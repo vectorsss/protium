@@ -1,8 +1,9 @@
 use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType};
 use crate::core::error::{ProtiumError, Result};
+use crate::core::sections::take_count;
+use crate::core::varint::write_varint;
 
-/// LZ4 via `lz4_flex`. Uses the "size-prepended" frame so the decoded size is
-/// carried inline — no external row/byte count needed.
+/// LZ4: `[uncompressed size: varint] [LZ4 block]`.
 ///
 /// Block because LZ4, like any LZ77-family compressor, needs the whole buffer
 /// to find repeated substrings.
@@ -34,7 +35,9 @@ impl BlockCoder for Lz4 {
                 expected: DataType::Bytes,
             });
         };
-        let out = lz4_flex::compress_prepend_size(src);
+        let mut out = Vec::new();
+        write_varint(&mut out, src.len() as u64);
+        out.extend(lz4_flex::compress(src));
         Ok(ColumnData::Bytes(out))
     }
 
@@ -49,8 +52,8 @@ impl BlockCoder for Lz4 {
             coder: self.id().into(),
             reason,
         };
-        let (size, block) =
-            lz4_flex::block::uncompressed_size(src).map_err(|e| corrupted(e.to_string()))?;
+        let mut block = &src[..];
+        let size = take_count(self.id(), &mut block)?;
         if size > block.len().saturating_mul(MAX_RATIO) {
             return Err(corrupted("the uncompressed size is too large".into()));
         }

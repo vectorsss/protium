@@ -8,13 +8,15 @@
 //!
 //! Output format (LSB-first packed bits):
 //!
-//! - `bitpack_fixed`: `[8B count u64 LE][packed bits]`
-//! - `bitpack_auto`:  `[8B count u64 LE][1B width][packed bits]`
+//! - `bitpack_fixed`: `[count: varint] [packed bits]`
+//! - `bitpack_auto`:  `[count: varint] [width: u8] [packed bits]`
 
 use crate::core::coder::{
     AccessPattern, BlockCoder, Coder, CoderKind, ColumnData, DataType, MAX_RUN, NonBlockCoder,
 };
 use crate::core::error::{ProtiumError, Result};
+use crate::core::sections::take_count;
+use crate::core::varint::write_varint;
 
 const MAX_WIDTH: u32 = 64;
 
@@ -81,7 +83,7 @@ impl Coder for BitpackFixed {
     }
     fn access_pattern(&self) -> AccessPattern {
         // i-th value lives at bit offset i * width in the packed region;
-        // reading it is O(1) given the 8-byte count header is skipped.
+        // reading it is O(1) behind the count.
         AccessPattern::RandomAccess
     }
 }
@@ -110,8 +112,8 @@ impl NonBlockCoder for BitpackFixed {
                 reason: format!("more than {MAX_RUN} values with a width of 0 bits"),
             });
         }
-        let mut out = Vec::with_capacity(8 + packed_byte_len(values.len(), self.width));
-        out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+        let mut out = Vec::with_capacity(10 + packed_byte_len(values.len(), self.width));
+        write_varint(&mut out, values.len() as u64);
         pack_into(&values, self.width, &mut out);
         Ok(ColumnData::Bytes(out))
     }
@@ -123,8 +125,9 @@ impl NonBlockCoder for BitpackFixed {
                 expected: DataType::Bytes,
             });
         };
-        let (count, rest) = read_count(bytes, self.id())?;
-        unpack_as(self.data_type, rest, count, self.width, self.id())
+        let mut bytes = &bytes[..];
+        let count = take_count(self.id(), &mut bytes)?;
+        unpack_as(self.data_type, bytes, count, self.width, self.id())
     }
 }
 
@@ -162,7 +165,7 @@ impl Coder for BitpackAuto {
         DataType::Bytes
     }
     fn access_pattern(&self) -> AccessPattern {
-        // Width is stored in the 9-byte header; after reading it once,
+        // The width is stored in front of the values; after reading it once,
         // i-th value is O(1) at bit offset i * width.
         AccessPattern::RandomAccess
     }
@@ -176,8 +179,8 @@ impl BlockCoder for BitpackAuto {
             0 if values.len() > MAX_RUN => 1,
             _ => u64::BITS - max.leading_zeros(),
         };
-        let mut out = Vec::with_capacity(9 + packed_byte_len(values.len(), width));
-        out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+        let mut out = Vec::with_capacity(11 + packed_byte_len(values.len(), width));
+        write_varint(&mut out, values.len() as u64);
         out.push(width as u8);
         pack_into(&values, width, &mut out);
         Ok(ColumnData::Bytes(out))
@@ -190,21 +193,22 @@ impl BlockCoder for BitpackAuto {
                 expected: DataType::Bytes,
             });
         };
-        let (count, rest) = read_count(bytes, self.id())?;
-        if rest.is_empty() {
+        let mut bytes = &bytes[..];
+        let count = take_count(self.id(), &mut bytes)?;
+        let Some((&width, packed)) = bytes.split_first() else {
             return Err(ProtiumError::Corrupted {
                 coder: self.id().into(),
                 reason: "missing width byte".into(),
             });
-        }
-        let width = rest[0] as u32;
+        };
+        let width = u32::from(width);
         if width > MAX_WIDTH {
             return Err(ProtiumError::Corrupted {
                 coder: self.id().into(),
                 reason: format!("width {width} exceeds max {MAX_WIDTH}"),
             });
         }
-        unpack_as(self.data_type, &rest[1..], count, width, self.id())
+        unpack_as(self.data_type, packed, count, width, self.id())
     }
 }
 
@@ -321,21 +325,6 @@ fn pack_into(xs: &[u64], width: u32, out: &mut Vec<u8>) {
     out.extend_from_slice(&pending.to_le_bytes()[..bits.div_ceil(8) as usize]);
 }
 
-fn read_count<'a>(bytes: &'a [u8], coder_id: &'static str) -> Result<(usize, &'a [u8])> {
-    if bytes.len() < 8 {
-        return Err(ProtiumError::Corrupted {
-            coder: coder_id.into(),
-            reason: format!("header truncated: got {} bytes, need 8", bytes.len()),
-        });
-    }
-    // SAFETY: bytes.len() >= 8 is checked above; bytes[..8] is exactly 8 bytes.
-    let count = u64::from_le_bytes(bytes[..8].try_into().map_err(|_| ProtiumError::Corrupted {
-        coder: coder_id.into(),
-        reason: "header read failed".into(),
-    })?) as usize;
-    Ok((count, &bytes[8..]))
-}
-
 fn unpack<T: Packed>(
     bytes: &[u8],
     count: usize,
@@ -430,7 +419,8 @@ mod tests {
         let coder = BitpackAuto::new(DataType::U64).unwrap();
         for width in [0, 1, 17, 64] {
             for count in [1 << 25, 1 << 58, u64::MAX] {
-                let mut block = count.to_le_bytes().to_vec();
+                let mut block = Vec::new();
+                write_varint(&mut block, count);
                 block.push(width);
                 block.extend([0; 100]);
                 assert!(coder.decode_block(&ColumnData::Bytes(block)).is_err());

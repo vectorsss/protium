@@ -24,6 +24,16 @@ pub(crate) fn take_section<'a>(coder: &str, src: &mut &'a [u8]) -> Result<&'a [u
     Ok(section.0)
 }
 
+/// Take a number of values or bytes, stored as a varint.
+pub(crate) fn take_count(coder: &str, src: &mut &[u8]) -> Result<usize> {
+    read_varint(src)
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or_else(|| ProtiumError::Corrupted {
+            coder: coder.into(),
+            reason: "invalid number of values".into(),
+        })
+}
+
 /// What the pages of a column share, and the pages.
 pub(crate) type Paged = (Vec<u8>, Vec<Vec<u8>>);
 

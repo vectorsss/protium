@@ -8,7 +8,6 @@ use crate::core::sections::{
 };
 
 use super::pco_chunks::{self, decompress_pages};
-use super::pcodec::Pcodec;
 
 const ID: &str = "uuid";
 const BYTES: usize = 16;
@@ -23,58 +22,49 @@ const DICTIONARY: u8 = 1;
 /// UUIDs of 16 bytes each, which either are nearly random, start with a time, or
 /// repeat, such as the id of a device.
 ///
-/// Layouts, of which a block has the smaller one:
-/// - `[0][halves]`
-/// - `[1][length of the indices: u32 LE][indices][halves]`, with each UUID once and an
-///   index per row.
+/// A block has the smaller one of two layouts, by the first byte. Layout 1 has every UUID
+/// once, and an index per row:
 ///
-/// Pages have the same layout. They share its number and, before what the indices or the
-/// halves share, the length of the dictionary and the dictionary as halves:
+/// ```text
+/// [0] [halves]
+/// [1] [indices, with length] [halves]
+/// halves: [upper halves, with length] [lower halves]
+/// ```
+///
+/// Pages have the same layout. They share the first byte, the UUIDs of layout 1, and what
+/// the indices or the halves share:
 ///
 /// ```text
 /// shared: [0] [upper halves, with length] [lower halves]
 /// page:       [upper halves, with length] [lower halves]
-/// shared: [1] [dictionary, with length] [indices]
-/// page:                                 [indices]
+/// shared: [1] [halves, with length] [indices]
+/// page:                             [indices]
 /// ```
 ///
-/// Lengths in pages are varints. The halves are `[length of the upper halves: u32 LE][upper halves][lower halves]`.
-/// All parts are encoded with [`Pcodec`]. The version of a UUID, which is the same in
-/// most columns, is moved to the top of its upper half. Between the other bits it would
-/// cost 4 bits per UUID.
-pub struct UuidCoder {
-    halves: Pcodec,
-    indices: Pcodec,
+/// Lengths are varints, and all parts are compressed with pco. The version of a UUID,
+/// which is the same in most columns, is moved to the top of its upper half. Between the
+/// other bits it would cost 4 bits per UUID.
+pub struct UuidCoder;
+
+fn encode_halves(uuids: &[u128]) -> Result<Vec<u8>> {
+    let (high, low) = split(uuids);
+    let mut out = Vec::new();
+    push_section(&mut out, &compress(&high)?);
+    out.extend(compress(&low)?);
+    Ok(out)
 }
 
-impl UuidCoder {
-    /// Create the coder.
-    pub fn new() -> Result<Self> {
-        Ok(Self {
-            halves: Pcodec::new(DataType::U64, None)?,
-            indices: Pcodec::new(DataType::U32, None)?,
-        })
+fn decode_halves(mut src: &[u8]) -> Result<Vec<u128>> {
+    let high: Vec<u64> = pco_chunks::decompress(ID, take_section(ID, &mut src)?)?;
+    let low: Vec<u64> = pco_chunks::decompress(ID, src)?;
+    if high.len() != low.len() {
+        return Err(corrupted("the halves differ in length"));
     }
+    Ok(join(&high, &low))
+}
 
-    fn encode_halves(&self, uuids: &[u128]) -> Result<Vec<u8>> {
-        let (high, low) = split(uuids);
-        let high = bytes(self.halves.encode_block(&ColumnData::U64(high))?)?;
-        let low = bytes(self.halves.encode_block(&ColumnData::U64(low))?)?;
-        with_length(high, &low)
-    }
-
-    fn decode_halves(&self, src: &[u8]) -> Result<Vec<u128>> {
-        let (high, low) = split_at_length(src)?;
-        let half = |part| match self.halves.decode_block(&part)? {
-            ColumnData::U64(v) => Ok(v),
-            _ => Err(corrupted("unexpected type")),
-        };
-        let (high, low) = (half(high)?, half(low)?);
-        if high.len() != low.len() {
-            return Err(corrupted("the halves differ in length"));
-        }
-        Ok(join(&high, &low))
-    }
+fn compress<T: Number>(values: &[T]) -> Result<Vec<u8>> {
+    pco_chunks::compress(ID, values, &pco_chunks::config(None))
 }
 
 fn from_bytes(src: &[u8]) -> Result<Vec<u128>> {
@@ -149,39 +139,6 @@ fn join(high: &[u64], low: &[u64]) -> Vec<u128> {
 }
 
 /// `[length of a: u32 LE][a][b]`
-fn with_length(a: Vec<u8>, b: &[u8]) -> Result<Vec<u8>> {
-    let len = u32::try_from(a.len()).map_err(|_| ProtiumError::CoderFailed {
-        coder: ID.into(),
-        reason: "more than 4 GB in one block".into(),
-    })?;
-    let mut out = len.to_le_bytes().to_vec();
-    out.extend_from_slice(&a);
-    out.extend_from_slice(b);
-    Ok(out)
-}
-
-/// The inverse of [`with_length`].
-fn split_at_length(src: &[u8]) -> Result<(ColumnData, ColumnData)> {
-    src.split_first_chunk::<4>()
-        .and_then(|(len, rest)| rest.split_at_checked(u32::from_le_bytes(*len) as usize))
-        .map(|(a, b)| (ColumnData::Bytes(a.to_vec()), ColumnData::Bytes(b.to_vec())))
-        .ok_or_else(|| corrupted("truncated block"))
-}
-
-fn bytes(data: ColumnData) -> Result<Vec<u8>> {
-    match data {
-        ColumnData::Bytes(b) => Ok(b),
-        _ => Err(not_bytes()),
-    }
-}
-
-fn not_bytes() -> ProtiumError {
-    ProtiumError::RuntimeType {
-        coder: ID.into(),
-        expected: DataType::Bytes,
-    }
-}
-
 fn corrupted(reason: &str) -> ProtiumError {
     ProtiumError::Corrupted {
         coder: ID.into(),
@@ -208,31 +165,24 @@ impl BlockCoder for UuidCoder {
     fn encode_block(&self, input: &ColumnData) -> Result<ColumnData> {
         let uuids = from_bytes(input.as_bytes(ID)?)?;
         let mut out = vec![HALVES];
-        out.extend(self.encode_halves(&uuids)?);
+        out.extend(encode_halves(&uuids)?);
         if let Some((values, indices)) = dictionary(&uuids) {
-            let indices = bytes(self.indices.encode_block(&ColumnData::U32(indices))?)?;
-            let block = with_length(indices, &self.encode_halves(&values)?)?;
-            if block.len() + 1 < out.len() {
-                out = vec![DICTIONARY];
-                out.extend(block);
+            let mut other = vec![DICTIONARY];
+            push_section(&mut other, &compress(&indices)?);
+            other.extend(encode_halves(&values)?);
+            if other.len() < out.len() {
+                out = other;
             }
         }
         Ok(ColumnData::Bytes(out))
     }
 
     fn decode_block(&self, input: &ColumnData) -> Result<ColumnData> {
-        let ColumnData::Bytes(src) = input else {
-            return Err(not_bytes());
-        };
-        let uuids = match src.split_first() {
-            Some((&HALVES, body)) => self.decode_halves(body)?,
-            Some((&DICTIONARY, body)) => {
-                let (indices, values) = split_at_length(body)?;
-                let values = self.decode_halves(&bytes(values)?)?;
-                let ColumnData::U32(indices) = self.indices.decode_block(&indices)? else {
-                    return Err(corrupted("unexpected type"));
-                };
-                look_up(&values, &indices)?
+        let uuids = match input.as_bytes(ID)?.split_first() {
+            Some((&HALVES, body)) => decode_halves(body)?,
+            Some((&DICTIONARY, mut body)) => {
+                let indices: Vec<u32> = pco_chunks::decompress(ID, take_section(ID, &mut body)?)?;
+                look_up(&decode_halves(body)?, &indices)?
             }
             _ => return Err(corrupted("unknown layout")),
         };
@@ -256,7 +206,7 @@ impl BlockCoder for UuidCoder {
             });
             let of_pages: Vec<_> = of_pages.collect();
             let mut other = (vec![DICTIONARY], vec![Vec::new(); pages.len()]);
-            push_section(&mut other.0, &self.encode_halves(&values)?);
+            push_section(&mut other.0, &encode_halves(&values)?);
             push_last_paged(&mut other, &paged(&of_pages)?);
             let size =
                 |(shared, pages): &Paged| shared.len() + pages.iter().map(Vec::len).sum::<usize>();
@@ -285,7 +235,7 @@ impl BlockCoder for UuidCoder {
                     .collect::<Result<_>>()?
             }
             Some((&DICTIONARY, mut shared)) => {
-                let values = self.decode_halves(take_section(ID, &mut shared)?)?;
+                let values = decode_halves(take_section(ID, &mut shared)?)?;
                 let indices = decompress_pages::<u32>(ID, shared, &pages)?;
                 let uuids = indices.iter().map(|indices| look_up(&values, indices));
                 uuids.collect::<Result<_>>()?
@@ -307,11 +257,11 @@ mod tests {
     }
 
     fn encoded(xs: &[u128]) -> Vec<u8> {
-        let coder = UuidCoder::new().unwrap();
+        let coder = UuidCoder;
         let input = ColumnData::Bytes(xs.iter().flat_map(|x| x.to_be_bytes()).collect());
         let out = coder.encode_block(&input).unwrap();
         assert_eq!(coder.decode_block(&out).unwrap(), input);
-        bytes(out).unwrap()
+        out.as_bytes(ID).unwrap().to_vec()
     }
 
     #[test]
@@ -345,11 +295,11 @@ mod tests {
 
     #[test]
     fn damaged_blocks_are_errors() {
-        let coder = UuidCoder::new().unwrap();
+        let coder = UuidCoder;
         let repeated: Vec<u128> = (0..20_000).map(|i| scrambled(i % 2_000)).collect();
         let good = encoded(&repeated);
         let mut long_indices = good.clone();
-        long_indices[1..5].fill(0xff);
+        long_indices[1..4].fill(0xff);
         for bad in [
             &[][..],
             &[9],

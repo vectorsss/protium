@@ -404,7 +404,8 @@ fn bitpack_fixed_roundtrip_u32() {
     let ColumnData::Bytes(ref b) = encoded else {
         panic!("expected bytes");
     };
-    assert_eq!(b.len(), 8 + 1250);
+    // The number of values takes two bytes.
+    assert_eq!(b.len(), 2 + 1250);
 
     let decoded = pipeline.decode(encoded).unwrap();
     assert_eq!(decoded, ColumnData::U32(original));
@@ -430,7 +431,11 @@ fn bitpack_layout_is_frozen() {
                     bits[bit / 8] |= 1 << (bit % 8);
                 }
             }
-            let count = len.to_le_bytes().to_vec();
+            // In groups of 7 bits, the lowest first.
+            let count = match len {
+                0..=127 => vec![len as u8],
+                _ => vec![len as u8 | 0x80, (len >> 7) as u8],
+            };
             let fixed = BitpackFixed::new(DataType::U64, width).unwrap();
             let encoded = fixed.encode(&ColumnData::U64(values.clone())).unwrap();
             let expected = [count.clone(), bits.clone()].concat();
@@ -500,7 +505,7 @@ fn bitpack_fixed_empty() {
     )
     .unwrap();
     let encoded = pipeline.encode(ColumnData::U32(Vec::new())).unwrap();
-    assert_eq!(encoded.len(), 8);
+    assert_eq!(encoded.len(), 1);
     let decoded = pipeline.decode(encoded).unwrap();
     assert_eq!(decoded, ColumnData::U32(Vec::new()));
 }
@@ -525,7 +530,7 @@ fn bitpack_auto_roundtrip_u32() {
     let ColumnData::Bytes(ref b) = encoded else {
         panic!("expected bytes");
     };
-    assert_eq!(b[8] as u32, expected_width);
+    assert_eq!(b[2] as u32, expected_width);
 
     let decoded = pipeline.decode(encoded).unwrap();
     assert_eq!(decoded, ColumnData::U32(original));
@@ -544,8 +549,7 @@ fn bitpack_auto_all_zeros_uses_width_zero() {
     let ColumnData::Bytes(ref b) = encoded else {
         panic!("expected bytes");
     };
-    assert_eq!(b.len(), 9);
-    assert_eq!(b[8], 0);
+    assert_eq!(b[..], [100, 0]);
 
     let decoded = pipeline.decode(encoded).unwrap();
     assert_eq!(decoded, ColumnData::U32(original));
@@ -559,7 +563,7 @@ fn bitpack_auto_empty() {
     )
     .unwrap();
     let encoded = pipeline.encode(ColumnData::U32(Vec::new())).unwrap();
-    assert_eq!(encoded.len(), 9);
+    assert_eq!(encoded, ColumnData::Bytes(vec![0, 0]));
     let decoded = pipeline.decode(encoded).unwrap();
     assert_eq!(decoded, ColumnData::U32(Vec::new()));
 }

@@ -189,7 +189,7 @@ impl CoderRegistry {
             Ok(StageCoder::Block(Box::new(DatetimeText::new()?)))
         });
         r.register("uuid", |_spec, _input_type| {
-            Ok(StageCoder::Block(Box::new(UuidCoder::new()?)))
+            Ok(StageCoder::Block(Box::new(UuidCoder)))
         });
         r.register("gorilla", |_spec, input_type| {
             Ok(StageCoder::NonBlock(Box::new(GorillaXor::new(input_type)?)))

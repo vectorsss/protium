@@ -524,7 +524,7 @@ fn uuid_roundtrip_arbitrary() {
             let picked = rows.iter().map(|&r| values[usize::from(r) % values.len()]);
             values = picked.collect();
         }
-        let coder = UuidCoder::new().unwrap();
+        let coder = UuidCoder;
         let values = ColumnData::Bytes(values.concat());
         let encoded = coder.encode_block(&values).unwrap();
         assert_eq!(coder.decode_block(&encoded).unwrap(), values);

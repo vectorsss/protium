@@ -10,15 +10,11 @@
 //! - write `high - prev_high` zeros then a one into the high bitstream
 //! - write `low` as `l` bits into the low bitstream
 //!
-//! On-wire layout (little-endian):
-//!
 //! ```text
-//! [8B]   n: u64
-//! [1B]   l: u8   (0..=63)
-//! [4B]   high_byte_len: u32
-//! [..]   high bytes (`n + max_high + 1` unary bits, byte-padded)
-//! [..]   low bytes (`ceil(n*l/8)`)
+//! [n: varint] [l: u8] [length of the high bitstream: varint] [high bitstream] [low bitstream]
 //! ```
+//!
+//! Both bitstreams start with the highest bit of a byte and end with a whole byte.
 //!
 //! The encoder *requires* strict monotonic increase — repeats or unsorted
 //! input are rejected with a specific error.
@@ -26,6 +22,8 @@
 use crate::coders::bitstream::{BitReader, BitWriter};
 use crate::core::coder::{AccessPattern, BlockCoder, Coder, CoderKind, ColumnData, DataType};
 use crate::core::error::{ProtiumError, Result};
+use crate::core::sections::{push_section, take_count, take_section};
+use crate::core::varint::write_varint;
 
 /// Elias-Fano block coder for sorted unique unsigned integers.
 ///
@@ -115,11 +113,7 @@ impl BlockCoder for EliasFano {
 fn ef_encode(xs: &[u64]) -> Result<Vec<u8>> {
     let n = xs.len() as u64;
     if n == 0 {
-        let mut out = Vec::with_capacity(13);
-        out.extend_from_slice(&0u64.to_le_bytes()); // n
-        out.push(0); // l
-        out.extend_from_slice(&0u32.to_le_bytes()); // high_byte_len
-        return Ok(out);
+        return Ok(vec![0; 3]);
     }
     for w in xs.windows(2) {
         if w[1] <= w[0] {
@@ -163,69 +157,41 @@ fn ef_encode(xs: &[u64]) -> Result<Vec<u8>> {
     let high_bytes = high.finish();
     let low_bytes = low.finish();
 
-    let mut out = Vec::with_capacity(13 + high_bytes.len() + low_bytes.len());
-    out.extend_from_slice(&n.to_le_bytes());
+    let mut out = Vec::with_capacity(21 + high_bytes.len() + low_bytes.len());
+    write_varint(&mut out, n);
     out.push(l as u8);
-    let high_len: u32 = high_bytes
-        .len()
-        .try_into()
-        .map_err(|_| ProtiumError::CoderFailed {
-            coder: "elias_fano".into(),
-            reason: "high bitstream exceeds u32::MAX bytes".into(),
-        })?;
-    out.extend_from_slice(&high_len.to_le_bytes());
-    out.extend_from_slice(&high_bytes);
+    push_section(&mut out, &high_bytes);
     out.extend_from_slice(&low_bytes);
     Ok(out)
 }
 
-fn ef_decode(src: &[u8]) -> Result<Vec<u64>> {
-    if src.len() < 13 {
-        return Err(ProtiumError::Corrupted {
-            coder: "elias_fano".into(),
-            reason: "header truncated".into(),
-        });
-    }
-    // SAFETY: src.len() >= 13 is checked above; these slices are exactly the right size.
-    let n = u64::from_le_bytes(src[..8].try_into().map_err(|_| ProtiumError::Corrupted {
+fn ef_decode(mut src: &[u8]) -> Result<Vec<u64>> {
+    let corrupted = |reason: String| ProtiumError::Corrupted {
         coder: "elias_fano".into(),
-        reason: "header read failed".into(),
-    })?);
-    let l = src[8] as u32;
+        reason,
+    };
+    let n = take_count("elias_fano", &mut src)?;
+    let Some((&l, mut src)) = src.split_first() else {
+        return Err(corrupted("truncated".into()));
+    };
+    let l = u32::from(l);
     if l > 63 {
-        return Err(ProtiumError::Corrupted {
-            coder: "elias_fano".into(),
-            reason: format!("invalid low-width {l}"),
-        });
+        return Err(corrupted(format!("invalid low-width {l}")));
     }
-    let high_len =
-        u32::from_le_bytes(src[9..13].try_into().map_err(|_| ProtiumError::Corrupted {
-            coder: "elias_fano".into(),
-            reason: "header read failed".into(),
-        })?) as usize;
-    let body = &src[13..];
-    if body.len() < high_len {
-        return Err(ProtiumError::Corrupted {
-            coder: "elias_fano".into(),
-            reason: "high bitstream truncated".into(),
-        });
-    }
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    let (high_bytes, low_bytes) = body.split_at(high_len);
-    // Every value has a bit of its own.
-    if n > high_len as u64 * 8 {
-        return Err(ProtiumError::Corrupted {
-            coder: "elias_fano".into(),
-            reason: format!("{high_len} bytes are too few for {n} values"),
-        });
+    let high_bytes = take_section("elias_fano", &mut src)?;
+    let low_bytes = src;
+    // Every value has a bit in the high bitstream.
+    if n > high_bytes.len().saturating_mul(8) {
+        return Err(corrupted(format!(
+            "{} bytes are too few for {n} values",
+            high_bytes.len()
+        )));
     }
 
     let mut high_rd = BitReader::new(high_bytes);
     let mut low_rd = BitReader::new(low_bytes);
 
-    let mut out = Vec::with_capacity(n as usize);
+    let mut out = Vec::with_capacity(n);
     let mut cur_high: u64 = 0;
     for _ in 0..n {
         loop {
@@ -261,7 +227,7 @@ mod tests {
     fn wrong_counts_are_errors() {
         let mut block = ef_encode(&[1, 5, 9]).unwrap();
         assert_eq!(ef_decode(&block).unwrap(), [1, 5, 9]);
-        block[6] = 1;
+        block[0] = 100;
         assert!(ef_decode(&block).is_err());
     }
 }
