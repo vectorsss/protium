@@ -21,17 +21,29 @@ pub(crate) fn map<T: Send, R: Send>(
     threads: usize,
     f: impl Fn(T) -> R + Sync,
 ) -> Vec<R> {
+    map_with(items, threads, || (), |(), item| f(item))
+}
+
+/// Like [`map`], but `f` also gets a state that `start` makes once for every thread.
+pub(crate) fn map_with<S, T: Send, R: Send>(
+    items: Vec<T>,
+    threads: usize,
+    start: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, T) -> R + Sync,
+) -> Vec<R> {
     let threads = threads.min(items.len());
     if threads <= 1 {
-        return items.into_iter().map(f).collect();
+        let mut state = start();
+        return items.into_iter().map(|item| f(&mut state, item)).collect();
     }
     let queue = Mutex::new(items.into_iter().enumerate());
     let work = || {
+        let mut state = start();
         let mut done = Vec::new();
         loop {
             let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
             match next {
-                Some((i, item)) => done.push((i, f(item))),
+                Some((i, item)) => done.push((i, f(&mut state, item))),
                 None => return done,
             }
         }

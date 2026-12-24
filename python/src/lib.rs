@@ -11,7 +11,7 @@
 //! Arrow / pandas interop (full recursive type set — nullable, nested, semantic):
 //! - `write_table(path, table_or_df, optimize=True, stripe_rows=None, ...) -> None`
 //! - `optimize_schema(table_or_df) -> str`
-//! - `read_table(path, columns=None, stripe_range=None, row_range=None) -> pyarrow.Table`
+//! - `read_table(path, columns=None, stripe_range=None, row_range=None, threads=1) -> pyarrow.Table`
 //!
 //! The Arrow path reuses Protium's `arrow` bridge (`LogicalColumn` <-> `ArrayRef`),
 //! moving arrays across the FFI boundary via the Arrow C Data Interface, so it
@@ -23,7 +23,7 @@ use std::io::BufReader;
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayData, ArrayRef, RecordBatch, RecordBatchOptions, make_array};
+use arrow::array::{Array, ArrayData, RecordBatch, RecordBatchOptions, make_array};
 use arrow::compute::concat;
 use arrow::datatypes::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
@@ -34,7 +34,7 @@ use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
 use protium::arrow::{
-    decode_dictionaries, from_arrow_array, schema_from_arrow, schema_to_arrow, to_arrow_array_as,
+    decode_dictionaries, from_arrow_array, read_batches, schema_from_arrow, schema_to_arrow,
 };
 use protium::optimizer::{Optimizer, reshape_to_schema_type};
 use protium::{
@@ -1026,6 +1026,8 @@ fn plan_stripes(batches: &[RecordBatch], stripe_rows: Option<usize>) -> Vec<(usi
 ///     ``(start, end)`` half-open range of rows, counted from the start of the file. Only
 ///     the pages with these rows are decoded, so a few rows take far less time than a
 ///     stripe. Not together with ``stripe_range``.
+/// threads : int, optional
+///     Use at most this many threads. The default is one.
 ///
 /// Returns
 /// -------
@@ -1033,42 +1035,38 @@ fn plan_stripes(batches: &[RecordBatch], stripe_rows: Option<usize>) -> Vec<(usi
 ///     A table with one chunk per stripe. Nullable, nested, and semantic
 ///     columns are reconstructed via Protium's Arrow bridge.
 #[pyfunction]
-#[pyo3(signature = (path, columns=None, stripe_range=None, row_range=None))]
+#[pyo3(signature = (path, columns=None, stripe_range=None, row_range=None, threads=1))]
 fn read_table(
     py: Python<'_>,
     path: &str,
     columns: Option<Vec<String>>,
     stripe_range: Option<(usize, usize)>,
     row_range: Option<(u64, u64)>,
+    threads: usize,
 ) -> PyResult<PyObject> {
-    let file = File::open(path).map_err(|e| PyValueError::new_err(format!("{e}")))?;
-    let reader = BufReader::new(file);
+    let open = || File::open(path).map(BufReader::new);
+    let reader = open().map_err(|e| PyValueError::new_err(format!("{e}")))?;
     let registry = CoderRegistry::with_builtins();
-    let mut protium_reader = ProtiumReader::new(reader, &registry).map_err(protium_err)?;
+    let protium_reader = ProtiumReader::new(reader, &registry).map_err(protium_err)?;
+    let full_schema = protium_reader.schema();
 
-    let full_schema = protium_reader.schema().clone();
-
-    // Resolve the projected column specs (preserving requested order).
-    let projected: Vec<ColumnSpec> = match &columns {
-        None => full_schema.columns.clone(),
-        Some(names) => {
-            let mut out = Vec::with_capacity(names.len());
-            for n in names {
-                let spec = full_schema
-                    .columns
-                    .iter()
-                    .find(|c| &c.name == n)
-                    .ok_or_else(|| {
-                        PyValueError::new_err(format!("column {n:?} not found in {path:?}"))
-                    })?;
-                out.push(spec.clone());
-            }
-            out
-        }
+    // The projected columns, in the requested order.
+    let projected: Vec<usize> = match &columns {
+        None => (0..full_schema.columns.len()).collect(),
+        Some(names) => names
+            .iter()
+            .map(|name| {
+                let position = full_schema.columns.iter().position(|c| &c.name == name);
+                position.ok_or_else(|| {
+                    PyValueError::new_err(format!("column {name:?} not found in {path:?}"))
+                })
+            })
+            .collect::<PyResult<_>>()?,
     };
 
     // Build the Arrow schema for the projected set.
-    let proj_schema = Schema::new(projected.clone());
+    let specs = projected.iter().map(|&i| full_schema.columns[i].clone());
+    let proj_schema = Schema::new(specs.collect());
     // Whether a column is stored as a dictionary is the optimizer's choice, so
     // callers should not see it in the types they get back.
     let arrow_schema = Arc::new(decode_dictionaries(&schema_to_arrow(&proj_schema), |_| {
@@ -1078,22 +1076,20 @@ fn read_table(
     let batch_rows = chosen_rows(&protium_reader.stripe_row_counts(), stripe_range, row_range)
         .map_err(PyValueError::new_err)?;
 
-    // Read the rows of each stripe as a RecordBatch over the projected columns only.
-    let mut batches: Vec<RecordBatch> = Vec::with_capacity(batch_rows.len());
-    for rows in batch_rows {
-        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(projected.len());
-        for (spec, field) in projected.iter().zip(arrow_schema.fields()) {
-            let col = protium_reader
-                .read_rows(&spec.name, rows.clone())
-                .map_err(protium_err)?;
-            let arr = to_arrow_array_as(col, &spec.logical_type, field.data_type())
-                .map_err(protium_err)?;
-            arrays.push(arr);
-        }
-        let batch = RecordBatch::try_new(arrow_schema.clone(), arrays)
-            .map_err(|e| PyValueError::new_err(format!("RecordBatch::try_new: {e}")))?;
-        batches.push(batch);
-    }
+    let metadata = protium_reader.metadata();
+    // Other Python threads can run while this one works.
+    let batches = py
+        .allow_threads(|| {
+            read_batches(
+                &metadata,
+                open,
+                &projected,
+                &batch_rows,
+                &arrow_schema,
+                threads,
+            )
+        })
+        .map_err(protium_err)?;
 
     // Assemble a pyarrow.Table from the batches (one chunk per stripe).
     let pa = py.import("pyarrow")?;

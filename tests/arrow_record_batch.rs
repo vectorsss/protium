@@ -20,7 +20,7 @@ use arrow::record_batch::RecordBatch;
 use protium::arrow::{from_arrow_array, schema_from_arrow, schema_to_arrow};
 use protium::core::coder::DataType as HDataType;
 use protium::{
-    CoderRegistry, ColumnData, ColumnSpec, LogicalColumn, LogicalType, ProtiumReader,
+    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, LogicalColumn, LogicalType, ProtiumReader,
     ProtiumWriter, Schema,
 };
 
@@ -754,4 +754,81 @@ fn nulls_are_an_error_where_the_type_has_none() {
             "{name}: {error}"
         );
     }
+}
+
+/// Every way to split the work gives the same batches.
+#[test]
+fn batches_read_on_several_threads() {
+    use protium::arrow::{decode_dictionaries, read_batches};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let schema = Schema::new(vec![
+        ColumnSpec::primitive("x", HDataType::I64, vec![CoderSpec::new("pcodec")]),
+        ColumnSpec::new(
+            "s",
+            LogicalType::Dictionary {
+                inner: Box::new(LogicalType::Utf8),
+            },
+            vec![
+                vec![CoderSpec::new("pcodec")],
+                vec![CoderSpec::new("zstd")],
+                vec![CoderSpec::new("pcodec")],
+            ],
+        ),
+    ]);
+    let registry = CoderRegistry::default();
+    let mut writer = ProtiumWriter::new(Cursor::new(Vec::new()), schema, &registry)
+        .unwrap()
+        .with_page_rows(100);
+    for stripe in 0..3 {
+        let rows = stripe * 1000..(stripe + 1) * 1000;
+        let texts = rows.clone().map(|x| format!("{}", x % 7));
+        let texts = LogicalColumn::dict_encode_utf8(texts).unwrap();
+        let numbers = LogicalColumn::Primitive(ColumnData::I64(rows.collect()));
+        writer.write_column("x", numbers).unwrap();
+        writer.write_column("s", texts).unwrap();
+        writer.finish_stripe().unwrap();
+    }
+    let file = writer.finish().unwrap().into_inner();
+    let reader = ProtiumReader::new(Cursor::new(&file), &registry).unwrap();
+    let metadata = reader.metadata();
+    assert_eq!(metadata.row_count(), 3000);
+
+    let all = schema_to_arrow(metadata.schema());
+    let all = Arc::new(decode_dictionaries(&all, |_| true));
+    let s_and_x = Arc::new(all.project(&[1, 0]).unwrap());
+    let rows = [0..1, 950..2100, 3000..3000, 2990..3000];
+    for threads in [0, 1, 3, 50] {
+        let opened = AtomicUsize::new(0);
+        let open = || {
+            opened.fetch_add(1, Ordering::Relaxed);
+            Ok(Cursor::new(&file))
+        };
+        let batches = read_batches(&metadata, open, &[1, 0], &rows, &s_and_x, threads).unwrap();
+        assert!(opened.into_inner() <= threads.max(1));
+        assert_eq!(batches.len(), rows.len());
+        for (batch, rows) in batches.iter().zip(&rows) {
+            let rows = rows.start as i64..rows.end as i64;
+            let texts = StringArray::from_iter_values(rows.clone().map(|x| format!("{}", x % 7)));
+            assert_eq!(batch.column(0).as_ref(), &texts as &dyn Array);
+            let numbers = Int64Array::from_iter_values(rows);
+            assert_eq!(batch.column(1).as_ref(), &numbers as &dyn Array);
+        }
+    }
+
+    // The number of rows and columns, or `None` for an error.
+    let read =
+        |columns: &[usize], rows: std::ops::Range<u64>, schema: &arrow::datatypes::Schema| {
+            let schema = Arc::new(schema.clone());
+            let open = || Ok(Cursor::new(&file));
+            let batches = read_batches(&metadata, open, columns, &[rows], &schema, 2).ok()?;
+            Some((batches[0].num_rows(), batches[0].num_columns()))
+        };
+    let none = arrow::datatypes::Schema::empty();
+    assert_eq!(read(&[], 5..9, &none), Some((4, 0)));
+    assert_eq!(read(&[1, 0], 5..9, &s_and_x), Some((4, 2)));
+    assert_eq!(read(&[], 0..3001, &none), None);
+    assert_eq!(read(&[1, 0], 0..3001, &s_and_x), None);
+    assert_eq!(read(&[2, 0], 0..1, &s_and_x), None);
+    assert_eq!(read(&[0], 0..1, &s_and_x), None);
 }

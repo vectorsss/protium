@@ -72,6 +72,11 @@ impl FileMetadata {
     pub fn schema(&self) -> &Schema {
         &self.0.schema
     }
+
+    /// Total number of rows in the file.
+    pub fn row_count(&self) -> u64 {
+        self.0.footer.row_counts.iter().sum()
+    }
 }
 
 impl fmt::Debug for FileMetadata {

@@ -142,7 +142,8 @@ window = pyprotium.read_table("big.protium", stripe_range=(2, 5))
 rows = pyprotium.read_table("big.protium", row_range=(1_000_000, 1_000_100))
 ```
 
-`read_table` returns a Table with one chunk per stripe.
+`read_table` returns a Table with one chunk per stripe. It uses one thread; pass `threads=8`
+to use up to eight.
 
 ## Scope & limitations
 

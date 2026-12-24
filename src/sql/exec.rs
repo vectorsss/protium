@@ -19,6 +19,8 @@
 
 use std::any::Any;
 use std::fmt;
+use std::fs::File;
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -32,9 +34,8 @@ use ::datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
 use arrow::datatypes::SchemaRef;
-use arrow::record_batch::RecordBatchOptions;
 
-use crate::core::error::ProtiumError;
+use crate::arrow::read_batches;
 use crate::core::file::FileMetadata;
 
 /// Custom [`ExecutionPlan`] that reads one Protium stripe per partition.
@@ -263,112 +264,36 @@ impl ExecutionPlan for ProtiumExec {
             return Ok(Box::pin(stream));
         }
 
-        // Clone state for the blocking closure.
-        let path = self.path.clone();
-        let projection = self.projection.clone();
-        let limit = self.limit;
-        let stripe_idx = partition;
-        // Row count for this stripe (used for zero-column projections).
-        let stripe_rows = self.stripe_row_counts.get(stripe_idx).copied().unwrap_or(0);
-        let metadata = self.metadata.clone();
+        let columns = match &self.projection {
+            None => (0..self.metadata.schema().columns.len()).collect(),
+            Some(projection) => projection.clone(),
+        };
+        // With a limit, only the first rows of a stripe are needed.
+        let (before, others) = self.stripe_row_counts.split_at(partition);
+        let start: u64 = before.iter().sum();
+        let count = others.first().copied().unwrap_or(0);
+        let rows = start..start + self.limit.map_or(count, |limit| count.min(limit as u64));
 
+        // The errors of `File` do not say which file it is.
+        let open = || {
+            File::open(&self.path)
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.path.display())))
+        };
         // Run the synchronous Protium I/O on a blocking thread to avoid
         // starving the async executor.
-        let batch = tokio::task::block_in_place(|| {
-            read_stripe_batch(
-                &path,
-                stripe_idx,
-                &projection,
+        let batches = tokio::task::block_in_place(|| {
+            read_batches(
+                &self.metadata,
+                open,
+                &columns,
+                &[rows],
                 &projected_schema,
-                limit,
-                stripe_rows,
-                metadata,
+                1,
             )
             .map_err(|e| ::datafusion::error::DataFusionError::External(Box::new(e)))
         })?;
 
-        let stream = MemoryStream::try_new(vec![batch], Arc::clone(&projected_schema), None)?;
+        let stream = MemoryStream::try_new(batches, Arc::clone(&projected_schema), None)?;
         Ok(Box::pin(stream))
     }
-}
-
-// ---------------------------------------------------------------------------
-// Synchronous read helpers
-// ---------------------------------------------------------------------------
-
-/// Read one stripe of a `.protium` file, applying optional column projection and
-/// row limit, and return an Arrow `RecordBatch`.
-///
-/// `metadata` was parsed by the `ProtiumTableProvider`, so only the bytes of the
-/// projected columns are read here.
-///
-/// When `projection` is `Some([])` (zero columns requested by DataFusion for
-/// e.g. `COUNT(*)`), builds a zero-column batch with `stripe_rows` rows using
-/// [`RecordBatchOptions`].
-fn read_stripe_batch(
-    path: &PathBuf,
-    stripe_idx: usize,
-    projection: &Option<Vec<usize>>,
-    projected_schema: &SchemaRef,
-    limit: Option<usize>,
-    stripe_rows: u64,
-    metadata: FileMetadata,
-) -> Result<arrow::record_batch::RecordBatch, ProtiumError> {
-    use crate::arrow::to_arrow_array_as;
-    use std::fs::File;
-
-    // Determine which Protium column indices to read.
-    let col_indices: Vec<usize> = match projection {
-        None => (0..metadata.schema().columns.len()).collect(),
-        Some(proj) => proj.clone(),
-    };
-
-    // Zero-column projection (e.g., COUNT(*)) — return a batch with explicit
-    // row count and no columns.
-    if col_indices.is_empty() {
-        let row_count = match limit {
-            Some(lim) => (stripe_rows as usize).min(lim),
-            None => stripe_rows as usize,
-        };
-        return arrow::record_batch::RecordBatch::try_new_with_options(
-            Arc::clone(projected_schema),
-            vec![],
-            &RecordBatchOptions::new().with_row_count(Some(row_count)),
-        )
-        .map_err(|e| ProtiumError::Format(format!("RecordBatch::try_new (zero-col): {e}")));
-    }
-
-    let file = File::open(path).map_err(|e| {
-        ProtiumError::Format(format!("ProtiumExec: cannot open {}: {e}", path.display()))
-    })?;
-    let mut reader = crate::ProtiumReader::from_metadata(file, metadata.clone())?;
-
-    let mut arrays: Vec<arrow::array::ArrayRef> = Vec::with_capacity(col_indices.len());
-
-    for (&col_idx, field) in col_indices.iter().zip(projected_schema.fields()) {
-        let spec = &metadata.schema().columns[col_idx];
-        let col = reader.read_column_at_stripe(&spec.name, stripe_idx)?;
-        let arr = to_arrow_array_as(col, &spec.logical_type, field.data_type()).map_err(|e| {
-            ProtiumError::Schema {
-                column: spec.name.clone(),
-                reason: format!("Arrow conversion: {e}"),
-            }
-        })?;
-
-        // Apply limit: slice the array if needed.
-        let arr = if let Some(lim) = limit {
-            if arr.len() > lim {
-                arr.slice(0, lim)
-            } else {
-                arr
-            }
-        } else {
-            arr
-        };
-
-        arrays.push(arr);
-    }
-
-    arrow::record_batch::RecordBatch::try_new(Arc::clone(projected_schema), arrays)
-        .map_err(|e| ProtiumError::Format(format!("RecordBatch::try_new: {e}")))
 }

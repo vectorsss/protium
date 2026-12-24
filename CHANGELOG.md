@@ -43,7 +43,7 @@ This will be 0.1.0, the first release.
   column with a warning, or are an error with `--strict-schema`. For CSV files it also
   keeps the texts that mean null.
 - An Arrow bridge that hands over numbers and texts without copying them, and SQL through a
-  DataFusion `TableProvider`.
+  DataFusion `TableProvider`. Record batches can be read on several threads.
 - The `protium` command: `convert`, `infer-schema`, `optimize-schema`, `compare`, `slice`,
   `verify`, `stats`, `catalog` and `sql`.
 - In the repository, but not published yet: Python bindings and a DuckDB extension.

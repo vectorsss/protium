@@ -4,6 +4,7 @@
 //!
 //! - [`crate::arrow::to_arrow_array`] — convert a [`crate::LogicalColumn`] to an Arrow `ArrayRef`
 //! - [`crate::arrow::from_arrow_array`] — convert an Arrow `ArrayRef` to a [`crate::LogicalColumn`]
+//! - [`crate::arrow::read_batches`] — read parts of a file as record batches, on several threads if wanted
 //! - [`crate::arrow::schema_to_arrow`] — convert a Protium [`crate::Schema`] to an `arrow::datatypes::Schema`
 //! - [`crate::arrow::schema_from_arrow`] — convert an `arrow::datatypes::Schema` to a Protium [`crate::Schema`]
 //!
@@ -59,9 +60,11 @@
 //! variants (`Nullable`, `List`, etc.).
 
 pub mod from_arrow;
+mod read;
 pub mod schema;
 pub mod to_arrow;
 
 pub use from_arrow::from_arrow_array;
+pub use read::read_batches;
 pub use schema::{decode_dictionaries, schema_from_arrow, schema_to_arrow};
 pub use to_arrow::{to_arrow_array, to_arrow_array_as};

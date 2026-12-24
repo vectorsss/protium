@@ -841,6 +841,17 @@ for s in 0..reader.stripe_count() {
 let some = reader.read_rows("ts", 1_000_000..1_000_100)?;
 ```
 
+Reading uses one thread. With the feature `arrow`, `protium::arrow::read_batches` reads
+record batches on as many threads as you say:
+
+```rust
+let metadata = reader.metadata();
+let schema = Arc::new(schema_to_arrow(metadata.schema()));
+let columns: Vec<usize> = (0..metadata.schema().columns.len()).collect();
+let rows = [0..100_000, 100_000..200_000]; // one batch each
+let batches = read_batches(&metadata, || File::open(path), &columns, &rows, &schema, 8)?;
+```
+
 **Column pruning**: `read_column` only touches the bytes for the requested
 logical column. The header and the last 64 KB are read on open, but the body
 bytes of unselected columns are never loaded. Verified by the test suite's

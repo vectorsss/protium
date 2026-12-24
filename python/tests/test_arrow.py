@@ -431,6 +431,23 @@ def test_stripe_range_out_of_bounds(tmp_path):
         pyprotium.read_table(path, stripe_range=(0, 99))
 
 
+def test_threads_do_not_change_what_is_read(tmp_path):
+    n = 30_000
+    tab = pa.table({
+        "x": pa.array(np.arange(n, dtype=np.int64)),
+        "s": pa.array([None if i % 7 == 0 else f"row {i % 50}" for i in range(n)]),
+        "l": pa.array([[i] * (i % 3) for i in range(n)]),
+    })
+    path = str(tmp_path / "threads.protium")
+    pyprotium.write_table(path, tab, stripe_rows=7_000)
+    expected = pyprotium.read_table(path)
+    assert expected.combine_chunks().equals(tab.combine_chunks())
+    for threads in [0, 2, 5, 100]:
+        assert pyprotium.read_table(path, threads=threads).equals(expected)
+    part = pyprotium.read_table(path, columns=["l", "x"], row_range=(6_999, 21_005), threads=3)
+    assert part.combine_chunks().equals(tab.select(["l", "x"]).slice(6_999, 14_006).combine_chunks())
+
+
 def test_row_range(tmp_path):
     n = 50_000
     tab = pa.table({
