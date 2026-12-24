@@ -56,6 +56,8 @@
 //! reader resolves to a `Schema` via a caller-provided closure.
 
 mod concat;
+#[cfg(test)]
+mod damage;
 mod footer;
 mod parts;
 mod reader;
@@ -123,6 +125,18 @@ fn file_header(flags: u8) -> [u8; HEADER_LEN] {
     h[VERSION_AT] = FORMAT_VERSION;
     h[FLAGS_AT] = flags;
     h
+}
+
+/// Compare the CRC32C of `bytes` with the `stored` one. If it differs, it is the error.
+fn check_crc32c(bytes: &[u8], stored: u32) -> std::result::Result<(), u32> {
+    #[cfg(test)]
+    if damage::ignores_checksums() {
+        return Ok(());
+    }
+    match crc32c::crc32c(bytes) {
+        actual if actual == stored => Ok(()),
+        actual => Err(actual),
+    }
 }
 
 /// zstd level for the schema and the metadata blocks. They are small, and higher levels

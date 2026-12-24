@@ -166,33 +166,32 @@ fn missing_hash_surfaces_with_greppable_prefix() {
 }
 
 #[test]
-fn corrupted_catalog_file_surfaces_with_greppable_prefix() {
+fn changed_catalog_files_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = Catalog::open(dir.path()).unwrap();
     let schema = simple_schema();
-
-    // Register the schema, then corrupt its catalog file with non-JSON bytes.
     let hash = catalog.add_schema(&schema).unwrap();
     let path = catalog.path_for(&hash);
-    fs::write(&path, b"this is not JSON").unwrap();
 
     let mut buf = Cursor::new(Vec::<u8>::new());
     let mut w = ProtiumWriter::with_catalog_ref(&mut buf, schema, hash, &registry()).unwrap();
     w.write_column("x", LogicalColumn::Primitive(ColumnData::I64(vec![1])))
         .unwrap();
     w.finish().unwrap();
-
     buf.set_position(0);
-    let err = ProtiumReader::new_with_resolver(&mut buf, &registry(), catalog.resolver())
-        .expect_err("must fail with deserialize error");
-    match err {
-        ProtiumError::Format(msg) => {
-            assert!(
-                msg.contains("catalog schema at hash") && msg.contains("failed to deserialize"),
-                "expected greppable prefix, got: {msg}"
-            );
-        }
-        other => panic!("expected ProtiumError::Format, got: {other:?}"),
+
+    // Not JSON, and a schema that would read the file in another way.
+    let other = fs::read_to_string(&path).unwrap().replace("i64", "u64");
+    for changed in ["this is not JSON", &other] {
+        fs::write(&path, changed).unwrap();
+        let err = ProtiumReader::new_with_resolver(&mut buf, &registry(), catalog.resolver())
+            .expect_err("the schema is not the one of the file");
+        buf.set_position(0);
+        let expected = |msg: &str| msg.contains("catalog inconsistency");
+        assert!(
+            matches!(&err, ProtiumError::Format(msg) if expected(msg)),
+            "{err}"
+        );
     }
 }
 

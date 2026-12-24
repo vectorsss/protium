@@ -34,7 +34,8 @@ use super::values::{
     ValueType, read_array, read_bytes, read_sorted, read_value, write_bytes, write_sorted,
     write_value,
 };
-use super::{HEADER_LEN, METADATA_ZSTD_LEVEL};
+use super::{HEADER_LEN, METADATA_ZSTD_LEVEL, check_crc32c};
+use crate::coders::zstd_coder::decompress_frame;
 use crate::core::error::{ProtiumError, Result};
 use crate::core::footer_stats::{ContainmentFilter, PhysicalColumnStats};
 use crate::core::registry::CoderSpec;
@@ -165,17 +166,13 @@ impl LeafLocation {
 
     /// Compare the checksum with that of `bytes`.
     pub(super) fn check(&self, bytes: &[u8], what: &str) -> Result<()> {
-        let actual = crc32c::crc32c(bytes);
-        if actual != self.crc32c {
-            return Err(ProtiumError::Corrupted {
-                coder: what.into(),
-                reason: format!(
-                    "CRC32C mismatch: stored {:#x}, computed {actual:#x}",
-                    self.crc32c
-                ),
-            });
-        }
-        Ok(())
+        check_crc32c(bytes, self.crc32c).map_err(|actual| ProtiumError::Corrupted {
+            coder: what.into(),
+            reason: format!(
+                "CRC32C mismatch: stored {:#x}, computed {actual:#x}",
+                self.crc32c
+            ),
+        })
     }
 }
 
@@ -798,18 +795,16 @@ impl Block {
                 &buffer
             }
         };
-        let actual = crc32c::crc32c(stored);
-        if actual != self.crc32c {
-            return Err(corrupted(format!(
+        check_crc32c(stored, self.crc32c).map_err(|actual| {
+            corrupted(format!(
                 "metadata CRC32C mismatch: stored {:#x}, computed {actual:#x}",
                 self.crc32c
-            )));
-        }
+            ))
+        })?;
         if self.length == self.raw_length {
             return Ok(stored.to_vec());
         }
-        let raw = zstd::decode_all(stored)
-            .map_err(|e| corrupted(format!("zstd decompress metadata: {e}")))?;
+        let raw = decompress_frame(stored)?;
         if raw.len() as u64 != self.raw_length {
             return Err(corrupted("metadata has the wrong length"));
         }
@@ -850,6 +845,8 @@ impl<T> ColumnBlocks<T> {
             Some(content) => content,
             None => {
                 let raw = block.block.read(inner, tail)?;
+                #[cfg(test)]
+                let raw = super::damage::of_metadata(raw);
                 let mut src = &raw[..];
                 let columns = block.first_column..block.first_column + block.columns;
                 let content: Option<Vec<T>> =
@@ -972,7 +969,7 @@ impl Footer {
             let first_column = blocks
                 .blocks
                 .last()
-                .map_or(0, |b| b.first_column + b.columns);
+                .map_or(0, |b| b.first_column.saturating_add(b.columns));
             blocks.blocks.push(ColumnBlock {
                 first_column,
                 columns,
@@ -1094,6 +1091,8 @@ impl Footer {
             return Ok(vec![Vec::new(); self.stripes()]);
         };
         let raw = block.read(inner, &self.tail)?;
+        #[cfg(test)]
+        let raw = super::damage::of_metadata(raw);
         let mut src = &raw[..];
         let inside = |g: &GroupLocation| self.inside(&g.row_numbers);
         read_groups(&mut src, self.stripes())

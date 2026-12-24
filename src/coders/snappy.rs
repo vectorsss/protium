@@ -6,6 +6,9 @@ use crate::core::error::{ProtiumError, Result};
 /// compressor — Parquet's historical default and what ClickBench ships.
 pub struct Snappy;
 
+/// No compressed byte stands for more than this many: a copy of 64 bytes has 3 bytes.
+const MAX_RATIO: usize = 22;
+
 impl Coder for Snappy {
     fn id(&self) -> &'static str {
         "snappy"
@@ -46,13 +49,17 @@ impl BlockCoder for Snappy {
                 expected: DataType::Bytes,
             });
         };
-        let out =
-            snap::raw::Decoder::new()
-                .decompress_vec(src)
-                .map_err(|e| ProtiumError::Corrupted {
-                    coder: self.id().into(),
-                    reason: e.to_string(),
-                })?;
+        let corrupted = |reason: String| ProtiumError::Corrupted {
+            coder: self.id().into(),
+            reason,
+        };
+        let size = snap::raw::decompress_len(src).map_err(|e| corrupted(e.to_string()))?;
+        if size > src.len().saturating_mul(MAX_RATIO) {
+            return Err(corrupted("the uncompressed size is too large".into()));
+        }
+        let out = snap::raw::Decoder::new()
+            .decompress_vec(src)
+            .map_err(|e| corrupted(e.to_string()))?;
         Ok(ColumnData::Bytes(out))
     }
 }

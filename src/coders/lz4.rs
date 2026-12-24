@@ -8,6 +8,9 @@ use crate::core::error::{ProtiumError, Result};
 /// to find repeated substrings.
 pub struct Lz4;
 
+/// No compressed byte stands for more than this many.
+const MAX_RATIO: usize = 255;
+
 impl Coder for Lz4 {
     fn id(&self) -> &'static str {
         "lz4"
@@ -42,11 +45,19 @@ impl BlockCoder for Lz4 {
                 expected: DataType::Bytes,
             });
         };
-        let out =
-            lz4_flex::decompress_size_prepended(src).map_err(|e| ProtiumError::Corrupted {
-                coder: self.id().into(),
-                reason: e.to_string(),
-            })?;
+        let corrupted = |reason: String| ProtiumError::Corrupted {
+            coder: self.id().into(),
+            reason,
+        };
+        let (size, block) =
+            lz4_flex::block::uncompressed_size(src).map_err(|e| corrupted(e.to_string()))?;
+        if size > block.len().saturating_mul(MAX_RATIO) {
+            return Err(corrupted("the uncompressed size is too large".into()));
+        }
+        let out = lz4_flex::decompress(block, size).map_err(|e| corrupted(e.to_string()))?;
+        if out.len() != size {
+            return Err(corrupted("the uncompressed size is wrong".into()));
+        }
         Ok(ColumnData::Bytes(out))
     }
 }

@@ -1,39 +1,13 @@
 //! Damaged data gives errors, or other values where nothing can tell. It never panics and
 //! never asks for much more memory than the data can need.
 
+mod random;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use protium::{CoderRegistry, CoderSpec, ColumnData, DataType, EncodedPages, StageCoder, f16};
-
-/// A small random number generator, so that every run tests the same.
-struct Random(u64);
-
-impl Random {
-    /// A number below `end`.
-    fn below(&mut self, end: usize) -> usize {
-        self.0 = self
-            .0
-            .wrapping_mul(0x5851_F42D_4C95_7F2D)
-            .wrapping_add(0x1405_7B7E_F767_814F);
-        ((self.0 >> 33) as usize) % end.max(1)
-    }
-
-    /// Change `bytes` in one of the ways in which data gets damaged.
-    fn damage(&mut self, bytes: &mut Vec<u8>) {
-        let len = bytes.len();
-        let at = self.below(len);
-        match self.below(8) {
-            0..=2 if len > 0 => bytes[at] ^= 1 << self.below(8),
-            3 if len > 0 => bytes[at] = [0, 0x7f, 0x80, 0xff][self.below(4)],
-            4 => bytes.truncate(at),
-            5 => bytes.extend((0..1 + self.below(12)).map(|i| (at * i) as u8)),
-            6 if len > 0 => {
-                bytes.remove(at);
-            }
-            // Often the first bytes have the lengths.
-            _ if len > 0 => bytes[at % 12 % len] = self.below(256) as u8,
-            _ => bytes.push(at as u8),
-        }
-    }
-}
+use random::Random;
 
 /// Values that suit at least some of the coders, of type `t`.
 fn samples(t: DataType) -> Vec<ColumnData> {
@@ -108,17 +82,45 @@ fn encode(coder: &StageCoder, data: &ColumnData) -> Option<ColumnData> {
     }
 }
 
-/// The most values that a few hundred damaged bytes can stand for.
-const MOST_VALUES: usize = 1 << 25;
+/// The largest piece of memory that anything asked for.
+static LARGEST: AtomicUsize = AtomicUsize::new(0);
+
+struct Watched;
+
+// SAFETY: all the work is left to the allocator of the system.
+unsafe impl GlobalAlloc for Watched {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        LARGEST.fetch_max(layout.size(), Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        LARGEST.fetch_max(layout.size(), Ordering::Relaxed);
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, old: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        LARGEST.fetch_max(size, Ordering::Relaxed);
+        unsafe { System.realloc(old, layout, size) }
+    }
+    unsafe fn dealloc(&self, old: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(old, layout) }
+    }
+}
+
+#[global_allocator]
+static WATCHED: Watched = Watched;
+
+/// A few hundred damaged bytes can stand for a run of 2^24 values, but not for more.
+fn check_memory(id: &str) {
+    let largest = LARGEST.swap(0, Ordering::Relaxed);
+    assert!(largest <= 1 << 28, "{id} asked for {largest} bytes");
+}
 
 fn decode(coder: &StageCoder, data: &ColumnData) {
-    let decoded = match coder {
+    let _ = match coder {
         StageCoder::NonBlock(coder) => coder.decode(data),
         StageCoder::Block(coder) => coder.decode_block(data),
     };
-    if let Ok(decoded) = decoded {
-        assert!(decoded.len() <= MOST_VALUES, "{} values", decoded.len());
-    }
+    check_memory(coder.id());
 }
 
 #[test]
@@ -190,9 +192,8 @@ fn damaged_pages() {
                     if shared.is_empty() {
                         continue;
                     }
-                    for page in coder.decode_pages(&shared, &pages).into_iter().flatten() {
-                        assert!(page.len() <= MOST_VALUES, "{id}: {} values", page.len());
-                    }
+                    let _ = coder.decode_pages(&shared, &pages);
+                    check_memory(id);
                 }
             }
         }

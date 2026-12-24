@@ -17,8 +17,9 @@ use super::writer::resolve_and_validate_pipelines;
 use super::{
     CATALOG_SCHEMA_SLOT_LEN, FLAG_COLUMN_GROUPS, FLAG_EXTERNAL_SCHEMA, FLAGS_AT,
     FLAGS_INCOMPAT_MASK, HEADER_LEN, KNOWN_INCOMPAT_FLAGS, MAGIC, MAX_FORMAT_VERSION,
-    SchemaResolver, TRAILER_LEN, VERSION_AT, file_header, in_column,
+    SchemaResolver, TRAILER_LEN, VERSION_AT, check_crc32c, file_header, in_column,
 };
+use crate::coders::zstd_coder::decompress_frame;
 use crate::core::coder::{ColumnData, DataType, MAX_RUN};
 use crate::core::error::{ProtiumError, Result};
 use crate::core::footer_stats::{ContainmentFilter, PhysicalColumnStats};
@@ -181,9 +182,12 @@ impl<R: Read + Seek> ProtiumReader<R> {
         }
         let external_schema = flags & FLAG_EXTERNAL_SCHEMA != 0;
 
+        let file_len = inner.seek(SeekFrom::End(0))?;
+        inner.seek(SeekFrom::Start(HEADER_LEN as u64))?;
+
         // The checksum of an embedded schema is in the footer. Until that is read,
         // keep an error in the schema, which the checksum explains better.
-        let (schema, schema_crc32c) = if external_schema {
+        let (schema, schema_bytes) = if external_schema {
             // Catalog mode: a 36-byte schema slot (32-byte BLAKE3 + 4-byte
             // CRC32C of the hash), resolved out-of-band via the resolver.
             let resolver = resolver.ok_or_else(|| {
@@ -201,29 +205,28 @@ impl<R: Read + Seek> ProtiumReader<R> {
                     .try_into()
                     .map_err(|_| ProtiumError::Format("catalog schema-slot read failed".into()))?,
             );
-            let actual_crc = crc32c::crc32c(&hash_bytes);
-            if actual_crc != stored_crc {
-                return Err(ProtiumError::Format(format!(
-                    "catalog schema-slot CRC mismatch: stored {stored_crc:#x}, computed {actual_crc:#x}"
-                )));
-            }
+            check_crc32c(&hash_bytes, stored_crc).map_err(|actual| {
+                ProtiumError::Format(format!(
+                    "catalog schema-slot CRC mismatch: stored {stored_crc:#x}, computed {actual:#x}"
+                ))
+            })?;
             let hash = blake3::Hash::from_bytes(hash_bytes);
             (Ok(resolver(&hash)?), None)
         } else {
             // Self-contained mode: schema_len (u32 LE) + zstd-compressed schema.
             let mut len_buf = [0u8; 4];
             inner.read_exact(&mut len_buf)?;
-            let schema_len = u32::from_le_bytes(len_buf) as usize;
-            let mut schema_bytes = vec![0u8; schema_len];
-            inner.read_exact(&mut schema_bytes)?;
-            let schema = zstd::decode_all(&schema_bytes[..])
-                .map_err(|e| ProtiumError::Format(format!("zstd decompress schema: {e}")))
-                .and_then(|json| Schema::from_json(&json));
-            (schema, Some(crc32c::crc32c(&schema_bytes)))
+            let schema_len = u64::from(u32::from_le_bytes(len_buf));
+            let start = inner.stream_position()?;
+            if schema_len > file_len.saturating_sub(start) {
+                return Err(ProtiumError::Format("file truncated: no schema".into()));
+            }
+            let schema_bytes = read_range(&mut inner, start, start + schema_len)?;
+            let schema = decompress_frame(&schema_bytes).and_then(|json| Schema::from_json(&json));
+            (schema, Some(schema_bytes))
         };
         let body_start = inner.stream_position()?;
 
-        let file_len = inner.seek(SeekFrom::End(0))?;
         if file_len < body_start + TRAILER_LEN {
             return Err(ProtiumError::Format("file truncated: no footer".into()));
         }
@@ -256,25 +259,16 @@ impl<R: Read + Seek> ProtiumReader<R> {
         }
         let footer_len = footer_len as usize;
         let footer = &tail.bytes[tail.bytes.len() - footer_len..];
-        let actual = crc32c::crc32c(footer);
-        if actual != stored_crc {
-            return Err(ProtiumError::Corrupted {
-                coder: "<footer>".into(),
-                reason: format!(
-                    "footer CRC32C mismatch: expected {stored_crc:#x}, got {actual:#x}"
-                ),
-            });
-        }
-        if let Some(actual) = schema_crc32c {
+        check_crc32c(footer, stored_crc).map_err(|actual| ProtiumError::Corrupted {
+            coder: "<footer>".into(),
+            reason: format!("footer CRC32C mismatch: expected {stored_crc:#x}, got {actual:#x}"),
+        })?;
+        if let Some(bytes) = schema_bytes {
             let stored = Footer::schema_checksum(footer)?;
-            if stored != actual {
-                return Err(ProtiumError::Corrupted {
-                    coder: "<schema>".into(),
-                    reason: format!(
-                        "schema CRC32C mismatch: stored {stored:#x}, computed {actual:#x}"
-                    ),
-                });
-            }
+            check_crc32c(&bytes, stored).map_err(|actual| ProtiumError::Corrupted {
+                coder: "<schema>".into(),
+                reason: format!("schema CRC32C mismatch: stored {stored:#x}, computed {actual:#x}"),
+            })?;
         }
         let schema = schema?;
         let pipelines = schema.resolve_all(registry)?;

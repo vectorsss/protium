@@ -21,7 +21,7 @@ mod pcodec;
 mod rle;
 mod snappy;
 mod uuid;
-mod zstd_coder;
+pub(crate) mod zstd_coder;
 
 pub use bitpack::{BitpackAuto, BitpackFixed};
 pub use datetime_text::DatetimeText;

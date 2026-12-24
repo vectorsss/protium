@@ -87,6 +87,11 @@ fn decompress<'a>(context: &mut DCtx<'a>, frame: &[u8], prefix: &'a [u8]) -> Res
     Ok(out)
 }
 
+/// The content of one frame that stands alone.
+pub(crate) fn decompress_frame(frame: &[u8]) -> Result<Vec<u8>> {
+    decompress(&mut DCtx::create(), frame, &[])
+}
+
 impl Zstd {
     fn compressor(&self) -> Result<CCtx<'_>> {
         let mut context = CCtx::create();
@@ -119,8 +124,7 @@ impl BlockCoder for Zstd {
 
     fn decode_block(&self, input: &ColumnData) -> Result<ColumnData> {
         let frame = input.as_bytes(self.id())?;
-        let bytes = decompress(&mut DCtx::create(), frame, &[])?;
-        Ok(ColumnData::Bytes(bytes))
+        decompress_frame(frame).map(ColumnData::Bytes)
     }
 
     fn encode_pages(&self, pages: &[ColumnData]) -> Result<EncodedPages> {

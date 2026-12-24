@@ -117,8 +117,8 @@ impl Catalog {
         Ok(hash)
     }
 
-    /// Look up a registered schema by hash. Surfaces missing-file as
-    /// `ProtiumError::Format("schema hash <hex> not found by resolver")`.
+    /// Look up a registered schema by hash. An error if there is none, or if the file
+    /// was changed so that it does not have this hash any more.
     pub fn lookup_by_hash(&self, hash: &blake3::Hash) -> Result<Schema> {
         let path = self.path_for(hash);
         let bytes = fs::read(&path).map_err(|_e| {
@@ -127,6 +127,7 @@ impl Catalog {
                 hash.to_hex()
             ))
         })?;
+        check_hash(hash, &bytes, &path)?;
         Schema::from_json(&bytes).map_err(|e| {
             ProtiumError::Format(format!(
                 "catalog schema at hash {} failed to deserialize: {e}",
@@ -172,21 +173,7 @@ impl Catalog {
                 Ok(b) => b,
                 Err(_) => continue,
             };
-            let canonical = canonicalize_json(&bytes).map_err(|e| {
-                ProtiumError::Format(format!(
-                    "catalog inconsistency: file {} is not valid JSON: {e}",
-                    path.display(),
-                ))
-            })?;
-            let computed = blake3::hash(&canonical);
-            if computed != hash {
-                return Err(ProtiumError::Format(format!(
-                    "catalog inconsistency: filename hash {} does not match content hash {} (file: {})",
-                    hash.to_hex(),
-                    computed.to_hex(),
-                    path.display(),
-                )));
-            }
+            check_hash(&hash, &bytes, &path)?;
         }
         Ok(())
     }
@@ -195,22 +182,8 @@ impl Catalog {
     /// Captures a clone of this catalog's directory path; safe to use across
     /// multiple reader opens.
     pub fn resolver(&self) -> impl Fn(&blake3::Hash) -> Result<Schema> + use<> {
-        let dir = self.dir.clone();
-        move |hash: &blake3::Hash| {
-            let path = dir.join(format!("{}.json", hash.to_hex()));
-            let bytes = fs::read(&path).map_err(|_e| {
-                ProtiumError::Format(format!(
-                    "schema hash {} not found by resolver",
-                    hash.to_hex()
-                ))
-            })?;
-            Schema::from_json(&bytes).map_err(|e| {
-                ProtiumError::Format(format!(
-                    "catalog schema at hash {} failed to deserialize: {e}",
-                    hash.to_hex()
-                ))
-            })
-        }
+        let catalog = self.clone();
+        move |hash: &blake3::Hash| catalog.lookup_by_hash(hash)
     }
 
     /// Convenience: add `schema` (if not already present) and open a
@@ -231,6 +204,26 @@ impl Catalog {
         let hash = self.add_schema(&schema)?;
         ProtiumWriter::with_catalog_ref(file, schema, hash, registry)
     }
+}
+
+/// Compare the hash of the JSON in the file at `path` with the one in its name.
+fn check_hash(hash: &blake3::Hash, json: &[u8], path: &Path) -> Result<()> {
+    let canonical = canonicalize_json(json).map_err(|e| {
+        ProtiumError::Format(format!(
+            "catalog inconsistency: file {} is not valid JSON: {e}",
+            path.display(),
+        ))
+    })?;
+    let computed = blake3::hash(&canonical);
+    if computed != *hash {
+        return Err(ProtiumError::Format(format!(
+            "catalog inconsistency: filename hash {} does not match content hash {} (file: {})",
+            hash.to_hex(),
+            computed.to_hex(),
+            path.display(),
+        )));
+    }
+    Ok(())
 }
 
 fn hex_decode_32(s: &str, out: &mut [u8; 32]) -> std::result::Result<(), ()> {
