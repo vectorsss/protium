@@ -1,0 +1,140 @@
+//! `.protium` file format — writer and reader.
+//!
+//! # Header, version and flags
+//!
+//! Every file begins with a 9-byte header: a stable 7-byte magic `b"PROTIUM"`,
+//! a 1-byte format generation (`version`), and a 1-byte `flags`. Matching the
+//! magic first lets a reader recognise the file type and report an unsupported
+//! generation rather than mistaking it for a foreign file.
+//!
+//! - `version` (byte 7) is bumped only on a core layout change an older reader
+//!   cannot parse; a reader rejects a generation newer than it supports.
+//! - `flags` (byte 8) is split into two nibbles. The **low nibble** holds
+//!   *incompatible* features: an unknown set bit there means the reader cannot
+//!   safely parse the file and must reject it. The **high nibble** holds
+//!   *compatible* features an older reader can safely ignore. This is the
+//!   forward-compatibility contract — it must stay fixed once shipped.
+//!
+//! Two storage modes are selected by a flag bit, not by separate versions:
+//!
+//! - **Self-contained** (`flags = 0x00`) — the schema JSON is embedded in the
+//!   header. Emitted by [`ProtiumWriter::new`].
+//! - **Catalog / external-schema** (`flags` bit 0 set → `0x01`) — the header
+//!   carries a 36-byte hash reference (32-byte BLAKE3 + 4-byte CRC32C) instead
+//!   of an embedded schema; the reader resolves the hash via a caller-provided
+//!   closure. Emitted by [`ProtiumWriter::with_catalog_ref`].
+//!
+//! Bit 1 of the flags (`0x02`) says that some stripes store columns that repeat
+//! together as a table of their distinct rows and a row number per row. See
+//! [`Schema::with_column_groups`].
+//!
+//! In both modes the schema header (when present) and the footer JSON are
+//! zstd-compressed, every physical column and the footer carry a CRC32C, and
+//! readers reject any file whose CRC fails — errors include the column/stripe
+//! context so a caller can isolate the bad byte range.
+//!
+//! # Self-contained binary layout
+//!
+//! ```text
+//! [0..7]          magic = b"PROTIUM"
+//! [7]             version: u8
+//! [8]             flags: u8  (0x00 = self-contained, 0x02 = with column groups)
+//! [9..13]         schema_len: u32 LE        (length of the COMPRESSED schema bytes)
+//! [13..13+S]      zstd-compressed schema JSON
+//! [body_start..]  stripes laid out in order; each stripe is a contiguous run
+//!                 of its logical columns' physical-column encoded bytes.
+//! [..tail-21]     footer bytes (zstd-compressed); they hold the CRC32C of the
+//!                 compressed schema bytes
+//! [tail-21..-13]  footer_len: u64 LE  (= compressed byte length)
+//! [tail-13..-9]   footer_crc32c: u32 LE  (CRC32C over the on-disk compressed bytes;
+//!                 corruption is caught before decompression)
+//! [tail-9..]      the 9-byte header, echoed as a completeness sentinel
+//! ```
+//!
+//! # Catalog binary layout
+//!
+//! Same as self-contained except `flags` has bit 0 set and the `[9..13+S]`
+//! region (`schema_len` + embedded schema JSON) is replaced by a fixed 36-byte
+//! schema slot — 32-byte BLAKE3 hash + 4-byte CRC32C of the hash — which the
+//! reader resolves to a `Schema` via a caller-provided closure.
+
+mod concat;
+mod footer;
+mod reader;
+mod writer;
+
+use super::error::Result;
+use super::schema::Schema;
+
+pub use super::footer_stats::{
+    bloom_might_contain, filter_might_contain_mmv, min_max_value_to_hash_bytes,
+};
+pub use reader::{FileMetadata, ProtiumReader};
+pub use writer::ProtiumWriter;
+
+/// Stable file-type magic — the first 7 bytes of every `.protium` file, identical
+/// across all format generations. A reader matches this first, so an unknown
+/// generation surfaces as "unsupported version" rather than a foreign magic.
+pub const MAGIC: &[u8; 7] = b"PROTIUM";
+
+/// Where the version and the flags are in the header, and how long it is.
+const VERSION_AT: usize = MAGIC.len();
+const FLAGS_AT: usize = VERSION_AT + 1;
+const HEADER_LEN: usize = FLAGS_AT + 1;
+
+/// The end of the file: `footer_len` (8) + `footer_crc32c` (4) + the header again.
+const TRAILER_LEN: u64 = 8 + 4 + HEADER_LEN as u64;
+
+/// On-disk format generation, written after the magic in the header. Bumped
+/// only when the core layout changes such that an older reader cannot parse it.
+pub const FORMAT_VERSION: u8 = 1;
+
+/// Highest format generation this build can read.
+const MAX_FORMAT_VERSION: u8 = 1;
+
+/// Header flags byte. The layout splits into two halves so a reader
+/// knows how to treat a flag it does not recognise:
+/// - **low nibble = incompatible features**: if an unknown bit here is set, the
+///   reader cannot safely parse the file and must reject it.
+/// - **high nibble = compatible features**: an unknown bit here is additive and
+///   safe to ignore (an older reader still reads the data correctly).
+const FLAGS_INCOMPAT_MASK: u8 = 0b0000_1111;
+
+/// Incompatible flag: the schema is stored externally (catalog mode) — the
+/// header carries a hash slot instead of an embedded schema.
+const FLAG_EXTERNAL_SCHEMA: u8 = 0b0000_0001;
+
+/// Incompatible flag: some stripes have column groups.
+const FLAG_COLUMN_GROUPS: u8 = 0b0000_0010;
+
+/// Incompatible flags this build understands. A set incompatible bit outside
+/// this set means the file uses a feature we cannot read.
+const KNOWN_INCOMPAT_FLAGS: u8 = FLAG_EXTERNAL_SCHEMA | FLAG_COLUMN_GROUPS;
+
+/// Build the file header: magic + version (1) + flags (1).
+fn file_header(flags: u8) -> [u8; HEADER_LEN] {
+    let mut h = [0u8; HEADER_LEN];
+    h[..VERSION_AT].copy_from_slice(MAGIC);
+    h[VERSION_AT] = FORMAT_VERSION;
+    h[FLAGS_AT] = flags;
+    h
+}
+
+/// zstd compression level for the schema header bytes and the footer
+/// JSON bytes. Level 3 is zstd's default — payloads are small and
+/// entropy is high (lots of repeated tag names), so the marginal gain at
+/// higher levels is tiny while encoding time grows. Frozen alongside the magic.
+const SCHEMA_ZSTD_LEVEL: i32 = 3;
+
+/// zstd compression level for the footer JSON bytes.
+/// Same rationale as `SCHEMA_ZSTD_LEVEL`: small payload, high key repetition.
+const FOOTER_ZSTD_LEVEL: i32 = 3;
+
+/// Total size of the catalog-mode schema slot on disk: 32 bytes raw
+/// BLAKE3 hash plus 4 bytes CRC32C of the hash bytes (LE).
+pub const CATALOG_SCHEMA_SLOT_LEN: usize = 36;
+
+/// Trait-object form of the catalog schema resolver — used internally by
+/// `ProtiumReader::new_inner` to avoid type-complexity lints on
+/// `Option<&dyn Fn(...)>`.
+type SchemaResolver<'a> = &'a dyn Fn(&blake3::Hash) -> Result<Schema>;
