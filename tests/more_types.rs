@@ -235,7 +235,7 @@ fn arrow_keeps_the_types_and_values() {
     for (((name, lt, column), field), spec) in
         rows.iter().zip(arrow_schema.fields()).zip(&again.columns)
     {
-        let array = to_arrow_array(column, lt).unwrap();
+        let array = to_arrow_array(column.clone(), lt).unwrap();
         assert_eq!(array.data_type(), field.data_type(), "{name}");
         assert_eq!(
             without_encodings(&spec.logical_type),

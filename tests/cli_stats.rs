@@ -65,13 +65,7 @@ fn write_3col_protium(dir: &TempDir) -> PathBuf {
     .unwrap();
     w.write_column(
         "name",
-        LogicalColumn::Utf8(vec![
-            "a".into(),
-            "b".into(),
-            "c".into(),
-            "d".into(),
-            "e".into(),
-        ]),
+        LogicalColumn::utf8(["a", "b", "c", "d", "e"]).unwrap(),
     )
     .unwrap();
     w.write_column(

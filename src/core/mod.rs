@@ -27,6 +27,8 @@ pub(crate) mod rows;
 /// [`Schema`], [`LogicalType`], [`LogicalColumn`] and physical-field decomposition.
 pub mod schema;
 pub(crate) mod sections;
+/// [`SliceColumn`]: the values of a text or binary column.
+pub(crate) mod slices;
 mod uuid;
 pub(crate) mod varint;
 
@@ -53,4 +55,5 @@ pub use schema::{
     CURRENT_SCHEMA_VERSION, ColumnSpec, DateUnit, FieldSpec, LogicalColumn, LogicalType,
     MAX_NESTED_DEPTH, PhysicalField, Schema, TimeUnit,
 };
+pub use slices::{BytesColumn, Iter as SliceIter, Slice, SliceColumn, StringColumn};
 pub use uuid::{format_uuid, parse_uuid};

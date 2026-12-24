@@ -7,7 +7,10 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 
-use crate::{ColumnData, LogicalColumn, ProtiumError, Result, Schema};
+use crate::{
+    BytesColumn, ColumnData, LogicalColumn, ProtiumError, Result, Schema, Slice, SliceColumn,
+    StringColumn,
+};
 
 use super::known::{Known, KnownValues};
 use super::source::Source;
@@ -609,8 +612,8 @@ enum Data {
     I64(Vec<i64>),
     U64(Vec<u64>),
     F64(Vec<f64>),
-    Text(Vec<String>),
-    Bytes(Vec<Vec<u8>>),
+    Text(StringColumn),
+    Bytes(BytesColumn),
     Known(KnownValues),
     Struct {
         rows: usize,
@@ -641,9 +644,9 @@ impl Column {
                 PlanKind::I64 => Data::I64(Vec::new()),
                 PlanKind::U64 => Data::U64(Vec::new()),
                 PlanKind::Real => Data::F64(Vec::new()),
-                PlanKind::Text(_) => Data::Text(Vec::new()),
+                PlanKind::Text(_) => Data::Text(StringColumn::new()),
                 PlanKind::Content | PlanKind::Octets | PlanKind::Bits | PlanKind::Any => {
-                    Data::Bytes(Vec::new())
+                    Data::Bytes(BytesColumn::new())
                 }
                 PlanKind::Known(known, _) => Data::Known(KnownValues::new(*known)),
                 PlanKind::Struct(fields) => Data::Struct {
@@ -883,13 +886,13 @@ impl Context {
             (PlanKind::I64, Data::I64(out)) => out.push(integer(value.primitive()?)?),
             (PlanKind::U64, Data::U64(out)) => out.push(integer(value.primitive()?)?),
             (PlanKind::Real, Data::F64(out)) => out.push(real(value.primitive()?)?),
-            (PlanKind::Text(tag), Data::Text(out)) => out.push(text(*tag, value)?),
-            (PlanKind::Content, Data::Bytes(out)) => out.push(value.content.to_vec()),
-            (PlanKind::Any, Data::Bytes(out)) => out.push(value.whole.to_vec()),
+            (PlanKind::Text(tag), Data::Text(out)) => add(out, &text(*tag, value)?)?,
+            (PlanKind::Content, Data::Bytes(out)) => add(out, value.content)?,
+            (PlanKind::Any, Data::Bytes(out)) => add(out, value.whole)?,
             (PlanKind::Octets, Data::Bytes(out)) => {
                 let mut bytes = Vec::new();
                 octets(value, &mut bytes, 0)?;
-                out.push(bytes);
+                add(out, &bytes)?;
             }
             (PlanKind::Known(_, name), Data::Known(out)) => {
                 let mut bytes = Vec::new();
@@ -901,7 +904,7 @@ impl Context {
             (PlanKind::Bits, Data::Bytes(out)) => {
                 let mut bits = vec![0];
                 bit_string(value, &mut bits, 0)?;
-                out.push(bits);
+                add(out, &bits)?;
             }
             _ => return Err("internal error: the column has another type".into()),
         }
@@ -1098,6 +1101,11 @@ fn real(content: &[u8]) -> Decoded<f64> {
 }
 
 /// The text of a value; `tag` is the universal tag of its type.
+/// Append a value to a column.
+fn add<T: Slice + ?Sized>(column: &mut SliceColumn<T>, value: &T) -> Decoded<()> {
+    column.push(value).map_err(|e| e.to_string())
+}
+
 fn text(tag: u32, value: Value<'_>) -> Decoded<String> {
     if let 6 | 13 = tag {
         return object_identifier(value.primitive()?, tag == 13);

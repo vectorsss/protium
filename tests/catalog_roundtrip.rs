@@ -337,7 +337,8 @@ fn multi_file_shared_schema_smaller_than_embedded() {
         w.write_column("ts", LogicalColumn::Primitive(ts)).unwrap();
         w.write_column("user_id", LogicalColumn::Primitive(uid))
             .unwrap();
-        w.write_column("level", LogicalColumn::Utf8(lvl)).unwrap();
+        w.write_column("level", LogicalColumn::utf8(lvl).unwrap())
+            .unwrap();
         w.write_column(
             "weight",
             LogicalColumn::Nullable {
@@ -359,7 +360,8 @@ fn multi_file_shared_schema_smaller_than_embedded() {
         w.write_column("ts", LogicalColumn::Primitive(ts)).unwrap();
         w.write_column("user_id", LogicalColumn::Primitive(uid))
             .unwrap();
-        w.write_column("level", LogicalColumn::Utf8(lvl)).unwrap();
+        w.write_column("level", LogicalColumn::utf8(lvl).unwrap())
+            .unwrap();
         w.write_column(
             "weight",
             LogicalColumn::Nullable {
@@ -548,7 +550,7 @@ fn catalog_roundtrip_with_nested_schema() {
             ),
             (
                 "label".into(),
-                LogicalColumn::Utf8(vec!["a".into(), "b".into(), "c".into()]),
+                LogicalColumn::utf8(["a", "b", "c"]).unwrap(),
             ),
         ],
     };

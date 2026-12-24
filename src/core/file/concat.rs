@@ -3,6 +3,7 @@
 use crate::core::coder::{ColumnData, DataType};
 use crate::core::error::{ProtiumError, Result};
 use crate::core::schema::{LogicalColumn, LogicalType};
+use crate::core::slices::{Slice, SliceColumn};
 
 pub(super) fn concat_logical_columns(
     pieces: Vec<LogicalColumn>,
@@ -18,24 +19,18 @@ pub(super) fn concat_logical_columns(
             concat_column_data(pieces.collect::<Result<_>>()?).map(LC::Primitive)
         }
         LogicalType::Utf8 => {
-            let mut all: Vec<String> = Vec::new();
-            for p in pieces {
-                let LC::Utf8(v) = p else {
-                    return Err(schema_err("concat: expected Utf8 pieces"));
-                };
-                all.extend(v);
-            }
-            Ok(LC::Utf8(all))
+            let pieces = pieces.into_iter().map(|p| match p {
+                LC::Utf8(v) => Ok(v),
+                _ => Err(schema_err("concat: expected Utf8 pieces")),
+            });
+            concat_slices(pieces).map(LC::Utf8)
         }
         LogicalType::Binary => {
-            let mut all: Vec<Vec<u8>> = Vec::new();
-            for p in pieces {
-                let LC::Binary(v) = p else {
-                    return Err(schema_err("concat: expected Binary pieces"));
-                };
-                all.extend(v);
-            }
-            Ok(LC::Binary(all))
+            let pieces = pieces.into_iter().map(|p| match p {
+                LC::Binary(v) => Ok(v),
+                _ => Err(schema_err("concat: expected Binary pieces")),
+            });
+            concat_slices(pieces).map(LC::Binary)
         }
         LogicalType::Dictionary { inner } => {
             // Put the stripes' dictionaries one after another and shift each
@@ -64,7 +59,7 @@ pub(super) fn concat_logical_columns(
             // Values that several stripes share are now repeated. Encoding the
             // joined dictionary finds them, for the types that support it.
             let encoded = match all {
-                LC::Utf8(values) => LC::dict_encode_utf8(values),
+                LC::Utf8(values) => LC::dict_encode_utf8(&values)?,
                 LC::Primitive(values) if values.data_type() != DataType::Bytes => {
                     LC::dict_encode_primitive(values)?
                 }
@@ -98,13 +93,7 @@ pub(super) fn concat_logical_columns(
                 let LC::List { offsets, values } = piece else {
                     return Err(schema_err("concat: expected List pieces"));
                 };
-                // acc_offsets always has at least one element (initialized with vec![0]).
-                let Some(&base) = acc_offsets.last() else {
-                    return Err(schema_err("concat: acc_offsets unexpectedly empty"));
-                };
-                for &o in &offsets[1..] {
-                    acc_offsets.push(base + o);
-                }
+                append_offsets(&mut acc_offsets, &offsets)?;
                 value_pieces.push(*values);
             }
             let concatenated_values = concat_logical_columns(value_pieces, inner)?;
@@ -170,13 +159,7 @@ pub(super) fn concat_logical_columns(
                 else {
                     return Err(schema_err("concat: expected Map pieces"));
                 };
-                // acc_offsets always has at least one element (initialized with vec![0]).
-                let Some(&base) = acc_offsets.last() else {
-                    return Err(schema_err("concat: acc_offsets unexpectedly empty"));
-                };
-                for &o in &offsets[1..] {
-                    acc_offsets.push(base + o);
-                }
+                append_offsets(&mut acc_offsets, &offsets)?;
                 key_pieces.push(*keys);
                 value_pieces.push(*values);
             }
@@ -317,6 +300,25 @@ pub(super) fn concat_logical_columns(
             Ok(LC::Uuid(all))
         }
     }
+}
+
+fn concat_slices<T: Slice + ?Sized>(
+    mut pieces: impl Iterator<Item = Result<SliceColumn<T>>>,
+) -> Result<SliceColumn<T>> {
+    let mut all = pieces.next().transpose()?.unwrap_or_default();
+    for piece in pieces {
+        all.append(&piece?)?;
+    }
+    Ok(all)
+}
+
+/// Add the offsets of the next piece at the end.
+fn append_offsets(all: &mut Vec<u32>, piece: &[u32]) -> Result<()> {
+    let base = all.last().copied().unwrap_or(0);
+    let end = piece.last().and_then(|&last| base.checked_add(last));
+    end.ok_or_else(|| schema_err("concat: more than 2^32 elements"))?;
+    all.extend(piece[1..].iter().map(|&o| base + o));
+    Ok(())
 }
 
 fn schema_err(msg: &str) -> ProtiumError {

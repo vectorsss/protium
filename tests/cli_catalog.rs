@@ -164,11 +164,8 @@ fn export_catalog_protium_to_csv() {
             LogicalColumn::Primitive(ColumnData::I64(vec![10, 20, 30])),
         )
         .unwrap();
-        w.write_column(
-            "label",
-            LogicalColumn::Utf8(vec!["a".to_string(), "b".to_string(), "c".to_string()]),
-        )
-        .unwrap();
+        w.write_column("label", LogicalColumn::utf8(["a", "b", "c"]).unwrap())
+            .unwrap();
         w.finish().unwrap();
     }
 

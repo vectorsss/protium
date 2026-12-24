@@ -75,7 +75,7 @@ fn write_map_fixture(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
     let attrs = LogicalColumn::Map {
         offsets,
-        keys: Box::new(LogicalColumn::Utf8(keys)),
+        keys: Box::new(LogicalColumn::utf8(keys).unwrap()),
         values: Box::new(LogicalColumn::Primitive(ColumnData::I64(values))),
     };
 
@@ -244,14 +244,12 @@ fn types_columns(ids: &[i64]) -> Vec<(&'static str, LogicalType, LogicalColumn)>
                 offsets: item_offsets.clone(),
                 values: Box::new(LogicalColumn::List {
                     offsets: offsets(&mut items.iter().map(|(_, j)| j + 1)),
-                    values: Box::new(LogicalColumn::Utf8(
-                        items
-                            .iter()
-                            .flat_map(|(id, j)| {
-                                (0..j + 1).map(move |k| format!("row {id}, item {k}"))
-                            })
-                            .collect(),
-                    )),
+                    values: Box::new(
+                        LogicalColumn::utf8(items.iter().flat_map(|(id, j)| {
+                            (0..j + 1).map(move |k| format!("row {id}, item {k}"))
+                        }))
+                        .unwrap(),
+                    ),
                 }),
             },
         ),
@@ -263,9 +261,9 @@ fn types_columns(ids: &[i64]) -> Vec<(&'static str, LogicalType, LogicalColumn)>
             },
             LogicalColumn::Map {
                 offsets: item_offsets,
-                keys: Box::new(LogicalColumn::Utf8(
-                    items.iter().map(|(_, j)| format!("k{j}")).collect(),
-                )),
+                keys: Box::new(
+                    LogicalColumn::utf8(items.iter().map(|(_, j)| format!("k{j}"))).unwrap(),
+                ),
                 values: Box::new(LogicalColumn::Decimal128 {
                     values: items.iter().map(|(id, j)| i128::from(id + j)).collect(),
                 }),

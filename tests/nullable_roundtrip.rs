@@ -151,7 +151,7 @@ fn nullable_struct_roundtrip() {
             ),
             (
                 "label".to_string(),
-                LogicalColumn::Utf8(vec!["a".to_string(), "b".to_string()]),
+                LogicalColumn::utf8(["a", "b"]).unwrap(),
             ),
         ],
     };
@@ -176,10 +176,7 @@ fn nullable_struct_roundtrip() {
         fields[0].1,
         LogicalColumn::Primitive(ColumnData::I32(vec![1, 2]))
     );
-    assert_eq!(
-        fields[1].1,
-        LogicalColumn::Utf8(vec!["a".to_string(), "b".to_string()])
-    );
+    assert_eq!(fields[1].1, LogicalColumn::utf8(["a", "b"]).unwrap());
 }
 
 // ---------------------------------------------------------------------------

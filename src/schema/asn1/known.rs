@@ -2,7 +2,7 @@
 //! in comments: times and numbers of subscribers and devices.
 
 use crate::coders::days_from_date;
-use crate::{ColumnData, DataType, LogicalColumn, LogicalType, TimeUnit};
+use crate::{ColumnData, DataType, LogicalColumn, LogicalType, StringColumn, TimeUnit};
 
 /// How the bytes of a type are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +69,7 @@ pub(super) struct KnownValues {
     known: Known,
     /// Seconds since 1970 in UTC.
     times: Vec<i64>,
-    digits: Vec<String>,
+    digits: StringColumn,
     /// Minutes east of UTC for times, else the byte with the type of the number.
     details: Vec<i64>,
     has_presentation: Vec<bool>,
@@ -81,7 +81,7 @@ impl KnownValues {
         Self {
             known,
             times: Vec::new(),
-            digits: Vec::new(),
+            digits: StringColumn::new(),
             details: Vec::new(),
             has_presentation: Vec::new(),
             presentation: Vec::new(),
@@ -95,6 +95,11 @@ impl KnownValues {
         }
     }
 
+    fn push_digits(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let digits = digits(bytes)?;
+        self.digits.push(&digits).map_err(|e| e.to_string())
+    }
+
     /// Append a value, or nothing if it is not valid.
     pub(super) fn push(&mut self, bytes: &[u8]) -> Result<(), String> {
         match self.known {
@@ -103,14 +108,14 @@ impl KnownValues {
                 self.times.push(time);
                 self.details.push(offset);
             }
-            Known::Digits => self.digits.push(digits(bytes)?),
+            Known::Digits => self.push_digits(bytes)?,
             Known::Address => {
                 let (kind, rest) = bytes.split_first().ok_or(NO_TYPE)?;
                 // Nature 5 is text in SMS addresses, packed with 7 bits per character.
                 if kind >> 4 & 7 == 5 {
                     return Err(format!("the type {kind:#04x} is not that of a number"));
                 }
-                self.digits.push(digits(rest)?);
+                self.push_digits(rest)?;
                 self.details.push(i64::from(*kind));
             }
             Known::DirectoryNumber => {
@@ -124,7 +129,7 @@ impl KnownValues {
                     presentation = Some(i64::from(*byte));
                     rest = after;
                 }
-                self.digits.push(digits(rest)?);
+                self.push_digits(rest)?;
                 self.details.push(i64::from(*kind));
                 self.has_presentation.push(presentation.is_some());
                 self.presentation.extend(presentation);

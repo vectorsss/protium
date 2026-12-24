@@ -91,7 +91,7 @@ fn record_batch_basic_columns() {
     ]);
 
     let id_col = LogicalColumn::Primitive(ColumnData::I32(vec![1, 2, 3]));
-    let name_col = LogicalColumn::Utf8(vec!["Alice".into(), "Bob".into(), "Carol".into()]);
+    let name_col = LogicalColumn::utf8(["Alice", "Bob", "Carol"]).unwrap();
     let score_col = LogicalColumn::Nullable {
         present: vec![true, false, true],
         value: Box::new(LogicalColumn::Primitive(ColumnData::I64(vec![100, 300]))),
@@ -259,15 +259,12 @@ fn record_batch_struct_and_list() {
                 "age".into(),
                 LogicalColumn::Primitive(ColumnData::I32(vec![25, 30])),
             ),
-            (
-                "city".into(),
-                LogicalColumn::Utf8(vec!["NYC".into(), "LA".into()]),
-            ),
+            ("city".into(), LogicalColumn::utf8(["NYC", "LA"]).unwrap()),
         ],
     };
     let tags_col = LogicalColumn::List {
         offsets: vec![0, 2, 2],
-        values: Box::new(LogicalColumn::Utf8(vec!["rust".into(), "arrow".into()])),
+        values: Box::new(LogicalColumn::utf8(["rust", "arrow"]).unwrap()),
     };
 
     let buf = write_read_back(schema, vec![("person", person_col), ("tags", tags_col)]);
@@ -439,11 +436,7 @@ fn record_batch_nullable_map() {
         present: vec![true, false, true],
         value: Box::new(LogicalColumn::Map {
             offsets: vec![0, 2, 3],
-            keys: Box::new(LogicalColumn::Utf8(vec![
-                "k1".into(),
-                "k2".into(),
-                "k3".into(),
-            ])),
+            keys: Box::new(LogicalColumn::utf8(["k1", "k2", "k3"]).unwrap()),
             values: Box::new(LogicalColumn::Nullable {
                 present: vec![true, true, true],
                 value: Box::new(LogicalColumn::Primitive(ColumnData::I64(vec![1, 2, 3]))),
@@ -707,7 +700,7 @@ fn null_dictionary_values_survive() {
     let expected = LogicalColumn::Nullable {
         present: vec![true, false, false, true, true],
         value: Box::new(LogicalColumn::Dictionary {
-            dictionary: Box::new(LogicalColumn::Utf8(vec!["a".into(), "b".into()])),
+            dictionary: Box::new(LogicalColumn::utf8(["a", "b"]).unwrap()),
             indices: vec![1, 0, 1],
         }),
     };

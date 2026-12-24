@@ -9,7 +9,7 @@
 //!
 //! [`optimize_column`] wraps this into a full [`ColumnSpec`].
 
-use crate::core::schema::{flatten, lengths};
+use crate::core::schema::{lengths, lengths_and_data};
 use std::hash::Hash;
 
 use foldhash::HashSet;
@@ -98,25 +98,13 @@ fn optimize_type_inner(
         // Utf8
         // ----------------------------------------------------------------
         (LogicalType::Utf8, LogicalColumn::Utf8(strings)) => {
-            let (lengths, bytes) = flatten(&strings)?;
-            let len_enc = pick_best_leaf(
-                "lengths",
-                ColumnData::U32(lengths),
-                terminal,
-                registry,
-                context,
-            )?;
-            let data_enc = pick_best_leaf(
-                "data",
-                ColumnData::Bytes(bytes),
-                terminal,
-                registry,
-                context,
-            )?;
+            let [lengths, bytes] = lengths_and_data(strings.clone());
+            let len_enc = pick_best_leaf("lengths", lengths, terminal, registry, context)?;
+            let data_enc = pick_best_leaf("data", bytes, terminal, registry, context)?;
             let plain = (LogicalType::Utf8, vec![len_enc, data_enc]);
 
             if dict_allowed && few_distinct(strings.iter(), strings.len()) {
-                let dict_col = LogicalColumn::dict_encode_utf8(strings.clone());
+                let dict_col = LogicalColumn::dict_encode_utf8(&strings)?;
                 let col = LogicalColumn::Utf8(strings);
                 return pick_dictionary_if_smaller(
                     plain,
@@ -135,21 +123,9 @@ fn optimize_type_inner(
         // Binary
         // ----------------------------------------------------------------
         (LogicalType::Binary, LogicalColumn::Binary(blobs)) => {
-            let (lengths, bytes) = flatten(&blobs)?;
-            let len_enc = pick_best_leaf(
-                "lengths",
-                ColumnData::U32(lengths),
-                terminal,
-                registry,
-                context,
-            )?;
-            let data_enc = pick_best_leaf(
-                "data",
-                ColumnData::Bytes(bytes),
-                terminal,
-                registry,
-                context,
-            )?;
+            let [lengths, bytes] = lengths_and_data(blobs);
+            let len_enc = pick_best_leaf("lengths", lengths, terminal, registry, context)?;
+            let data_enc = pick_best_leaf("data", bytes, terminal, registry, context)?;
             Ok((LogicalType::Binary, vec![len_enc, data_enc]))
         }
 

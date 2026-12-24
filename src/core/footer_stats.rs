@@ -682,7 +682,7 @@ pub(super) fn compute_filters_for_logical_column(
         (LogicalColumn::Utf8(strings), LogicalType::Utf8) => {
             // lengths leaf: no filter
             let filter = build_filter(
-                strings.iter().map(String::as_str),
+                strings.iter(),
                 str::len,
                 |s| MinMaxValue::Utf8(s.to_owned()),
                 bloom,
@@ -693,7 +693,7 @@ pub(super) fn compute_filters_for_logical_column(
         (LogicalColumn::Binary(blobs), LogicalType::Binary) => {
             // lengths leaf: no filter; data leaf: Binary
             let filter = build_filter(
-                blobs.iter().map(|b| truncate_bytes(b)),
+                blobs.iter().map(truncate_bytes),
                 |b| b.len(),
                 |b| MinMaxValue::Binary(truncate_bytes(b).to_vec()),
                 bloom,
@@ -835,10 +835,14 @@ fn structure_leaf() -> PhysicalColumnStats {
 }
 
 /// The statistics of a leaf from its smallest and largest value.
-fn bounded_leaf<T: Ord>(values: &[T], to_value: impl Fn(&T) -> MinMaxValue) -> PhysicalColumnStats {
+fn bounded_leaf<'a, T: Ord + ?Sized + 'a>(
+    values: impl IntoIterator<Item = &'a T, IntoIter: Clone>,
+    to_value: impl Fn(&T) -> MinMaxValue,
+) -> PhysicalColumnStats {
+    let values = values.into_iter();
     leaf_stats(
-        values.iter().min().map(&to_value),
-        values.iter().max().map(&to_value),
+        values.clone().min().map(&to_value),
+        values.max().map(&to_value),
     )
 }
 

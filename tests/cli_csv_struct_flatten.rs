@@ -103,19 +103,11 @@ fn struct_flattens_to_dotted_columns() {
             fields: vec![
                 (
                     "street".to_string(),
-                    LogicalColumn::Utf8(vec![
-                        "Main St".to_string(),
-                        "Oak Ave".to_string(),
-                        "Pine Rd".to_string(),
-                    ]),
+                    LogicalColumn::utf8(["Main St", "Oak Ave", "Pine Rd"]).unwrap(),
                 ),
                 (
                     "zip".to_string(),
-                    LogicalColumn::Utf8(vec![
-                        "10001".to_string(),
-                        "20002".to_string(),
-                        "30003".to_string(),
-                    ]),
+                    LogicalColumn::utf8(["10001", "20002", "30003"]).unwrap(),
                 ),
             ],
         },
@@ -199,7 +191,7 @@ fn nested_struct_flattens_recursively() {
             fields: vec![
                 (
                     "name".to_string(),
-                    LogicalColumn::Utf8(vec!["Alice".to_string(), "Bob".to_string()]),
+                    LogicalColumn::utf8(["Alice", "Bob"]).unwrap(),
                 ),
                 (
                     "addr".to_string(),
@@ -207,14 +199,11 @@ fn nested_struct_flattens_recursively() {
                         fields: vec![
                             (
                                 "street".to_string(),
-                                LogicalColumn::Utf8(vec![
-                                    "Main St".to_string(),
-                                    "Oak Ave".to_string(),
-                                ]),
+                                LogicalColumn::utf8(["Main St", "Oak Ave"]).unwrap(),
                             ),
                             (
                                 "zip".to_string(),
-                                LogicalColumn::Utf8(vec!["10001".to_string(), "20002".to_string()]),
+                                LogicalColumn::utf8(["10001", "20002"]).unwrap(),
                             ),
                         ],
                     },
@@ -298,11 +287,11 @@ fn nullable_struct_emits_empty_cells_when_null() {
                 fields: vec![
                     (
                         "street".to_string(),
-                        LogicalColumn::Utf8(vec!["Main St".to_string(), "Pine Rd".to_string()]),
+                        LogicalColumn::utf8(["Main St", "Pine Rd"]).unwrap(),
                     ),
                     (
                         "zip".to_string(),
-                        LogicalColumn::Utf8(vec!["10001".to_string(), "30003".to_string()]),
+                        LogicalColumn::utf8(["10001", "30003"]).unwrap(),
                     ),
                 ],
             }),
@@ -406,11 +395,11 @@ fn mixed_struct_and_list() {
             fields: vec![
                 (
                     "first".to_string(),
-                    LogicalColumn::Utf8(vec!["Alice".to_string(), "Bob".to_string()]),
+                    LogicalColumn::utf8(["Alice", "Bob"]).unwrap(),
                 ),
                 (
                     "last".to_string(),
-                    LogicalColumn::Utf8(vec!["Smith".to_string(), "Jones".to_string()]),
+                    LogicalColumn::utf8(["Smith", "Jones"]).unwrap(),
                 ),
             ],
         },
@@ -419,11 +408,7 @@ fn mixed_struct_and_list() {
         "tags".to_string(),
         LogicalColumn::List {
             offsets: vec![0, 2, 3],
-            values: Box::new(LogicalColumn::Utf8(vec![
-                "rust".to_string(),
-                "dev".to_string(),
-                "ops".to_string(),
-            ])),
+            values: Box::new(LogicalColumn::utf8(["rust", "dev", "ops"]).unwrap()),
         },
     );
 
@@ -484,7 +469,7 @@ fn flat_schema_produces_one_csv_column_per_column() {
     );
     cols.insert(
         "label".to_string(),
-        LogicalColumn::Utf8(vec!["a".to_string(), "b".to_string(), "c".to_string()]),
+        LogicalColumn::utf8(["a", "b", "c"]).unwrap(),
     );
 
     let mut out = Vec::new();
@@ -523,7 +508,7 @@ fn csv_strict_errors_on_list() {
         "tags".to_string(),
         LogicalColumn::List {
             offsets: vec![0, 1],
-            values: Box::new(LogicalColumn::Utf8(vec!["rust".to_string()])),
+            values: Box::new(LogicalColumn::utf8(["rust"]).unwrap()),
         },
     );
 
@@ -576,12 +561,9 @@ fn csv_strict_accepts_pure_struct() {
             fields: vec![
                 (
                     "street".to_string(),
-                    LogicalColumn::Utf8(vec!["Main St".to_string()]),
+                    LogicalColumn::utf8(["Main St"]).unwrap(),
                 ),
-                (
-                    "zip".to_string(),
-                    LogicalColumn::Utf8(vec!["10001".to_string()]),
-                ),
+                ("zip".to_string(), LogicalColumn::utf8(["10001"]).unwrap()),
             ],
         },
     );
@@ -638,11 +620,11 @@ mod unit {
                 fields: vec![
                     (
                         "street".to_string(),
-                        LogicalColumn::Utf8(vec!["Main St".to_string(), "Oak Ave".to_string()]),
+                        LogicalColumn::utf8(["Main St", "Oak Ave"]).unwrap(),
                     ),
                     (
                         "zip".to_string(),
-                        LogicalColumn::Utf8(vec!["10001".to_string(), "20002".to_string()]),
+                        LogicalColumn::utf8(["10001", "20002"]).unwrap(),
                     ),
                 ],
             },
@@ -683,7 +665,7 @@ mod unit {
             "tags".to_string(),
             LogicalColumn::List {
                 offsets: vec![0, 1],
-                values: Box::new(LogicalColumn::Utf8(vec!["rust".to_string()])),
+                values: Box::new(LogicalColumn::utf8(["rust"]).unwrap()),
             },
         );
         let opts = CsvWriteOptions {
@@ -723,7 +705,7 @@ mod unit {
             "counts".to_string(),
             LogicalColumn::Map {
                 offsets: vec![0, 1],
-                keys: Box::new(LogicalColumn::Utf8(vec!["a".to_string()])),
+                keys: Box::new(LogicalColumn::utf8(["a"]).unwrap()),
                 values: Box::new(LogicalColumn::Primitive(ColumnData::I64(vec![1]))),
             },
         );
@@ -785,11 +767,11 @@ mod unit {
                     fields: vec![
                         (
                             "street".to_string(),
-                            LogicalColumn::Utf8(vec!["Main St".to_string(), "Pine Rd".to_string()]),
+                            LogicalColumn::utf8(["Main St", "Pine Rd"]).unwrap(),
                         ),
                         (
                             "zip".to_string(),
-                            LogicalColumn::Utf8(vec!["10001".to_string(), "30003".to_string()]),
+                            LogicalColumn::utf8(["10001", "30003"]).unwrap(),
                         ),
                     ],
                 }),

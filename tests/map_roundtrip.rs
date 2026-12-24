@@ -89,7 +89,7 @@ fn map_utf8_to_primitive_roundtrip() {
 
     let data = LogicalColumn::Map {
         offsets: offsets.clone(),
-        keys: Box::new(LogicalColumn::Utf8(keys.clone())),
+        keys: Box::new(LogicalColumn::utf8(keys.clone()).unwrap()),
         values: Box::new(LogicalColumn::Primitive(values.clone())),
     };
 
@@ -103,7 +103,7 @@ fn map_utf8_to_primitive_roundtrip() {
         panic!("expected Map");
     };
     assert_eq!(ro, offsets);
-    assert_eq!(*rk, LogicalColumn::Utf8(keys));
+    assert_eq!(*rk, LogicalColumn::utf8(keys).unwrap());
     assert_eq!(*rv, LogicalColumn::Primitive(values));
 }
 
@@ -199,7 +199,7 @@ fn map_utf8_to_struct_roundtrip() {
 
     let data = LogicalColumn::Map {
         offsets: offsets.clone(),
-        keys: Box::new(LogicalColumn::Utf8(key_strings.clone())),
+        keys: Box::new(LogicalColumn::utf8(key_strings.clone()).unwrap()),
         values: Box::new(value_struct),
     };
 
@@ -213,7 +213,7 @@ fn map_utf8_to_struct_roundtrip() {
         panic!("expected Map");
     };
     assert_eq!(ro, offsets);
-    assert_eq!(*rk, LogicalColumn::Utf8(key_strings));
+    assert_eq!(*rk, LogicalColumn::utf8(key_strings).unwrap());
 
     let LogicalColumn::Struct { fields } = *rv else {
         panic!("expected Struct value");
@@ -249,7 +249,7 @@ fn map_empty_rows_mixed_with_populated() {
 
     let data = LogicalColumn::Map {
         offsets: offsets.clone(),
-        keys: Box::new(LogicalColumn::Utf8(keys.clone())),
+        keys: Box::new(LogicalColumn::utf8(keys.clone()).unwrap()),
         values: Box::new(LogicalColumn::Primitive(values.clone())),
     };
 
@@ -263,7 +263,7 @@ fn map_empty_rows_mixed_with_populated() {
         panic!("expected Map");
     };
     assert_eq!(ro, offsets);
-    assert_eq!(*rk, LogicalColumn::Utf8(keys));
+    assert_eq!(*rk, LogicalColumn::utf8(keys).unwrap());
     assert_eq!(*rv, LogicalColumn::Primitive(values));
 }
 
@@ -294,7 +294,7 @@ fn map_duplicate_keys_preserved() {
 
     let data = LogicalColumn::Map {
         offsets: offsets.clone(),
-        keys: Box::new(LogicalColumn::Utf8(keys.clone())),
+        keys: Box::new(LogicalColumn::utf8(keys.clone()).unwrap()),
         values: Box::new(LogicalColumn::Primitive(values.clone())),
     };
 
@@ -309,7 +309,7 @@ fn map_duplicate_keys_preserved() {
     };
     // Duplicate "key" must be preserved exactly as written
     assert_eq!(ro, offsets);
-    assert_eq!(*rk, LogicalColumn::Utf8(keys));
+    assert_eq!(*rk, LogicalColumn::utf8(keys).unwrap());
     assert_eq!(*rv, LogicalColumn::Primitive(values));
 }
 
@@ -321,18 +321,14 @@ fn map_duplicate_keys_preserved() {
 fn map_row_count() {
     let data = LogicalColumn::Map {
         offsets: vec![0, 2, 3, 3],
-        keys: Box::new(LogicalColumn::Utf8(vec![
-            "a".to_string(),
-            "b".to_string(),
-            "c".to_string(),
-        ])),
+        keys: Box::new(LogicalColumn::utf8(["a", "b", "c"]).unwrap()),
         values: Box::new(LogicalColumn::Primitive(ColumnData::I32(vec![1, 2, 3]))),
     };
     assert_eq!(data.row_count(), 3);
 
     let empty = LogicalColumn::Map {
         offsets: vec![0],
-        keys: Box::new(LogicalColumn::Utf8(vec![])),
+        keys: Box::new(LogicalColumn::utf8([""; 0]).unwrap()),
         values: Box::new(LogicalColumn::Primitive(ColumnData::I32(vec![]))),
     };
     assert_eq!(empty.row_count(), 0);
@@ -491,13 +487,13 @@ fn map_multi_stripe_concat() {
     // Stripe 1: 2 rows: {"a"→1} and {}
     let s1 = LogicalColumn::Map {
         offsets: vec![0, 1, 1],
-        keys: Box::new(LogicalColumn::Utf8(vec!["a".to_string()])),
+        keys: Box::new(LogicalColumn::utf8(["a"]).unwrap()),
         values: Box::new(LogicalColumn::Primitive(ColumnData::I32(vec![1]))),
     };
     // Stripe 2: 1 row: {"b"→2,"c"→3}
     let s2 = LogicalColumn::Map {
         offsets: vec![0, 2],
-        keys: Box::new(LogicalColumn::Utf8(vec!["b".to_string(), "c".to_string()])),
+        keys: Box::new(LogicalColumn::utf8(["b", "c"]).unwrap()),
         values: Box::new(LogicalColumn::Primitive(ColumnData::I32(vec![2, 3]))),
     };
 
@@ -522,10 +518,7 @@ fn map_multi_stripe_concat() {
     };
     // 3 rows total, entries [0,1,1,3]
     assert_eq!(ro, vec![0u32, 1, 1, 3]);
-    assert_eq!(
-        *rk,
-        LogicalColumn::Utf8(vec!["a".to_string(), "b".to_string(), "c".to_string()])
-    );
+    assert_eq!(*rk, LogicalColumn::utf8(["a", "b", "c"]).unwrap());
     assert_eq!(
         *rv,
         LogicalColumn::Primitive(ColumnData::I32(vec![1, 2, 3]))
@@ -721,7 +714,7 @@ fn map_keys_values_count_mismatch_in_decompose() {
     // keys has 2 entries, values has 3 — mismatch
     let data = LogicalColumn::Map {
         offsets: vec![0, 2, 3],
-        keys: Box::new(LogicalColumn::Utf8(vec!["a".to_string(), "b".to_string()])),
+        keys: Box::new(LogicalColumn::utf8(["a", "b"]).unwrap()),
         values: Box::new(LogicalColumn::Primitive(ColumnData::I32(vec![1, 2, 3]))),
     };
     let err = data.decompose(&lt).expect_err("should fail");
@@ -743,7 +736,7 @@ fn map_offsets_last_mismatch_in_decompose() {
     // offsets last (5) != entry_count (2)
     let data = LogicalColumn::Map {
         offsets: vec![0, 5],
-        keys: Box::new(LogicalColumn::Utf8(vec!["a".to_string(), "b".to_string()])),
+        keys: Box::new(LogicalColumn::utf8(["a", "b"]).unwrap()),
         values: Box::new(LogicalColumn::Primitive(ColumnData::I32(vec![1, 2]))),
     };
     let err = data.decompose(&lt).expect_err("should fail");

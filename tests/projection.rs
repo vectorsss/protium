@@ -85,7 +85,7 @@ fn label_col(n: usize) -> LogicalColumn {
     let dict = vec!["a".to_string(), "b".to_string(), "c".to_string()];
     let indices: Vec<u32> = (0..n).map(|i| (i % 3) as u32).collect();
     LogicalColumn::Dictionary {
-        dictionary: Box::new(LogicalColumn::Utf8(dict)),
+        dictionary: Box::new(LogicalColumn::utf8(dict).unwrap()),
         indices,
     }
 }
@@ -100,7 +100,7 @@ fn write_single_stripe(n: usize) -> Vec<u8> {
             .unwrap();
         w.write_column("id", LogicalColumn::Primitive(ColumnData::I64(ids(n))))
             .unwrap();
-        w.write_column("name", LogicalColumn::Utf8(names(n)))
+        w.write_column("name", LogicalColumn::utf8(names(n)).unwrap())
             .unwrap();
         w.write_column("label", label_col(n)).unwrap();
         w.finish().unwrap();
@@ -134,11 +134,7 @@ fn write_multi_stripe(stripes: usize, per: usize) -> Vec<u8> {
             .unwrap();
             w.write_column(
                 "name",
-                LogicalColumn::Utf8(
-                    (0..per)
-                        .map(|i| format!("row_{}", (base + i) % 7))
-                        .collect(),
-                ),
+                LogicalColumn::utf8((0..per).map(|i| format!("row_{}", (base + i) % 7))).unwrap(),
             )
             .unwrap();
             w.write_column("label", label_col(per)).unwrap();
@@ -212,7 +208,7 @@ fn project_single_stripe_subset() {
     );
     assert_eq!(
         r2.read_column("name").unwrap(),
-        LogicalColumn::Utf8(names(n))
+        LogicalColumn::utf8(names(n)).unwrap()
     );
     // Dropped columns are absent.
     assert!(r2.read_column("ts").is_err());
@@ -568,7 +564,7 @@ fn nested_columns(per: usize) -> Vec<(&'static str, LogicalColumn)> {
                         "a".into(),
                         LogicalColumn::Primitive(ColumnData::I64(meta_a)),
                     ),
-                    ("b".into(), LogicalColumn::Utf8(meta_b)),
+                    ("b".into(), LogicalColumn::utf8(meta_b).unwrap()),
                 ],
             },
         ),
@@ -576,7 +572,7 @@ fn nested_columns(per: usize) -> Vec<(&'static str, LogicalColumn)> {
             "attrs",
             LogicalColumn::Map {
                 offsets: attr_offsets,
-                keys: Box::new(LogicalColumn::Utf8(attr_keys)),
+                keys: Box::new(LogicalColumn::utf8(attr_keys).unwrap()),
                 values: Box::new(LogicalColumn::Primitive(ColumnData::I32(attr_vals))),
             },
         ),

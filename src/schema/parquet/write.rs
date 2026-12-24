@@ -452,7 +452,7 @@ fn write_leaf<W: std::io::Write + Send>(
             put!(ByteArrayType, &data)
         }
         (LogicalColumn::Binary(v), LogicalType::Binary) => {
-            let data: Vec<ByteArray> = v.iter().map(|b| b.as_slice().into()).collect();
+            let data: Vec<ByteArray> = v.iter().map(Into::into).collect();
             put!(ByteArrayType, &data)
         }
         (LogicalColumn::Decimal128 { values }, LogicalType::Decimal128 { .. }) => {
@@ -554,8 +554,12 @@ fn decode_dictionary(lc: &LogicalColumn) -> Result<Cow<'_, LogicalColumn>> {
             numbers, I8, I16, I32, I64, U8, U16, U32, U64, F16, F32, F64
         )),
         LogicalColumn::Bool(values) => LogicalColumn::Bool(take(values, indices)?),
-        LogicalColumn::Utf8(strings) => LogicalColumn::Utf8(take(strings, indices)?),
-        LogicalColumn::Binary(blobs) => LogicalColumn::Binary(take(blobs, indices)?),
+        LogicalColumn::Utf8(strings) => {
+            LogicalColumn::Utf8(strings.take(indices.iter().map(|&i| i as usize))?)
+        }
+        LogicalColumn::Binary(blobs) => {
+            LogicalColumn::Binary(blobs.take(indices.iter().map(|&i| i as usize))?)
+        }
         LogicalColumn::Decimal128 { values } => LogicalColumn::Decimal128 {
             values: take(values, indices)?,
         },

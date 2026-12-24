@@ -70,7 +70,7 @@ pub fn reshape_to_schema_type(lc: LogicalColumn, target: &LogicalType) -> Result
         (LogicalType::Dictionary { inner }, LogicalColumn::Utf8(strings))
             if matches!(inner.as_ref(), LogicalType::Utf8) =>
         {
-            LogicalColumn::dict_encode_utf8(strings)
+            LogicalColumn::dict_encode_utf8(&strings)?
         }
         (LogicalType::Dictionary { inner }, LogicalColumn::Primitive(cd))
             if matches!(inner.as_ref(), LogicalType::Primitive { .. }) =>

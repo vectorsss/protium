@@ -158,11 +158,11 @@ fn write(
         (Type::Primitive { .. }, Column::Primitive(data)) => {
             write_primitive(target.flat(), data, rows)
         }
-        (Type::Utf8, Column::Utf8(strings)) => {
-            write_bytes(target.flat(), rows, |r| Ok(at(strings, r)?.as_bytes()))
-        }
+        (Type::Utf8, Column::Utf8(strings)) => write_bytes(target.flat(), rows, |r| {
+            Ok(strings.get(r).ok_or(OUTSIDE)?.as_bytes())
+        }),
         (Type::Binary, Column::Binary(blobs)) => {
-            write_bytes(target.flat(), rows, |r| Ok(at(blobs, r)?.as_slice()))
+            write_bytes(target.flat(), rows, |r| Ok(blobs.get(r).ok_or(OUTSIDE)?))
         }
         (Type::Bool, Column::Bool(values)) => {
             write_values(target.flat(), rows, |r| at(values, r).copied())
@@ -234,10 +234,10 @@ fn write(
     }
 }
 
+const OUTSIDE: &str = "read_protium: a row is outside of its column";
+
 fn at<T>(values: &[T], row: usize) -> Result<&T, BoxErr> {
-    values
-        .get(row)
-        .ok_or_else(|| format!("read_protium: row {row} is outside of its column").into())
+    values.get(row).ok_or_else(|| OUTSIDE.into())
 }
 
 fn null_positions(rows: &[Option<usize>]) -> impl Iterator<Item = usize> {

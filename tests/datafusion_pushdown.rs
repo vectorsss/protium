@@ -288,27 +288,18 @@ fn correctness_a3_string_equality() {
     let mut w = ProtiumWriter::new(file, schema, &registry).expect("writer");
 
     // Stripe 0: apple, avocado — max is 'avocado' < 'banana'
-    w.write_column(
-        "val",
-        LogicalColumn::Utf8(vec!["apple".to_string(), "avocado".to_string()]),
-    )
-    .expect("write stripe 0");
+    w.write_column("val", LogicalColumn::utf8(["apple", "avocado"]).unwrap())
+        .expect("write stripe 0");
     w.finish_stripe().expect("finish stripe 0");
 
     // Stripe 1: banana, blueberry — spans 'banana'
-    w.write_column(
-        "val",
-        LogicalColumn::Utf8(vec!["banana".to_string(), "blueberry".to_string()]),
-    )
-    .expect("write stripe 1");
+    w.write_column("val", LogicalColumn::utf8(["banana", "blueberry"]).unwrap())
+        .expect("write stripe 1");
     w.finish_stripe().expect("finish stripe 1");
 
     // Stripe 2: cherry, coconut — min is 'cherry' > 'banana'
-    w.write_column(
-        "val",
-        LogicalColumn::Utf8(vec!["cherry".to_string(), "coconut".to_string()]),
-    )
-    .expect("write stripe 2");
+    w.write_column("val", LogicalColumn::utf8(["cherry", "coconut"]).unwrap())
+        .expect("write stripe 2");
     w.finish().expect("finish");
 
     let batches = tokio_run!(run_sql(
@@ -654,10 +645,10 @@ fn write_dictionary_stripes(path: &Path) {
     for stripe in 0..3 {
         let rows = (0..100).map(|row| stripe * 10 + row % 4);
         let x = rows.clone().map(|v| f64::from(v) - 10.5).collect();
-        let s = rows.map(|v| format!("v{v:02}")).collect();
+        let s = rows.map(|v| format!("v{v:02}"));
         let x = LogicalColumn::dict_encode_primitive(ColumnData::F64(x)).expect("dictionary");
         w.write_column("x", x).expect("write_column");
-        w.write_column("s", LogicalColumn::dict_encode_utf8(s))
+        w.write_column("s", LogicalColumn::dict_encode_utf8(s).unwrap())
             .expect("write_column");
         w.finish_stripe().expect("finish_stripe");
     }

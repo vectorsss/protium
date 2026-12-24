@@ -42,7 +42,8 @@ This will be 0.1.0, the first release.
 - A schema can be used for many files. Values that do not fit it widen the type of the
   column with a warning, or are an error with `--strict-schema`. For CSV files it also
   keeps the texts that mean null.
-- An Arrow bridge, and SQL through a DataFusion `TableProvider`.
+- An Arrow bridge that hands over numbers and texts without copying them, and SQL through a
+  DataFusion `TableProvider`.
 - The `protium` command: `convert`, `infer-schema`, `optimize-schema`, `compare`, `slice`,
   `verify`, `stats`, `catalog` and `sql`.
 - In the repository, but not published yet: Python bindings and a DuckDB extension.

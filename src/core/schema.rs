@@ -30,6 +30,7 @@ use super::int256::I256;
 use super::pipeline::Pipeline;
 use super::registry::{CoderRegistry, CoderSpec};
 use super::rows::can_group;
+use super::slices::{BytesColumn, Slice, SliceColumn, StringColumn};
 
 // ---------------------------------------------------------------------------
 // DateUnit / TimeUnit
@@ -1405,9 +1406,9 @@ pub enum LogicalColumn {
     /// A flat column of primitive (non-string, non-binary) values.
     Primitive(ColumnData),
     /// A column of UTF-8 strings.
-    Utf8(Vec<String>),
+    Utf8(StringColumn),
     /// A column of arbitrary byte blobs.
-    Binary(Vec<Vec<u8>>),
+    Binary(BytesColumn),
     /// Composite struct value. `fields` is a `(name, value)` list in
     /// schema-declaration order; all fields must have the same row count.
     Struct {
@@ -1521,6 +1522,16 @@ pub enum LogicalColumn {
 }
 
 impl LogicalColumn {
+    /// A text column. Fails beyond 4 GiB of text.
+    pub fn utf8<V: AsRef<str>>(values: impl IntoIterator<Item = V>) -> Result<Self> {
+        StringColumn::from_values(values).map(Self::Utf8)
+    }
+
+    /// A column of byte strings. Fails beyond 4 GiB.
+    pub fn binary<V: AsRef<[u8]>>(values: impl IntoIterator<Item = V>) -> Result<Self> {
+        BytesColumn::from_values(values).map(Self::Binary)
+    }
+
     /// Return the number of logical rows this column holds.
     pub fn row_count(&self) -> usize {
         match self {
@@ -1547,27 +1558,29 @@ impl LogicalColumn {
         }
     }
 
-    /// Dictionary-encode a `Vec<String>` into a `Dictionary { inner: Utf8 }` column.
-    pub fn dict_encode_utf8(values: Vec<String>) -> Self {
-        let mut dictionary: Vec<String> = Vec::new();
+    /// Dictionary-encode texts into a `Dictionary { inner: Utf8 }` column.
+    pub fn dict_encode_utf8<V: AsRef<str>>(values: impl IntoIterator<Item = V>) -> Result<Self> {
+        let values = values.into_iter();
+        let mut dictionary = StringColumn::new();
         let mut map: foldhash::HashMap<String, u32> = foldhash::HashMap::default();
-        let mut indices = Vec::with_capacity(values.len());
-        for v in values {
-            let idx = match map.get(&v) {
-                Some(&i) => i,
+        let mut indices = Vec::with_capacity(values.size_hint().0);
+        for value in values {
+            let value = value.as_ref();
+            let index = match map.get(value) {
+                Some(&index) => index,
                 None => {
-                    let i = dictionary.len() as u32;
-                    map.insert(v.clone(), i);
-                    dictionary.push(v);
-                    i
+                    let index = map.len() as u32;
+                    dictionary.push(value)?;
+                    map.insert(value.to_owned(), index);
+                    index
                 }
             };
-            indices.push(idx);
+            indices.push(index);
         }
-        Self::Dictionary {
+        Ok(Self::Dictionary {
             dictionary: Box::new(LogicalColumn::Utf8(dictionary)),
             indices,
-        }
+        })
     }
 
     /// Dictionary-encode numbers into a `Dictionary { inner: Primitive(T) }` column.
@@ -1630,25 +1643,20 @@ impl LogicalColumn {
         })
     }
 
-    /// Expand a `Dictionary { inner: Utf8 }` column back into a plain `Vec<String>`.
+    /// Expand a `Dictionary { inner: Utf8 }` column back into its texts.
     ///
     /// Returns an error if `self` is not `Dictionary { inner: Utf8 }` or if
     /// any index is out of bounds.
-    pub fn materialize_dict_utf8(self) -> Result<Vec<String>> {
+    pub fn materialize_dict_utf8(&self) -> Result<StringColumn> {
         match self {
             Self::Dictionary {
                 dictionary,
                 indices,
-            } => match *dictionary {
-                Self::Utf8(strings) => indices
-                    .iter()
-                    .map(|&i| {
-                        strings
-                            .get(i as usize)
-                            .cloned()
-                            .ok_or_else(|| schema_error(&format!("dict index {i} out of range")))
-                    })
-                    .collect(),
+            } => match &**dictionary {
+                Self::Utf8(strings) => {
+                    validate_dict_indices(indices, strings.len())?;
+                    strings.take(indices.iter().map(|&i| i as usize))
+                }
                 _ => Err(schema_error(
                     "materialize_dict_utf8: dictionary inner is not Utf8",
                 )),
@@ -1673,14 +1681,8 @@ impl LogicalColumn {
                 }
                 Ok(vec![d])
             }
-            (Self::Utf8(strings), LogicalType::Utf8) => {
-                let (lengths, data) = flatten(&strings)?;
-                Ok(vec![ColumnData::U32(lengths), ColumnData::Bytes(data)])
-            }
-            (Self::Binary(blobs), LogicalType::Binary) => {
-                let (lengths, data) = flatten(&blobs)?;
-                Ok(vec![ColumnData::U32(lengths), ColumnData::Bytes(data)])
-            }
+            (Self::Utf8(strings), LogicalType::Utf8) => Ok(lengths_and_data(strings).into()),
+            (Self::Binary(blobs), LogicalType::Binary) => Ok(lengths_and_data(blobs).into()),
             (
                 Self::Struct { fields: col_fields },
                 LogicalType::Struct {
@@ -1918,20 +1920,13 @@ impl LogicalColumn {
             }
             LogicalType::Utf8 => {
                 let mut it = parts.into_iter();
-                let lengths = expect_u32(take_part(&mut it)?)?;
-                let data = expect_bytes(take_part(&mut it)?)?;
-                let strings = unflatten(&lengths, &data, row_count, |bytes| {
-                    let text = std::str::from_utf8(bytes);
-                    Ok(text.map_err(|e| schema_error(&e.to_string()))?.to_owned())
-                });
-                Ok(Self::Utf8(strings?))
+                let (lengths, data) = (take_part(&mut it)?, take_part(&mut it)?);
+                from_lengths(lengths, data, row_count).map(Self::Utf8)
             }
             LogicalType::Binary => {
                 let mut it = parts.into_iter();
-                let lengths = expect_u32(take_part(&mut it)?)?;
-                let data = expect_bytes(take_part(&mut it)?)?;
-                let blobs = unflatten(&lengths, &data, row_count, |bytes| Ok(bytes.to_vec()));
-                Ok(Self::Binary(blobs?))
+                let (lengths, data) = (take_part(&mut it)?, take_part(&mut it)?);
+                from_lengths(lengths, data, row_count).map(Self::Binary)
             }
             LogicalType::Struct {
                 fields: spec_fields,
@@ -2268,6 +2263,16 @@ fn parts_logical_row_count(parts: &[ColumnData], lt: &LogicalType) -> Result<usi
     }
 }
 
+fn slice_values<T: Slice + ?Sized>(
+    values: &SliceColumn<T>,
+    start: usize,
+    len: usize,
+) -> Result<SliceColumn<T>> {
+    values
+        .slice(start..start + len)
+        .ok_or_else(|| ProtiumError::Format("a slice is longer than its column".into()))
+}
+
 fn validate_dict_indices(indices: &[u32], dict_len: usize) -> Result<()> {
     if let Some(&bad) = indices.iter().find(|&&i| (i as usize) >= dict_len) {
         return Err(schema_error(&format!(
@@ -2284,44 +2289,30 @@ fn schema_error(msg: &str) -> ProtiumError {
     }
 }
 
-/// The lengths of `values`, and their bytes one after the other.
-pub(crate) fn flatten(values: &[impl AsRef<[u8]>]) -> Result<(Vec<u32>, Vec<u8>)> {
-    let mut data = Vec::with_capacity(values.iter().map(|v| v.as_ref().len()).sum());
-    let mut lengths = Vec::with_capacity(values.len());
-    for value in values {
-        let value = value.as_ref();
-        data.extend_from_slice(value);
-        lengths.push(value.len() as u32);
-    }
-    // The offsets in memory are `u32`.
-    if data.len() > u32::MAX as usize {
-        return Err(schema_error("more than 4 GiB of text or binary data"));
-    }
-    Ok((lengths, data))
+/// The physical columns of texts or byte strings: the length of every value, and all their
+/// bytes.
+pub(crate) fn lengths_and_data<T: Slice + ?Sized>(values: SliceColumn<T>) -> [ColumnData; 2] {
+    let (offsets, data) = values.into_parts();
+    [ColumnData::U32(lengths(&offsets)), ColumnData::Bytes(data)]
 }
 
-/// The inverse of [`flatten`]. `value` makes a value from its bytes.
-fn unflatten<T>(
-    lengths: &[u32],
-    mut data: &[u8],
+/// The inverse of [`lengths_and_data`].
+fn from_lengths<T: Slice + ?Sized>(
+    lengths: ColumnData,
+    data: ColumnData,
     row_count: usize,
-    value: impl Fn(&[u8]) -> Result<T>,
-) -> Result<Vec<T>> {
-    if lengths.len() != row_count {
-        return Err(wrong_number_of_lengths(lengths.len(), row_count));
+) -> Result<SliceColumn<T>> {
+    let offsets = offsets(&expect_u32(lengths)?, row_count)?;
+    let data = expect_bytes(data)?;
+    if offsets.last().map(|&end| end as usize) != Some(data.len()) {
+        return Err(schema_error(
+            "the lengths of the values do not fit their bytes",
+        ));
     }
-    let mut values = Vec::with_capacity(row_count);
-    for &length in lengths {
-        let (bytes, rest) = data
-            .split_at_checked(length as usize)
-            .ok_or_else(|| schema_error("the lengths of the values exceed their bytes"))?;
-        values.push(value(bytes)?);
-        data = rest;
-    }
-    if !data.is_empty() {
-        return Err(schema_error("there are bytes that belong to no value"));
-    }
-    Ok(values)
+    SliceColumn::from_parts(offsets, data).map_err(|e| match e {
+        ProtiumError::Format(reason) => schema_error(&reason),
+        e => e,
+    })
 }
 
 fn wrong_number_of_lengths(lengths: usize, row_count: usize) -> ProtiumError {
@@ -2349,7 +2340,7 @@ fn offsets(lengths: &[u32], row_count: usize) -> Result<Vec<u32>> {
     Ok(offsets)
 }
 
-fn validate_offsets(offsets: &[u32], values_len: usize) -> Result<()> {
+pub(crate) fn validate_offsets(offsets: &[u32], values_len: usize) -> Result<()> {
     let Some(&last) = offsets.last() else {
         return Err(schema_error("offsets cannot be empty"));
     };
@@ -2510,9 +2501,9 @@ impl LogicalColumn {
             // ---- Simple cases ------------------------------------------------
             Self::Primitive(cd) => Ok(Self::Primitive(cd.slice(start, len)?)),
 
-            Self::Utf8(v) => Ok(Self::Utf8(v[start..start + len].to_vec())),
+            Self::Utf8(v) => Ok(Self::Utf8(slice_values(v, start, len)?)),
 
-            Self::Binary(v) => Ok(Self::Binary(v[start..start + len].to_vec())),
+            Self::Binary(v) => Ok(Self::Binary(slice_values(v, start, len)?)),
 
             // ---- Semantic leaf types -----------------------------------------
             Self::Bool(v) => Ok(Self::Bool(v[start..start + len].to_vec())),
@@ -2723,26 +2714,18 @@ mod slice_tests {
 
     #[test]
     fn slice_utf8() {
-        let col = LogicalColumn::Utf8(vec![
-            "alpha".to_string(),
-            "beta".to_string(),
-            "gamma".to_string(),
-            "delta".to_string(),
-        ]);
+        let col = LogicalColumn::utf8(["alpha", "beta", "gamma", "delta"]).unwrap();
         let s = col.slice(1, 2).unwrap();
-        assert_eq!(
-            s,
-            LogicalColumn::Utf8(vec!["beta".to_string(), "gamma".to_string()])
-        );
+        assert_eq!(s, LogicalColumn::utf8(["beta", "gamma"]).unwrap());
     }
 
     // ---- Binary -------------------------------------------------------------
 
     #[test]
     fn slice_binary() {
-        let col = LogicalColumn::Binary(vec![vec![1, 2], vec![3, 4], vec![5, 6]]);
+        let col = LogicalColumn::binary(vec![vec![1, 2], vec![3, 4], vec![5, 6]]).unwrap();
         let s = col.slice(1, 1).unwrap();
-        assert_eq!(s, LogicalColumn::Binary(vec![vec![3, 4]]));
+        assert_eq!(s, LogicalColumn::binary(vec![vec![3, 4]]).unwrap());
     }
 
     // ---- Nullable -----------------------------------------------------------
@@ -2876,10 +2859,7 @@ mod slice_tests {
             tags: vec![0, 1, 0, 0, 1],
             variants: vec![
                 ("int".to_string(), prim_i32(vec![10, 30, 40])),
-                (
-                    "str".to_string(),
-                    LogicalColumn::Utf8(vec!["a".to_string(), "b".to_string()]),
-                ),
+                ("str".to_string(), LogicalColumn::utf8(["a", "b"]).unwrap()),
             ],
         };
         // Slice rows 1..4 (inclusive end=4, len=3): tags=[1,0,0]
@@ -2892,10 +2872,7 @@ mod slice_tests {
                 tags: vec![1, 0, 0],
                 variants: vec![
                     ("int".to_string(), prim_i32(vec![30, 40])),
-                    (
-                        "str".to_string(),
-                        LogicalColumn::Utf8(vec!["a".to_string()])
-                    ),
+                    ("str".to_string(), LogicalColumn::utf8(["a"]).unwrap()),
                 ],
             }
         );
@@ -2906,22 +2883,14 @@ mod slice_tests {
     #[test]
     fn slice_dict_utf8() {
         let col = LogicalColumn::Dictionary {
-            dictionary: Box::new(LogicalColumn::Utf8(vec![
-                "x".to_string(),
-                "y".to_string(),
-                "z".to_string(),
-            ])),
+            dictionary: Box::new(LogicalColumn::utf8(["x", "y", "z"]).unwrap()),
             indices: vec![0, 1, 2, 0, 1],
         };
         let s = col.slice(1, 3).unwrap();
         assert_eq!(
             s,
             LogicalColumn::Dictionary {
-                dictionary: Box::new(LogicalColumn::Utf8(vec![
-                    "x".to_string(),
-                    "y".to_string(),
-                    "z".to_string(),
-                ])),
+                dictionary: Box::new(LogicalColumn::utf8(["x", "y", "z",]).unwrap()),
                 indices: vec![1, 2, 0],
             }
         );

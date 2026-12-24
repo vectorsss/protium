@@ -54,7 +54,7 @@ use protium::optimizer::Optimizer;
 use protium::schema::encodings::default_encodings;
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, LogicalColumn, LogicalType,
-    ProtiumReader, ProtiumWriter, Schema,
+    ProtiumReader, ProtiumWriter, Schema, Slice, SliceColumn,
 };
 
 // ---------------------------------------------------------------------------
@@ -278,8 +278,8 @@ fn build_synthetic(n: usize) -> FlatDataset {
         "temp".to_string(),
         LogicalColumn::Primitive(ColumnData::F64(temp)),
     );
-    cols.insert("level".to_string(), LogicalColumn::Utf8(level));
-    cols.insert("host".to_string(), LogicalColumn::Utf8(host));
+    cols.insert("level".to_string(), LogicalColumn::utf8(level).unwrap());
+    cols.insert("host".to_string(), LogicalColumn::utf8(host).unwrap());
     cols.insert(
         "maybe_val".to_string(),
         LogicalColumn::Nullable {
@@ -287,7 +287,7 @@ fn build_synthetic(n: usize) -> FlatDataset {
             value: Box::new(LogicalColumn::Primitive(ColumnData::I32(nv))),
         },
     );
-    cols.insert("blob".to_string(), LogicalColumn::Binary(blobs));
+    cols.insert("blob".to_string(), LogicalColumn::binary(blobs).unwrap());
 
     FlatDataset {
         schema,
@@ -625,8 +625,12 @@ fn build_logical_column(
             };
             LogicalColumn::Primitive(cd)
         }
-        LogicalType::Utf8 => LogicalColumn::Utf8(utf8_buf.remove(name).unwrap_or_default()),
-        LogicalType::Binary => LogicalColumn::Binary(bin_buf.remove(name).unwrap_or_default()),
+        LogicalType::Utf8 => {
+            LogicalColumn::utf8(utf8_buf.remove(name).unwrap_or_default()).unwrap()
+        }
+        LogicalType::Binary => {
+            LogicalColumn::binary(bin_buf.remove(name).unwrap_or_default()).unwrap()
+        }
         LogicalType::Nullable { inner } => {
             let present = present_buf.remove(name).unwrap_or_default();
             // Build only the non-null rows as the inner LogicalColumn.
@@ -665,18 +669,20 @@ fn build_logical_column(
                     };
                     LogicalColumn::Primitive(cd)
                 }
-                LogicalType::Utf8 => LogicalColumn::Utf8(utf8_buf.remove(name).unwrap_or_default()),
-                LogicalType::Binary => {
-                    LogicalColumn::Binary(bin_buf.remove(name).unwrap_or_default())
+                LogicalType::Utf8 => {
+                    LogicalColumn::utf8(utf8_buf.remove(name).unwrap_or_default()).unwrap()
                 }
-                _ => LogicalColumn::Utf8(vec![]),
+                LogicalType::Binary => {
+                    LogicalColumn::binary(bin_buf.remove(name).unwrap_or_default()).unwrap()
+                }
+                _ => LogicalColumn::utf8([""; 0]).unwrap(),
             };
             LogicalColumn::Nullable {
                 present,
                 value: Box::new(inner_lc),
             }
         }
-        _ => LogicalColumn::Utf8(vec![]),
+        _ => LogicalColumn::utf8([""; 0]).unwrap(),
     }
 }
 
@@ -1036,10 +1042,7 @@ fn write_pq_col(
                 .expect("utf8 write");
         }
         (LogicalType::Binary, LogicalColumn::Binary(blobs)) => {
-            let data: Vec<ByteArray> = blobs
-                .iter()
-                .map(|b| ByteArray::from(b.as_slice()))
-                .collect();
+            let data: Vec<ByteArray> = blobs.iter().map(ByteArray::from).collect();
             cw.typed::<ByteArrayType>()
                 .write_batch(&data, None, None)
                 .expect("binary write");
@@ -1062,8 +1065,7 @@ fn write_pq_col(
                         .expect("nullable utf8 (recursive) write");
                 }
                 (LogicalType::Binary, LogicalColumn::Binary(blobs)) => {
-                    let expanded =
-                        expand_compact_ba(present, blobs, |b| ByteArray::from(b.as_slice()));
+                    let expanded = expand_compact_ba(present, blobs, |b| ByteArray::from(b));
                     cw.typed::<ByteArrayType>()
                         .write_batch(&expanded, Some(&def), None)
                         .expect("nullable binary (recursive) write");
@@ -1192,15 +1194,16 @@ where
 
 /// Expand compact (non-null-only) slices to full row count for parquet writing,
 /// inserting a default ByteArray at each null position.
-fn expand_compact_ba<T, F>(present: &[bool], compact: &[T], to_ba: F) -> Vec<ByteArray>
-where
-    F: Fn(&T) -> ByteArray,
-{
+fn expand_compact_ba<T: Slice + ?Sized>(
+    present: &[bool],
+    compact: &SliceColumn<T>,
+    to_ba: impl Fn(&T) -> ByteArray,
+) -> Vec<ByteArray> {
     let mut out = Vec::with_capacity(present.len());
     let mut idx = 0usize;
     for &p in present {
         if p {
-            out.push(to_ba(&compact[idx]));
+            out.push(to_ba(compact.get(idx).unwrap()));
             idx += 1;
         } else {
             out.push(ByteArray::default());
@@ -1394,10 +1397,10 @@ fn lc_row_to_avro_value(
             cd_row_to_avro(cd, *data_type, row)
         }
         (LogicalType::Utf8, LogicalColumn::Utf8(v)) => {
-            AvroVal::String(v.get(row).cloned().unwrap_or_default())
+            AvroVal::String(v.get(row).unwrap_or_default().to_owned())
         }
         (LogicalType::Binary, LogicalColumn::Binary(v)) => {
-            AvroVal::Bytes(v.get(row).cloned().unwrap_or_default())
+            AvroVal::Bytes(v.get(row).unwrap_or_default().to_owned())
         }
         // recursive Nullable — inner lc holds only non-null rows (compact)
         (LogicalType::Nullable { inner }, LogicalColumn::Nullable { present, value }) => {
@@ -1413,12 +1416,14 @@ fn lc_row_to_avro_value(
                 (LogicalType::Utf8, LogicalColumn::Utf8(strings)) => AvroVal::Union(
                     1,
                     Box::new(AvroVal::String(
-                        strings.get(idx).cloned().unwrap_or_default(),
+                        strings.get(idx).unwrap_or_default().to_owned(),
                     )),
                 ),
                 (LogicalType::Binary, LogicalColumn::Binary(blobs)) => AvroVal::Union(
                     1,
-                    Box::new(AvroVal::Bytes(blobs.get(idx).cloned().unwrap_or_default())),
+                    Box::new(AvroVal::Bytes(
+                        blobs.get(idx).unwrap_or_default().to_owned(),
+                    )),
                 ),
                 _ => AvroVal::Null,
             }

@@ -71,7 +71,7 @@ fn write_utf8_stripes(path: &Path, stripes: &[Vec<&str>]) {
     let mut w = ProtiumWriter::new(file, schema, &registry).expect("writer");
     for (i, vals) in stripes.iter().enumerate() {
         let strings: Vec<String> = vals.iter().map(|s| s.to_string()).collect();
-        w.write_column("val", LogicalColumn::Utf8(strings))
+        w.write_column("val", LogicalColumn::utf8(strings).unwrap())
             .expect("write");
         if i < stripes.len() - 1 {
             w.finish_stripe().expect("finish_stripe");
@@ -192,13 +192,7 @@ fn filter_t1_distinct_set_roundtrip() {
     let mut w = ProtiumWriter::new(file, schema, &registry).expect("writer");
     w.write_column(
         "col",
-        LogicalColumn::Utf8(vec![
-            "a".to_string(),
-            "b".to_string(),
-            "a".to_string(),
-            "c".to_string(),
-            "b".to_string(),
-        ]),
+        LogicalColumn::utf8(["a", "b", "a", "c", "b"]).unwrap(),
     )
     .expect("write");
     w.finish().expect("finish");
@@ -255,7 +249,7 @@ fn filter_t2_bloom_roundtrip() {
         .expect("bloom");
     // 1000 distinct values → must overflow to Bloom.
     let vals: Vec<String> = (0..1000).map(|i| format!("val_{i:04}")).collect();
-    w.write_column("col", LogicalColumn::Utf8(vals))
+    w.write_column("col", LogicalColumn::utf8(vals).unwrap())
         .expect("write");
     w.finish().expect("finish");
 
@@ -334,13 +328,13 @@ fn filter_t4_equality_prune_bloom() {
         .expect("writer")
         .with_bloom_filters(&["val"])
         .expect("bloom");
-    w.write_column("val", LogicalColumn::Utf8(stripe0))
+    w.write_column("val", LogicalColumn::utf8(stripe0).unwrap())
         .expect("write 0");
     w.finish_stripe().expect("finish_stripe 0");
-    w.write_column("val", LogicalColumn::Utf8(stripe1))
+    w.write_column("val", LogicalColumn::utf8(stripe1).unwrap())
         .expect("write 1");
     w.finish_stripe().expect("finish_stripe 1");
-    w.write_column("val", LogicalColumn::Utf8(stripe2))
+    w.write_column("val", LogicalColumn::utf8(stripe2).unwrap())
         .expect("write 2");
     w.finish().expect("finish");
 
@@ -435,7 +429,7 @@ fn filter_t6_no_false_negatives() {
         .expect("writer")
         .with_bloom_filters(&["val"])
         .expect("bloom");
-    w.write_column("val", LogicalColumn::Utf8(known_values.clone()))
+    w.write_column("val", LogicalColumn::utf8(known_values.clone()).unwrap())
         .expect("write");
     w.finish().expect("finish");
 
@@ -481,7 +475,7 @@ fn filter_t7_filters_disabled() {
         .enumerate()
     {
         let strings: Vec<String> = vals.iter().map(|s| s.to_string()).collect();
-        w.write_column("val", LogicalColumn::Utf8(strings))
+        w.write_column("val", LogicalColumn::utf8(strings).unwrap())
             .expect("write");
         if i < 2 {
             w.finish_stripe().expect("finish_stripe");
@@ -531,28 +525,22 @@ fn filter_t8_mixed_predicate() {
     let mut w = ProtiumWriter::new(file, schema, &registry).expect("writer");
 
     // Stripe 0: s ∈ {a,b}, n ∈ [1..5]  — neither 'x' in s nor n > 10
-    w.write_column(
-        "s",
-        LogicalColumn::Utf8(vec!["a".to_string(), "b".to_string()]),
-    )
-    .expect("write s0");
+    w.write_column("s", LogicalColumn::utf8(["a", "b"]).unwrap())
+        .expect("write s0");
     w.write_column("n", LogicalColumn::Primitive(ColumnData::I64(vec![1, 2])))
         .expect("write n0");
     w.finish_stripe().expect("finish_stripe 0");
 
     // Stripe 1: s ∈ {x}, n ∈ [20..30]  — 'x' in s AND n > 10
-    w.write_column("s", LogicalColumn::Utf8(vec!["x".to_string()]))
+    w.write_column("s", LogicalColumn::utf8(["x"]).unwrap())
         .expect("write s1");
     w.write_column("n", LogicalColumn::Primitive(ColumnData::I64(vec![25])))
         .expect("write n1");
     w.finish_stripe().expect("finish_stripe 1");
 
     // Stripe 2: s ∈ {c,d}, n ∈ [50..60]  — no 'x', but n > 10
-    w.write_column(
-        "s",
-        LogicalColumn::Utf8(vec!["c".to_string(), "d".to_string()]),
-    )
-    .expect("write s2");
+    w.write_column("s", LogicalColumn::utf8(["c", "d"]).unwrap())
+        .expect("write s2");
     w.write_column("n", LogicalColumn::Primitive(ColumnData::I64(vec![55, 56])))
         .expect("write n2");
     w.finish().expect("finish");
@@ -675,18 +663,12 @@ fn filter_t10_catalog_roundtrip() {
         .open_writer(file, schema, &registry)
         .expect("open_writer");
     // Stripe 0: contains 'alpha'.
-    w.write_column(
-        "val",
-        LogicalColumn::Utf8(vec!["alpha".to_string(), "beta".to_string()]),
-    )
-    .expect("write 0");
+    w.write_column("val", LogicalColumn::utf8(["alpha", "beta"]).unwrap())
+        .expect("write 0");
     w.finish_stripe().expect("finish_stripe 0");
     // Stripe 1: does NOT contain 'alpha'.
-    w.write_column(
-        "val",
-        LogicalColumn::Utf8(vec!["gamma".to_string(), "delta".to_string()]),
-    )
-    .expect("write 1");
+    w.write_column("val", LogicalColumn::utf8(["gamma", "delta"]).unwrap())
+        .expect("write 1");
     w.finish().expect("finish");
 
     // Read back via catalog resolver.
@@ -743,7 +725,7 @@ fn filter_t11_filter_might_contain_mmv() {
         .expect("w")
         .with_bloom_filters(&["col"])
         .expect("bloom");
-    w.write_column("col", LogicalColumn::Utf8(vals.clone()))
+    w.write_column("col", LogicalColumn::utf8(vals.clone()).unwrap())
         .expect("write");
     w.finish().expect("finish");
 
@@ -934,7 +916,7 @@ fn filter_t15_dictionary_columns_prune() {
         if i > 0 {
             w.finish_stripe().expect("finish_stripe");
         }
-        w.write_column("d", LogicalColumn::dict_encode_utf8(vec![word.into(); 2]))
+        w.write_column("d", LogicalColumn::dict_encode_utf8([word; 2]).unwrap())
             .expect("write d");
         w.write_column(
             "k",
@@ -947,7 +929,7 @@ fn filter_t15_dictionary_columns_prune() {
             },
         )
         .expect("write k");
-        w.write_column("b", LogicalColumn::Binary(vec![word.into(); 2]))
+        w.write_column("b", LogicalColumn::binary([word; 2]).unwrap())
             .expect("write b");
     }
     w.finish().expect("finish");
@@ -1005,11 +987,11 @@ fn filter_t16_damaged_bloom_is_ignored() {
         .expect("writer")
         .with_bloom_filters(&["val"])
         .expect("bloom");
-    let stripe = |s: usize| (0..400).map(|i| format!("id{}", i * 2 + s)).collect();
-    w.write_column("val", LogicalColumn::Utf8(stripe(0)))
+    let stripe = |s: usize| (0..400).map(move |i| format!("id{}", i * 2 + s));
+    w.write_column("val", LogicalColumn::utf8(stripe(0)).unwrap())
         .expect("write 0");
     w.finish_stripe().expect("finish_stripe");
-    w.write_column("val", LogicalColumn::Utf8(stripe(1)))
+    w.write_column("val", LogicalColumn::utf8(stripe(1)).unwrap())
         .expect("write 1");
     w.finish().expect("finish");
 

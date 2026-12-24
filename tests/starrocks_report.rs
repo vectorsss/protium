@@ -1400,7 +1400,7 @@ fn row_title(values: &[String]) -> Row {
             vec![CoderSpec::new("pcodec")],
         ],
     )]);
-    let col = LogicalColumn::dict_encode_utf8(values.to_vec());
+    let col = LogicalColumn::dict_encode_utf8(values.to_vec()).unwrap();
     Row {
         column: "Title".into(),
         shape: "utf8 medium-card".into(),
@@ -1431,7 +1431,7 @@ fn row_url(values: &[String]) -> Row {
         ],
         vec![CoderSpec::new("zstd").with_param("level", 6)],
     )]);
-    let col = LogicalColumn::Utf8(values.to_vec());
+    let col = LogicalColumn::utf8(values.to_vec()).unwrap();
     Row {
         column: "URL".into(),
         shape: "utf8 high-card".into(),
@@ -1467,7 +1467,7 @@ fn row_search_phrase(values: &[String]) -> Row {
             ],
         ],
     )]);
-    let col = LogicalColumn::dict_encode_utf8(values.to_vec());
+    let col = LogicalColumn::dict_encode_utf8(values.to_vec()).unwrap();
     Row {
         column: "SearchPhrase".into(),
         shape: "utf8 low-card (many empty)".into(),

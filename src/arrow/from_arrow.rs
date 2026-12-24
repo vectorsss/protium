@@ -14,30 +14,30 @@
 //! its place, usually 0 or an empty string, must never end up in a file.
 
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Decimal256Array, DictionaryArray,
-    FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, ListArray, MapArray, PrimitiveArray, StringArray, StructArray,
-    UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
+    Array, ArrayRef, AsArray, BooleanArray, DictionaryArray, FixedSizeBinaryArray,
+    GenericByteArray, Int32Array, ListArray, MapArray, StructArray, UInt32Array, UnionArray,
 };
 use arrow::datatypes::{
-    ArrowPrimitiveType, DataType as ArrowDataType, DurationMicrosecondType,
-    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Time32MillisecondType,
-    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, UInt32Type, UnionMode,
+    ArrowPrimitiveType, BinaryType, ByteArrayType, DataType as ArrowDataType, Date32Type,
+    Date64Type, Decimal128Type, Decimal256Type, DurationMicrosecondType, DurationMillisecondType,
+    DurationNanosecondType, DurationSecondType, Float16Type, Float32Type, Float64Type, Int8Type,
+    Int16Type, Int32Type, Int64Type, Time32MillisecondType, Time32SecondType,
+    Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type, UnionMode, Utf8Type,
 };
 
 use crate::core::I256;
 use crate::core::coder::ColumnData;
 use crate::core::error::{ProtiumError, Result};
-use crate::core::schema::{FieldSpec, LogicalColumn, LogicalType};
+use crate::core::schema::{DateUnit, FieldSpec, LogicalColumn, LogicalType, TimeUnit};
+use crate::core::slices::{Slice, SliceColumn};
 
 /// Convert an Arrow [`ArrayRef`] to a Protium [`LogicalColumn`].
 ///
 /// The `hint` parameter provides the target Protium `LogicalType`, which is
 /// used to guide the conversion (e.g., to distinguish `Dictionary`
 /// from `Primitive` or `Utf8` values).
-///
-/// When `hint` is `None`, the conversion is purely Arrow-schema-driven and
-/// always produces recursive-shaped output.
 ///
 /// # Inverse direction note
 ///
@@ -49,327 +49,181 @@ pub fn from_arrow_array(array: &ArrayRef, hint: &LogicalType) -> Result<LogicalC
 }
 
 fn from_arrow_inner(array: &ArrayRef, hint: &LogicalType) -> Result<LogicalColumn> {
-    // Check if the array has nulls; if so, wrap in Nullable
-    // UNLESS the hint is already Nullable (then extract present from the
-    // null buffer and delegate to the inner type).
     if let LogicalType::Nullable { inner } = hint {
         return from_arrow_nullable(array, inner);
     }
-
     if array.null_count() > 0 {
         return Err(null_err(array));
     }
-
+    if let Some(column) = leaf(array, hint, None)? {
+        return Ok(column);
+    }
     match (array.data_type(), hint) {
-        // ------------------------------------------------------------------ //
-        // Primitive types                                                     //
-        // ------------------------------------------------------------------ //
-        (ArrowDataType::Int8, LogicalType::Primitive { .. }) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Int8Array>()
-                .ok_or_else(|| type_err("Int8"))?;
-            Ok(LogicalColumn::Primitive(ColumnData::I8(
-                arr.values().to_vec(),
-            )))
-        }
-        (ArrowDataType::Int16, LogicalType::Primitive { .. }) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Int16Array>()
-                .ok_or_else(|| type_err("Int16"))?;
-            Ok(LogicalColumn::Primitive(ColumnData::I16(
-                arr.values().to_vec(),
-            )))
-        }
-        (ArrowDataType::Int32, LogicalType::Primitive { .. }) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .ok_or_else(|| type_err("Int32"))?;
-            Ok(LogicalColumn::Primitive(ColumnData::I32(
-                arr.values().to_vec(),
-            )))
-        }
-        (ArrowDataType::Int64, LogicalType::Primitive { .. }) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .ok_or_else(|| type_err("Int64"))?;
-            Ok(LogicalColumn::Primitive(ColumnData::I64(
-                arr.values().to_vec(),
-            )))
-        }
-        (ArrowDataType::UInt8, LogicalType::Primitive { .. }) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<UInt8Array>()
-                .ok_or_else(|| type_err("UInt8"))?;
-            Ok(LogicalColumn::Primitive(ColumnData::U8(
-                arr.values().to_vec(),
-            )))
-        }
-        (ArrowDataType::UInt16, LogicalType::Primitive { .. }) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<UInt16Array>()
-                .ok_or_else(|| type_err("UInt16"))?;
-            Ok(LogicalColumn::Primitive(ColumnData::U16(
-                arr.values().to_vec(),
-            )))
-        }
-        (ArrowDataType::UInt32, LogicalType::Primitive { .. }) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .ok_or_else(|| type_err("UInt32"))?;
-            Ok(LogicalColumn::Primitive(ColumnData::U32(
-                arr.values().to_vec(),
-            )))
-        }
-        (ArrowDataType::UInt64, LogicalType::Primitive { .. }) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .ok_or_else(|| type_err("UInt64"))?;
-            Ok(LogicalColumn::Primitive(ColumnData::U64(
-                arr.values().to_vec(),
-            )))
-        }
-        (ArrowDataType::Float16, LogicalType::Primitive { .. }) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Float16Array>()
-                .ok_or_else(|| type_err("Float16"))?;
-            Ok(LogicalColumn::Primitive(ColumnData::F16(
-                arr.values().to_vec(),
-            )))
-        }
-        (ArrowDataType::Float32, LogicalType::Primitive { .. }) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Float32Array>()
-                .ok_or_else(|| type_err("Float32"))?;
-            Ok(LogicalColumn::Primitive(ColumnData::F32(
-                arr.values().to_vec(),
-            )))
-        }
-        (ArrowDataType::Float64, LogicalType::Primitive { .. }) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .ok_or_else(|| type_err("Float64"))?;
-            Ok(LogicalColumn::Primitive(ColumnData::F64(
-                arr.values().to_vec(),
-            )))
-        }
-
-        // ------------------------------------------------------------------ //
-        // Utf8 and Binary                                                     //
-        // ------------------------------------------------------------------ //
-        (ArrowDataType::Utf8, LogicalType::Utf8) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| type_err("Utf8"))?;
-            let strings: Vec<String> = (0..arr.len()).map(|i| arr.value(i).to_string()).collect();
-            Ok(LogicalColumn::Utf8(strings))
-        }
-        (ArrowDataType::Binary, LogicalType::Binary) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .ok_or_else(|| type_err("Binary"))?;
-            let blobs: Vec<Vec<u8>> = (0..arr.len()).map(|i| arr.value(i).to_vec()).collect();
-            Ok(LogicalColumn::Binary(blobs))
-        }
-
-        // ------------------------------------------------------------------ //
-        // List                                                                //
-        // ------------------------------------------------------------------ //
         (ArrowDataType::List(_), LogicalType::List { inner }) => from_arrow_list(array, inner),
-
-        // ------------------------------------------------------------------ //
-        // Map                                                                 //
-        // ------------------------------------------------------------------ //
-        (
-            ArrowDataType::Map(_, _),
-            LogicalType::Map {
-                key: key_lt,
-                value: val_lt,
-            },
-        ) => from_arrow_map(array, key_lt, val_lt),
-
-        // ------------------------------------------------------------------ //
-        // Struct                                                              //
-        // ------------------------------------------------------------------ //
-        (
-            ArrowDataType::Struct(_),
-            LogicalType::Struct {
-                fields: spec_fields,
-            },
-        ) => from_arrow_struct(array, spec_fields),
-
-        // ------------------------------------------------------------------ //
-        // Union (dense)                                                       //
-        // ------------------------------------------------------------------ //
+        (ArrowDataType::Map(_, _), LogicalType::Map { key, value }) => {
+            from_arrow_map(array, key, value)
+        }
+        (ArrowDataType::Struct(_), LogicalType::Struct { fields }) => {
+            from_arrow_struct(array, fields)
+        }
         (ArrowDataType::Union(_, UnionMode::Dense), LogicalType::Union { variants }) => {
             from_arrow_union(array, variants)
         }
-
-        // ------------------------------------------------------------------ //
-        // Dictionary{inner} — recursive                                   //
-        // ------------------------------------------------------------------ //
         (ArrowDataType::Dictionary(_, _), LogicalType::Dictionary { inner }) => {
             from_arrow_dict(array, inner)
         }
-
-        // ------------------------------------------------------------------ //
-        // Semantic types                                                       //
-        // ------------------------------------------------------------------ //
-        (ArrowDataType::Boolean, LogicalType::Bool) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .ok_or_else(|| type_err("Boolean"))?;
-            Ok(LogicalColumn::Bool(arr.values().iter().collect()))
-        }
-
-        (ArrowDataType::Decimal128(_, _), LogicalType::Decimal128 { .. }) => {
-            use arrow::array::Decimal128Array;
-            let arr = array
-                .as_any()
-                .downcast_ref::<Decimal128Array>()
-                .ok_or_else(|| type_err("Decimal128"))?;
-            let values: Vec<i128> = (0..arr.len()).map(|i| arr.value(i)).collect();
-            Ok(LogicalColumn::Decimal128 { values })
-        }
-
-        (
-            ArrowDataType::Date32,
-            LogicalType::Date {
-                unit: crate::core::schema::DateUnit::Days,
-            },
-        ) => {
-            use arrow::array::Date32Array;
-            let arr = array
-                .as_any()
-                .downcast_ref::<Date32Array>()
-                .ok_or_else(|| type_err("Date32"))?;
-            let values: Vec<i32> = arr.values().to_vec();
-            Ok(LogicalColumn::Date32 { values })
-        }
-
-        (
-            ArrowDataType::Date64,
-            LogicalType::Date {
-                unit: crate::core::schema::DateUnit::Millis,
-            },
-        ) => {
-            use arrow::array::Date64Array;
-            let arr = array
-                .as_any()
-                .downcast_ref::<Date64Array>()
-                .ok_or_else(|| type_err("Date64"))?;
-            let values: Vec<i64> = arr.values().to_vec();
-            Ok(LogicalColumn::Date64 { values })
-        }
-
-        (ArrowDataType::Timestamp(_, _), LogicalType::Datetime { unit, .. }) => {
-            use crate::core::schema::TimeUnit;
-            use arrow::array::{
-                TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-                TimestampSecondArray,
-            };
-            let values: Vec<i64> = match unit {
-                TimeUnit::Seconds => array
-                    .as_any()
-                    .downcast_ref::<TimestampSecondArray>()
-                    .ok_or_else(|| type_err("TimestampSecond"))?
-                    .values()
-                    .to_vec(),
-                TimeUnit::Millis => array
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .ok_or_else(|| type_err("TimestampMillisecond"))?
-                    .values()
-                    .to_vec(),
-                TimeUnit::Micros => array
-                    .as_any()
-                    .downcast_ref::<TimestampMicrosecondArray>()
-                    .ok_or_else(|| type_err("TimestampMicrosecond"))?
-                    .values()
-                    .to_vec(),
-                TimeUnit::Nanos => array
-                    .as_any()
-                    .downcast_ref::<TimestampNanosecondArray>()
-                    .ok_or_else(|| type_err("TimestampNanosecond"))?
-                    .values()
-                    .to_vec(),
-            };
-            Ok(LogicalColumn::Datetime { values })
-        }
-
-        (ArrowDataType::Time32(_) | ArrowDataType::Time64(_), LogicalType::Time { unit }) => {
-            use crate::core::schema::TimeUnit;
-            Ok(LogicalColumn::Time {
-                values: match unit {
-                    TimeUnit::Seconds => widened::<Time32SecondType>(array)?,
-                    TimeUnit::Millis => widened::<Time32MillisecondType>(array)?,
-                    TimeUnit::Micros => widened::<Time64MicrosecondType>(array)?,
-                    TimeUnit::Nanos => widened::<Time64NanosecondType>(array)?,
-                },
-            })
-        }
-
-        (ArrowDataType::Duration(_), LogicalType::Duration { unit }) => {
-            use crate::core::schema::TimeUnit;
-            Ok(LogicalColumn::Duration {
-                values: match unit {
-                    TimeUnit::Seconds => widened::<DurationSecondType>(array)?,
-                    TimeUnit::Millis => widened::<DurationMillisecondType>(array)?,
-                    TimeUnit::Micros => widened::<DurationMicrosecondType>(array)?,
-                    TimeUnit::Nanos => widened::<DurationNanosecondType>(array)?,
-                },
-            })
-        }
-
-        (ArrowDataType::Decimal256(_, _), LogicalType::Decimal256 { .. }) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Decimal256Array>()
-                .ok_or_else(|| type_err("Decimal256"))?;
-            let values = arr
-                .values()
-                .iter()
-                .map(|v| {
-                    let (low, high) = v.to_parts();
-                    I256::from_parts(high, low)
-                })
-                .collect();
-            Ok(LogicalColumn::Decimal256 { values })
-        }
-
-        (ArrowDataType::FixedSizeBinary(16), LogicalType::Uuid) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<FixedSizeBinaryArray>()
-                .ok_or_else(|| type_err("FixedSizeBinary"))?;
-            let values = (0..arr.len())
-                .map(|row| arr.value(row).try_into().map(u128::from_be_bytes))
-                .collect::<std::result::Result<_, _>>()
-                .map_err(|_| type_err("FixedSizeBinary(16)"))?;
-            Ok(LogicalColumn::Uuid(values))
-        }
-
-        // ------------------------------------------------------------------ //
-        // Type mismatch                                                       //
-        // ------------------------------------------------------------------ //
         _ => Err(ProtiumError::Format(format!(
             "from_arrow_array: Arrow type {} does not match Protium hint {hint:?}",
             array.data_type()
         ))),
     }
+}
+
+/// The values of a column whose type has no other types inside, or `None` for other types.
+/// Only the rows that are `present`, if given.
+fn leaf(
+    array: &ArrayRef,
+    lt: &LogicalType,
+    present: Option<&[bool]>,
+) -> Result<Option<LogicalColumn>> {
+    use ArrowDataType as A;
+    use LogicalColumn as LC;
+    use LogicalType as LT;
+    macro_rules! primitive {
+        ($variant:ident, $type:ty) => {
+            LC::Primitive(ColumnData::$variant(numbers::<$type>(array, present)?))
+        };
+    }
+    Ok(Some(match (array.data_type(), lt) {
+        (A::Int8, LT::Primitive { .. }) => primitive!(I8, Int8Type),
+        (A::Int16, LT::Primitive { .. }) => primitive!(I16, Int16Type),
+        (A::Int32, LT::Primitive { .. }) => primitive!(I32, Int32Type),
+        (A::Int64, LT::Primitive { .. }) => primitive!(I64, Int64Type),
+        (A::UInt8, LT::Primitive { .. }) => primitive!(U8, UInt8Type),
+        (A::UInt16, LT::Primitive { .. }) => primitive!(U16, UInt16Type),
+        (A::UInt32, LT::Primitive { .. }) => primitive!(U32, UInt32Type),
+        (A::UInt64, LT::Primitive { .. }) => primitive!(U64, UInt64Type),
+        (A::Float16, LT::Primitive { .. }) => primitive!(F16, Float16Type),
+        (A::Float32, LT::Primitive { .. }) => primitive!(F32, Float32Type),
+        (A::Float64, LT::Primitive { .. }) => primitive!(F64, Float64Type),
+        (A::Utf8, LT::Utf8) => LC::Utf8(slices::<str, Utf8Type>(array, present)?),
+        (A::Binary, LT::Binary) => LC::Binary(slices::<[u8], BinaryType>(array, present)?),
+        (A::Boolean, LT::Bool) => {
+            let values: &BooleanArray = array.as_boolean();
+            LC::Bool(chosen(values.values().iter(), present))
+        }
+        (A::Decimal128(_, _), LT::Decimal128 { .. }) => LC::Decimal128 {
+            values: numbers::<Decimal128Type>(array, present)?,
+        },
+        (A::Decimal256(_, _), LT::Decimal256 { .. }) => {
+            let values = numbers::<Decimal256Type>(array, present)?.into_iter();
+            let values = values.map(|v| {
+                let (low, high) = v.to_parts();
+                I256::from_parts(high, low)
+            });
+            LC::Decimal256 {
+                values: values.collect(),
+            }
+        }
+        (
+            A::Date32,
+            LT::Date {
+                unit: DateUnit::Days,
+            },
+        ) => LC::Date32 {
+            values: numbers::<Date32Type>(array, present)?,
+        },
+        (
+            A::Date64,
+            LT::Date {
+                unit: DateUnit::Millis,
+            },
+        ) => LC::Date64 {
+            values: numbers::<Date64Type>(array, present)?,
+        },
+        (A::Timestamp(_, _), LT::Datetime { unit, .. }) => LC::Datetime {
+            values: match unit {
+                TimeUnit::Seconds => numbers::<TimestampSecondType>(array, present)?,
+                TimeUnit::Millis => numbers::<TimestampMillisecondType>(array, present)?,
+                TimeUnit::Micros => numbers::<TimestampMicrosecondType>(array, present)?,
+                TimeUnit::Nanos => numbers::<TimestampNanosecondType>(array, present)?,
+            },
+        },
+        (A::Time32(_) | A::Time64(_), LT::Time { unit }) => LC::Time {
+            values: match unit {
+                TimeUnit::Seconds => widened(numbers::<Time32SecondType>(array, present)?),
+                TimeUnit::Millis => widened(numbers::<Time32MillisecondType>(array, present)?),
+                TimeUnit::Micros => numbers::<Time64MicrosecondType>(array, present)?,
+                TimeUnit::Nanos => numbers::<Time64NanosecondType>(array, present)?,
+            },
+        },
+        (A::Duration(_), LT::Duration { unit }) => LC::Duration {
+            values: match unit {
+                TimeUnit::Seconds => numbers::<DurationSecondType>(array, present)?,
+                TimeUnit::Millis => numbers::<DurationMillisecondType>(array, present)?,
+                TimeUnit::Micros => numbers::<DurationMicrosecondType>(array, present)?,
+                TimeUnit::Nanos => numbers::<DurationNanosecondType>(array, present)?,
+            },
+        },
+        (A::FixedSizeBinary(16), LT::Uuid) => {
+            let values: &FixedSizeBinaryArray = array.as_fixed_size_binary();
+            let values = (0..values.len()).map(|row| {
+                let bytes = values.value(row).try_into();
+                bytes.map(u128::from_be_bytes).unwrap_or_default()
+            });
+            LC::Uuid(chosen(values, present))
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// The values of the rows that are `present`. All if there is no such list.
+fn chosen<T>(values: impl Iterator<Item = T>, present: Option<&[bool]>) -> Vec<T> {
+    match present {
+        None => values.collect(),
+        Some(present) => {
+            let present = values.zip(present).filter(|(_, p)| **p);
+            present.map(|(value, _)| value).collect()
+        }
+    }
+}
+
+fn numbers<T: ArrowPrimitiveType>(
+    array: &ArrayRef,
+    present: Option<&[bool]>,
+) -> Result<Vec<T::Native>> {
+    let array = array.as_primitive_opt::<T>().ok_or_else(|| {
+        let expected = T::DATA_TYPE;
+        ProtiumError::Format(format!(
+            "from_arrow: the schema says {expected}, but the values are {}",
+            array.data_type()
+        ))
+    })?;
+    Ok(match present {
+        None => array.values().to_vec(),
+        present => chosen(array.values().iter().copied(), present),
+    })
+}
+
+fn widened(values: Vec<i32>) -> Vec<i64> {
+    values.into_iter().map(i64::from).collect()
+}
+
+fn slices<S: Slice + ?Sized, T: ByteArrayType<Offset = i32, Native: AsRef<S>>>(
+    array: &ArrayRef,
+    present: Option<&[bool]>,
+) -> Result<SliceColumn<S>> {
+    let array: &GenericByteArray<T> = array.as_bytes();
+    if let Some(present) = present {
+        return SliceColumn::from_values(
+            chosen(0..array.len(), Some(present))
+                .into_iter()
+                .map(|row| array.value(row)),
+        );
+    }
+    let (offsets, start, len) = rebase_offsets(array.offsets())?;
+    let data = array.value_data()[start..start + len].to_vec();
+    SliceColumn::from_parts(offsets, data)
 }
 
 // ---------------------------------------------------------------------------
@@ -382,205 +236,28 @@ fn from_arrow_nullable(array: &ArrayRef, inner_lt: &LogicalType) -> Result<Logic
         ArrowDataType::Dictionary(_, _) => array.logical_nulls(),
         _ => array.nulls().cloned(),
     };
-    let present: Vec<bool> = match &nulls {
-        Some(nulls) => nulls.iter().collect(),
-        None => vec![true; array.len()],
-    };
-
-    // Build compact inner column: only the valid rows.
-    if nulls.is_none_or(|n| n.null_count() == 0) {
-        // No nulls: all rows present, inner column = full column
-        let inner_col = from_arrow_inner(array, inner_lt)?;
+    let nulls = nulls.filter(|nulls| nulls.null_count() > 0);
+    let Some(nulls) = nulls else {
         return Ok(LogicalColumn::Nullable {
-            present,
-            value: Box::new(inner_col),
+            present: vec![true; array.len()],
+            value: Box::new(from_arrow_inner(array, inner_lt)?),
         });
-    }
-
-    // Extract only valid rows to form compact inner.
-    let compact = extract_valid_rows(array, inner_lt, &present)?;
+    };
+    let present: Vec<bool> = nulls.iter().collect();
+    let value = match leaf(array, inner_lt, Some(&present))? {
+        Some(value) => value,
+        None => {
+            // Leave out the other rows first.
+            let rows = chosen(0..array.len() as u32, Some(&present));
+            let array = arrow::compute::take(array.as_ref(), &UInt32Array::from(rows), None)
+                .map_err(|e| ProtiumError::Format(format!("arrow::compute::take: {e}")))?;
+            from_arrow_inner(&array, inner_lt)?
+        }
+    };
     Ok(LogicalColumn::Nullable {
         present,
-        value: Box::new(compact),
+        value: Box::new(value),
     })
-}
-
-/// Extract only the rows where `present[i] == true` from an Arrow array,
-/// returning a compact LogicalColumn.
-fn extract_valid_rows(
-    array: &ArrayRef,
-    lt: &LogicalType,
-    present: &[bool],
-) -> Result<LogicalColumn> {
-    match (array.data_type(), lt) {
-        (ArrowDataType::Int8, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Int8Array>()
-                .ok_or_else(|| type_err("Int8"))?;
-            let v: Vec<i8> = present
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &p)| if p { Some(arr.value(i)) } else { None })
-                .collect();
-            Ok(LogicalColumn::Primitive(ColumnData::I8(v)))
-        }
-        (ArrowDataType::Int16, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Int16Array>()
-                .ok_or_else(|| type_err("Int16"))?;
-            let v: Vec<i16> = present
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &p)| if p { Some(arr.value(i)) } else { None })
-                .collect();
-            Ok(LogicalColumn::Primitive(ColumnData::I16(v)))
-        }
-        (ArrowDataType::Int32, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .ok_or_else(|| type_err("Int32"))?;
-            let v: Vec<i32> = present
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &p)| if p { Some(arr.value(i)) } else { None })
-                .collect();
-            Ok(LogicalColumn::Primitive(ColumnData::I32(v)))
-        }
-        (ArrowDataType::Int64, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .ok_or_else(|| type_err("Int64"))?;
-            let v: Vec<i64> = present
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &p)| if p { Some(arr.value(i)) } else { None })
-                .collect();
-            Ok(LogicalColumn::Primitive(ColumnData::I64(v)))
-        }
-        (ArrowDataType::UInt8, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<UInt8Array>()
-                .ok_or_else(|| type_err("UInt8"))?;
-            let v: Vec<u8> = present
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &p)| if p { Some(arr.value(i)) } else { None })
-                .collect();
-            Ok(LogicalColumn::Primitive(ColumnData::U8(v)))
-        }
-        (ArrowDataType::UInt16, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<UInt16Array>()
-                .ok_or_else(|| type_err("UInt16"))?;
-            let v: Vec<u16> = present
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &p)| if p { Some(arr.value(i)) } else { None })
-                .collect();
-            Ok(LogicalColumn::Primitive(ColumnData::U16(v)))
-        }
-        (ArrowDataType::UInt32, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .ok_or_else(|| type_err("UInt32"))?;
-            let v: Vec<u32> = present
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &p)| if p { Some(arr.value(i)) } else { None })
-                .collect();
-            Ok(LogicalColumn::Primitive(ColumnData::U32(v)))
-        }
-        (ArrowDataType::UInt64, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .ok_or_else(|| type_err("UInt64"))?;
-            let v: Vec<u64> = present
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &p)| if p { Some(arr.value(i)) } else { None })
-                .collect();
-            Ok(LogicalColumn::Primitive(ColumnData::U64(v)))
-        }
-        (ArrowDataType::Float32, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Float32Array>()
-                .ok_or_else(|| type_err("Float32"))?;
-            let v: Vec<f32> = present
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &p)| if p { Some(arr.value(i)) } else { None })
-                .collect();
-            Ok(LogicalColumn::Primitive(ColumnData::F32(v)))
-        }
-        (ArrowDataType::Float64, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .ok_or_else(|| type_err("Float64"))?;
-            let v: Vec<f64> = present
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &p)| if p { Some(arr.value(i)) } else { None })
-                .collect();
-            Ok(LogicalColumn::Primitive(ColumnData::F64(v)))
-        }
-        (ArrowDataType::Utf8, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| type_err("Utf8"))?;
-            let v: Vec<String> = present
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &p)| {
-                    if p {
-                        Some(arr.value(i).to_string())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            Ok(LogicalColumn::Utf8(v))
-        }
-        (ArrowDataType::Binary, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .ok_or_else(|| type_err("Binary"))?;
-            let v: Vec<Vec<u8>> = present
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &p)| if p { Some(arr.value(i).to_vec()) } else { None })
-                .collect();
-            Ok(LogicalColumn::Binary(v))
-        }
-        _ => {
-            // For complex types, we need to filter rows. Use a simple index-based approach.
-            // Build a new array from valid rows only, then convert.
-            // This is less efficient but correct for nested types.
-            let valid_indices: Vec<usize> = present
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &p)| if p { Some(i) } else { None })
-                .collect();
-            let compact_arr = arrow::compute::take(
-                array.as_ref(),
-                &UInt32Array::from(valid_indices.iter().map(|&i| i as u32).collect::<Vec<_>>()),
-                None,
-            )
-            .map_err(|e| ProtiumError::Format(format!("arrow::compute::take: {e}")))?;
-            from_arrow_inner(&compact_arr, lt)
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -784,18 +461,6 @@ fn null_err(array: &ArrayRef) -> ProtiumError {
     ))
 }
 
-/// The numbers of an array, as `i64`.
-fn widened<T: ArrowPrimitiveType>(array: &ArrayRef) -> Result<Vec<i64>>
-where
-    T::Native: Into<i64>,
-{
-    let arr = array
-        .as_any()
-        .downcast_ref::<PrimitiveArray<T>>()
-        .ok_or_else(|| type_err("a time in the unit of the schema"))?;
-    Ok(arr.values().iter().map(|&v| v.into()).collect())
-}
-
 fn type_err(expected: &str) -> ProtiumError {
     ProtiumError::Format(format!(
         "from_arrow: expected {expected} but got a different array type"
@@ -814,7 +479,7 @@ mod tests {
     use crate::core::schema::FieldSpec;
 
     fn roundtrip(col: LogicalColumn, lt: LogicalType) -> LogicalColumn {
-        let arr = to_arrow_array(&col, &lt).unwrap();
+        let arr = to_arrow_array(col, &lt).unwrap();
         from_arrow_array(&arr, &lt).unwrap()
     }
 
@@ -921,14 +586,14 @@ mod tests {
 
     #[test]
     fn rt_utf8() {
-        let col = LogicalColumn::Utf8(vec!["hello".into(), "world".into(), "".into()]);
+        let col = LogicalColumn::utf8(["hello", "world", ""]).unwrap();
         let lt = LogicalType::Utf8;
         assert_eq!(roundtrip(col.clone(), lt), col);
     }
 
     #[test]
     fn rt_binary() {
-        let col = LogicalColumn::Binary(vec![vec![1, 2, 3], vec![], vec![255]]);
+        let col = LogicalColumn::binary(vec![vec![1, 2, 3], vec![], vec![255]]).unwrap();
         let lt = LogicalType::Binary;
         assert_eq!(roundtrip(col.clone(), lt), col);
     }
@@ -969,7 +634,7 @@ mod tests {
     fn rt_nullable_utf8_with_nulls() {
         let col = LogicalColumn::Nullable {
             present: vec![true, false, true],
-            value: Box::new(LogicalColumn::Utf8(vec!["hello".into(), "world".into()])),
+            value: Box::new(LogicalColumn::utf8(["hello", "world"]).unwrap()),
         };
         let lt = LogicalType::Nullable {
             inner: Box::new(LogicalType::Utf8),
@@ -981,7 +646,7 @@ mod tests {
     fn rt_nullable_binary_with_nulls() {
         let col = LogicalColumn::Nullable {
             present: vec![false, true, true],
-            value: Box::new(LogicalColumn::Binary(vec![vec![1, 2], vec![3, 4, 5]])),
+            value: Box::new(LogicalColumn::binary(vec![vec![1, 2], vec![3, 4, 5]]).unwrap()),
         };
         let lt = LogicalType::Nullable {
             inner: Box::new(LogicalType::Binary),
@@ -1011,7 +676,7 @@ mod tests {
     fn rt_list_utf8_with_empty() {
         let col = LogicalColumn::List {
             offsets: vec![0, 2, 2],
-            values: Box::new(LogicalColumn::Utf8(vec!["a".into(), "b".into()])),
+            values: Box::new(LogicalColumn::utf8(["a", "b"]).unwrap()),
         };
         let lt = LogicalType::List {
             inner: Box::new(LogicalType::Utf8),
@@ -1027,11 +692,7 @@ mod tests {
     fn rt_map_utf8_to_i64() {
         let col = LogicalColumn::Map {
             offsets: vec![0, 2, 3],
-            keys: Box::new(LogicalColumn::Utf8(vec![
-                "a".into(),
-                "b".into(),
-                "c".into(),
-            ])),
+            keys: Box::new(LogicalColumn::utf8(["a", "b", "c"]).unwrap()),
             values: Box::new(LogicalColumn::Primitive(ColumnData::I64(vec![10, 20, 30]))),
         };
         let lt = LogicalType::Map {
@@ -1055,10 +716,7 @@ mod tests {
                     "id".into(),
                     LogicalColumn::Primitive(ColumnData::I32(vec![1, 2, 3])),
                 ),
-                (
-                    "name".into(),
-                    LogicalColumn::Utf8(vec!["a".into(), "b".into(), "c".into()]),
-                ),
+                ("name".into(), LogicalColumn::utf8(["a", "b", "c"]).unwrap()),
             ],
         };
         let lt = LogicalType::Struct {
@@ -1083,10 +741,7 @@ mod tests {
                     "int_val".into(),
                     LogicalColumn::Primitive(ColumnData::I32(vec![10, 30])),
                 ),
-                (
-                    "str_val".into(),
-                    LogicalColumn::Utf8(vec!["x".into(), "y".into()]),
-                ),
+                ("str_val".into(), LogicalColumn::utf8(["x", "y"]).unwrap()),
             ],
         };
         let lt = LogicalType::Union {
@@ -1131,7 +786,7 @@ mod tests {
     #[test]
     fn rt_dict_utf8() {
         let col = LogicalColumn::Dictionary {
-            dictionary: Box::new(LogicalColumn::Utf8(vec!["apple".into(), "banana".into()])),
+            dictionary: Box::new(LogicalColumn::utf8(["apple", "banana"]).unwrap()),
             indices: vec![0, 1, 0],
         };
         let lt = LogicalType::Dictionary {
@@ -1198,7 +853,7 @@ mod tests {
             value: Box::new(compact_inner_list),
         };
 
-        let arr = to_arrow_array(&col, &lt).unwrap();
+        let arr = to_arrow_array(col.clone(), &lt).unwrap();
         assert_eq!(arr.len(), 3);
         assert_eq!(arr.null_count(), 1);
         let back = from_arrow_array(&arr, &lt).unwrap();
@@ -1215,11 +870,8 @@ mod tests {
                 data_type: HDataType::I64,
             })
         };
-        let text = |n: usize| {
-            Box::new(LogicalColumn::Utf8(
-                (0..n).map(|i| format!("v{i}")).collect(),
-            ))
-        };
+        let text =
+            |n: usize| Box::new(LogicalColumn::utf8((0..n).map(|i| format!("v{i}"))).unwrap());
         let offsets = vec![0u32, 2, 2, 5, 6, 9, 9];
         let list = LogicalColumn::List {
             offsets: offsets.clone(),
@@ -1271,13 +923,126 @@ mod tests {
             ),
         ];
         for (column, lt) in cases {
-            let array = to_arrow_array(&column, &lt).unwrap();
+            let array = to_arrow_array(column.clone(), &lt).unwrap();
             for (start, len) in [(0, 6), (0, 3), (2, 3), (4, 2), (6, 0)] {
                 let slice = array.slice(start, len);
                 let back = from_arrow_array(&slice, &lt).unwrap();
-                let again = to_arrow_array(&back, &lt).unwrap();
+                let again = to_arrow_array(back.clone(), &lt).unwrap();
                 assert_eq!(&again, &slice, "{lt:?} rows {start}+{len}");
             }
+        }
+    }
+
+    /// Rows that are null, with types inside that need a value there.
+    #[test]
+    fn nulls_around_every_type() {
+        use LogicalColumn as LC;
+        use LogicalType as LT;
+        let number = LT::Primitive {
+            data_type: HDataType::I64,
+        };
+        let numbers = |v: Vec<i64>| LC::Primitive(ColumnData::I64(v));
+        let nullable = |lt: LogicalType| LT::Nullable {
+            inner: Box::new(lt),
+        };
+        // Columns of `n` rows.
+        type MakeColumn<'a> = Box<dyn Fn(usize) -> LogicalColumn + 'a>;
+        let row_numbers = |n: usize| (0..n as i64).collect::<Vec<_>>();
+        let texts = |n: usize| LC::utf8((0..n).map(|i| "é".repeat(i))).unwrap();
+        let types: Vec<(LogicalType, MakeColumn)> = vec![
+            (number.clone(), Box::new(|n| numbers(row_numbers(n)))),
+            (LT::Utf8, Box::new(texts)),
+            (
+                LT::Binary,
+                Box::new(|n| LC::binary(vec![b"ab"; n]).unwrap()),
+            ),
+            (LT::Bool, Box::new(|n| LC::Bool(vec![true; n]))),
+            (LT::Uuid, Box::new(|n| LC::Uuid(vec![u128::MAX; n]))),
+            (
+                nullable(LT::Utf8),
+                Box::new(|n| LC::Nullable {
+                    present: (0..n).map(|i| i % 2 == 1).collect(),
+                    value: Box::new(texts(n / 2)),
+                }),
+            ),
+            (
+                LT::List {
+                    inner: Box::new(LT::Utf8),
+                },
+                Box::new(|n| LC::List {
+                    offsets: (0..=n as u32).collect(),
+                    values: Box::new(texts(n)),
+                }),
+            ),
+            (
+                LT::Map {
+                    key: Box::new(LT::Utf8),
+                    value: Box::new(number.clone()),
+                },
+                Box::new(|n| LC::Map {
+                    offsets: (0..=n as u32).map(|i| i * 2).collect(),
+                    keys: Box::new(texts(2 * n)),
+                    values: Box::new(numbers(row_numbers(2 * n))),
+                }),
+            ),
+            (
+                LT::Dictionary {
+                    inner: Box::new(LT::Utf8),
+                },
+                Box::new(|n| LC::dict_encode_utf8((0..n).map(|i| format!("{}", i % 2))).unwrap()),
+            ),
+            (
+                LT::Union {
+                    variants: vec![("n".into(), number.clone()), ("t".into(), LT::Utf8)],
+                },
+                Box::new(|n| LC::Union {
+                    tags: vec![1; n],
+                    variants: vec![("n".into(), numbers(vec![])), ("t".into(), texts(n))],
+                }),
+            ),
+        ];
+        // A struct with all of them.
+        let fields = types
+            .iter()
+            .enumerate()
+            .map(|(i, (lt, _))| FieldSpec::new(format!("f{i}"), lt.clone(), vec![]));
+        let all = LT::Struct {
+            fields: fields.collect(),
+        };
+        let make_all = |n: usize| {
+            let named = types.iter().enumerate();
+            LC::Struct {
+                fields: named.map(|(i, (_, c))| (format!("f{i}"), c(n))).collect(),
+            }
+        };
+        let nested = LT::Struct {
+            fields: vec![FieldSpec::new("all", all.clone(), vec![])],
+        };
+        for present in [
+            vec![true, false, true, true, false],
+            vec![false, false],
+            vec![false, true],
+            vec![true, true],
+            vec![],
+        ] {
+            let count = present.iter().filter(|&&p| p).count();
+            let column = LC::Nullable {
+                present: present.clone(),
+                value: Box::new(LC::Struct {
+                    fields: vec![("all".into(), make_all(count))],
+                }),
+            };
+            let lt = nullable(nested.clone());
+            let array = to_arrow_array(column.clone(), &lt).unwrap();
+            array.to_data().validate_full().unwrap();
+            assert_eq!(array.len(), present.len());
+            assert_eq!(array.null_count(), present.len() - count);
+            let back = from_arrow_array(&array, &lt).unwrap();
+            if count > 0 || present.is_empty() {
+                assert_eq!(back, column, "{present:?}");
+            }
+            // Without any value, the dictionary has one that no row refers to.
+            assert_eq!(&to_arrow_array(back, &lt).unwrap(), &array);
         }
     }
 }

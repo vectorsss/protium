@@ -78,11 +78,12 @@ pub use coders::{
     EliasFano, GorillaXor, Leb128, Lz4, Pcodec, Rle, Snappy, UuidCoder, Zstd,
 };
 pub use core::{
-    AccessPattern, BlockCoder, CATALOG_SCHEMA_SLOT_LEN, CURRENT_SCHEMA_VERSION, Coder, CoderKind,
-    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, ContainmentFilter, DEFAULT_STRIPE_ROWS,
-    DataType, DateUnit, EncodedPages, FORMAT_VERSION, FieldSpec, FileMetadata, I256, LogicalColumn,
-    LogicalType, MAGIC, MAX_NESTED_DEPTH, MinMaxValue, NonBlockCoder, ParseI256Error,
-    PhysicalColumnStats, PhysicalField, Pipeline, ProtiumError, ProtiumReader, ProtiumWriter,
-    Result, Schema, StageCoder, TimeUnit, bloom_might_contain, canonicalize_json, f16,
-    filter_might_contain_mmv, format_uuid, min_max_value_to_hash_bytes, parse_uuid, schema_hash,
+    AccessPattern, BlockCoder, BytesColumn, CATALOG_SCHEMA_SLOT_LEN, CURRENT_SCHEMA_VERSION, Coder,
+    CoderKind, CoderRegistry, CoderSpec, ColumnData, ColumnSpec, ContainmentFilter,
+    DEFAULT_STRIPE_ROWS, DataType, DateUnit, EncodedPages, FORMAT_VERSION, FieldSpec, FileMetadata,
+    I256, LogicalColumn, LogicalType, MAGIC, MAX_NESTED_DEPTH, MinMaxValue, NonBlockCoder,
+    ParseI256Error, PhysicalColumnStats, PhysicalField, Pipeline, ProtiumError, ProtiumReader,
+    ProtiumWriter, Result, Schema, Slice, SliceColumn, SliceIter, StageCoder, StringColumn,
+    TimeUnit, bloom_might_contain, canonicalize_json, f16, filter_might_contain_mmv, format_uuid,
+    min_max_value_to_hash_bytes, parse_uuid, schema_hash,
 };

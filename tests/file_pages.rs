@@ -66,7 +66,7 @@ fn texts(n: usize) -> LogicalColumn {
         0 => String::new(),
         k => format!("text {} {}", mix(i), "x".repeat(k)),
     };
-    LogicalColumn::Utf8((0..n).map(text).collect())
+    LogicalColumn::utf8((0..n).map(text)).unwrap()
 }
 
 fn integers(n: usize) -> LogicalColumn {
@@ -147,12 +147,7 @@ fn columns(rows: usize) -> Columns {
         (
             "binary",
             T::Binary,
-            C::Binary(
-                per_row
-                    .clone()
-                    .map(|row| vec![row as u8; mix(row) % 6])
-                    .collect(),
-            ),
+            C::binary(per_row.clone().map(|row| vec![row as u8; mix(row) % 6])).unwrap(),
         ),
         ("uuid", T::Uuid, C::Uuid(uuids.collect())),
         (
@@ -263,7 +258,7 @@ fn columns(rows: usize) -> Columns {
             },
         ),
         // Columns that are not cut, or stored as one row.
-        ("constant", T::Utf8, C::Utf8(vec!["same".into(); rows])),
+        ("constant", T::Utf8, C::utf8(vec!["same"; rows]).unwrap()),
         (
             "constant dictionary",
             dictionary(T::Utf8),
@@ -277,7 +272,7 @@ fn columns(rows: usize) -> Columns {
             nullable(T::Utf8),
             C::Nullable {
                 present: vec![false; rows],
-                value: Box::new(C::Utf8(vec![])),
+                value: Box::new(C::utf8([""; 0]).unwrap()),
             },
         ),
         (
@@ -436,7 +431,7 @@ fn rows_of_column_groups_come_back() {
         (
             "cell",
             LogicalType::Utf8,
-            LogicalColumn::Utf8(ids.iter().map(|id| format!("cell {}", mix(*id))).collect()),
+            LogicalColumn::utf8(ids.iter().map(|id| format!("cell {}", mix(*id)))).unwrap(),
         ),
         (
             "frequency",
@@ -462,7 +457,7 @@ fn rows_of_column_groups_come_back() {
         (
             "country",
             LogicalType::Utf8,
-            LogicalColumn::Utf8(vec!["DE".into(); ROWS]),
+            LogicalColumn::utf8(vec!["DE"; ROWS]).unwrap(),
         ),
     ];
     let names = columns
@@ -573,7 +568,7 @@ fn only_the_needed_pages_are_read() {
         (
             "text",
             LogicalType::Utf8,
-            LogicalColumn::Utf8((0..ROWS).map(texts).collect()),
+            LogicalColumn::utf8((0..ROWS).map(texts)).unwrap(),
         ),
         (
             "number",
@@ -583,7 +578,7 @@ fn only_the_needed_pages_are_read() {
         (
             "constant",
             LogicalType::Utf8,
-            LogicalColumn::Utf8(vec!["same".into(); ROWS]),
+            LogicalColumn::utf8(vec!["same"; ROWS]).unwrap(),
         ),
     ];
     let schema = schema(&columns);

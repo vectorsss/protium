@@ -201,11 +201,7 @@ fn stats_nullable_i64() {
 #[test]
 fn stats_utf8_lex_order() {
     let schema = Schema::new(vec![ColumnSpec::utf8("col", delta_leb_zstd(), zstd_pipe())]);
-    let data = LogicalColumn::Utf8(vec![
-        "banana".to_string(),
-        "apple".to_string(),
-        "cherry".to_string(),
-    ]);
+    let data = LogicalColumn::utf8(["banana", "apple", "cherry"]).unwrap();
     let bytes = write_single_col(schema, data);
 
     let registry = CoderRegistry::default();
@@ -236,7 +232,7 @@ fn stats_utf8_truncation() {
     let schema = Schema::new(vec![ColumnSpec::utf8("col", delta_leb_zstd(), zstd_pipe())]);
     // One string much longer than 256 bytes.
     let long_string = "x".repeat(1024);
-    let data = LogicalColumn::Utf8(vec![long_string.clone()]);
+    let data = LogicalColumn::utf8(vec![long_string.clone()]).unwrap();
     let bytes = write_single_col(schema, data);
 
     let registry = CoderRegistry::default();
@@ -331,7 +327,7 @@ fn stats_struct_two_leaves() {
             ),
             (
                 "b".to_string(),
-                LogicalColumn::Utf8(vec!["x".to_string(), "z".to_string(), "y".to_string()]),
+                LogicalColumn::utf8(["x", "z", "y"]).unwrap(),
             ),
         ],
     };

@@ -178,10 +178,13 @@ fn write_flat(data: &LogData) -> Vec<u8> {
         LogicalColumn::Primitive(ColumnData::I64(data.user_id.clone())),
     )
     .expect("user_id");
-    w.write_column("level", LogicalColumn::Utf8(data.level.clone()))
+    w.write_column("level", LogicalColumn::utf8(data.level.clone()).unwrap())
         .expect("level");
-    w.write_column("message", LogicalColumn::Utf8(data.message.clone()))
-        .expect("message");
+    w.write_column(
+        "message",
+        LogicalColumn::utf8(data.message.clone()).unwrap(),
+    )
+    .expect("message");
     w.write_column(
         "score",
         LogicalColumn::Nullable {
@@ -196,7 +199,7 @@ fn write_flat(data: &LogData) -> Vec<u8> {
         "tags",
         LogicalColumn::List {
             offsets: data.tag_offsets.clone(),
-            values: Box::new(LogicalColumn::Utf8(data.tag_strings.clone())),
+            values: Box::new(LogicalColumn::utf8(data.tag_strings.clone()).unwrap()),
         },
     )
     .expect("tags");
@@ -219,8 +222,14 @@ fn write_recursive(data: &LogData) -> Vec<u8> {
                 "user_id".into(),
                 LogicalColumn::Primitive(ColumnData::I64(data.user_id.clone())),
             ),
-            ("level".into(), LogicalColumn::Utf8(data.level.clone())),
-            ("message".into(), LogicalColumn::Utf8(data.message.clone())),
+            (
+                "level".into(),
+                LogicalColumn::utf8(data.level.clone()).unwrap(),
+            ),
+            (
+                "message".into(),
+                LogicalColumn::utf8(data.message.clone()).unwrap(),
+            ),
             (
                 "score".into(),
                 LogicalColumn::Nullable {
@@ -234,7 +243,7 @@ fn write_recursive(data: &LogData) -> Vec<u8> {
                 "tags".into(),
                 LogicalColumn::List {
                     offsets: data.tag_offsets.clone(),
-                    values: Box::new(LogicalColumn::Utf8(data.tag_strings.clone())),
+                    values: Box::new(LogicalColumn::utf8(data.tag_strings.clone()).unwrap()),
                 },
             ),
         ],

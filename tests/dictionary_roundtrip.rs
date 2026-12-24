@@ -70,11 +70,7 @@ fn dictionary_utf8_roundtrip() {
 
     // 5 rows, 3 distinct values.
     let col = LogicalColumn::Dictionary {
-        dictionary: Box::new(LogicalColumn::Utf8(vec![
-            "apple".to_string(),
-            "banana".to_string(),
-            "cherry".to_string(),
-        ])),
+        dictionary: Box::new(LogicalColumn::utf8(["apple", "banana", "cherry"]).unwrap()),
         indices: vec![0, 1, 2, 1, 0],
     };
     let result = roundtrip_column(spec, col.clone());
@@ -141,7 +137,7 @@ fn nullable_dictionary_utf8_roundtrip() {
     let col = LogicalColumn::Nullable {
         present: vec![true, false, true, false],
         value: Box::new(LogicalColumn::Dictionary {
-            dictionary: Box::new(LogicalColumn::Utf8(vec!["x".to_string(), "y".to_string()])),
+            dictionary: Box::new(LogicalColumn::utf8(["x", "y"]).unwrap()),
             indices: vec![1, 0],
         }),
     };
@@ -182,10 +178,7 @@ fn struct_with_dictionary_field_roundtrip() {
             (
                 "label".to_string(),
                 LogicalColumn::Dictionary {
-                    dictionary: Box::new(LogicalColumn::Utf8(vec![
-                        "cat".to_string(),
-                        "dog".to_string(),
-                    ])),
+                    dictionary: Box::new(LogicalColumn::utf8(["cat", "dog"]).unwrap()),
                     indices: vec![0, 1, 0],
                 },
             ),
@@ -231,7 +224,7 @@ fn schema_json_roundtrip_dictionary_kind() {
 #[test]
 fn dictionary_row_count() {
     let col = LogicalColumn::Dictionary {
-        dictionary: Box::new(LogicalColumn::Utf8(vec!["a".to_string(), "b".to_string()])),
+        dictionary: Box::new(LogicalColumn::utf8(["a", "b"]).unwrap()),
         indices: vec![0, 1, 0, 0, 1],
     };
     assert_eq!(col.row_count(), 5);

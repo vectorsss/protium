@@ -191,8 +191,8 @@ fn write_flat_log(d: &LogData) -> Vec<u8> {
                 "user_id",
                 LogicalColumn::Primitive(ColumnData::I64(d.user_id.clone())),
             ),
-            ("level", LogicalColumn::Utf8(d.level.clone())),
-            ("message", LogicalColumn::Utf8(d.message.clone())),
+            ("level", LogicalColumn::utf8(d.level.clone()).unwrap()),
+            ("message", LogicalColumn::utf8(d.message.clone()).unwrap()),
             (
                 "score",
                 LogicalColumn::Nullable {
@@ -206,7 +206,7 @@ fn write_flat_log(d: &LogData) -> Vec<u8> {
                 "tags",
                 LogicalColumn::List {
                     offsets: d.tag_offsets.clone(),
-                    values: Box::new(LogicalColumn::Utf8(d.tag_strings.clone())),
+                    values: Box::new(LogicalColumn::utf8(d.tag_strings.clone()).unwrap()),
                 },
             ),
         ],
@@ -228,8 +228,14 @@ fn write_recursive_log(d: &LogData) -> Vec<u8> {
                         "user_id".into(),
                         LogicalColumn::Primitive(ColumnData::I64(d.user_id.clone())),
                     ),
-                    ("level".into(), LogicalColumn::Utf8(d.level.clone())),
-                    ("message".into(), LogicalColumn::Utf8(d.message.clone())),
+                    (
+                        "level".into(),
+                        LogicalColumn::utf8(d.level.clone()).unwrap(),
+                    ),
+                    (
+                        "message".into(),
+                        LogicalColumn::utf8(d.message.clone()).unwrap(),
+                    ),
                     (
                         "score".into(),
                         LogicalColumn::Nullable {
@@ -243,7 +249,7 @@ fn write_recursive_log(d: &LogData) -> Vec<u8> {
                         "tags".into(),
                         LogicalColumn::List {
                             offsets: d.tag_offsets.clone(),
-                            values: Box::new(LogicalColumn::Utf8(d.tag_strings.clone())),
+                            values: Box::new(LogicalColumn::utf8(d.tag_strings.clone()).unwrap()),
                         },
                     ),
                 ],
@@ -386,21 +392,27 @@ fn write_flat_tx(d: &TxData) -> Vec<u8> {
     write_columns(
         flat_tx_schema(),
         vec![
-            ("tx_id", LogicalColumn::Utf8(d.ids.clone())),
-            ("tx_amount", LogicalColumn::Binary(d.amounts.clone())),
-            ("tx_currency", LogicalColumn::Utf8(d.currencies.clone())),
+            ("tx_id", LogicalColumn::utf8(d.ids.clone()).unwrap()),
+            (
+                "tx_amount",
+                LogicalColumn::binary(d.amounts.clone()).unwrap(),
+            ),
+            (
+                "tx_currency",
+                LogicalColumn::utf8(d.currencies.clone()).unwrap(),
+            ),
             (
                 "tx_parent_id",
                 LogicalColumn::Nullable {
                     present: d.parent_present.clone(),
-                    value: Box::new(LogicalColumn::Utf8(d.parent_ids.clone())),
+                    value: Box::new(LogicalColumn::utf8(d.parent_ids.clone()).unwrap()),
                 },
             ),
             (
                 "tx_metadata",
                 LogicalColumn::List {
                     offsets: d.meta_offsets.clone(),
-                    values: Box::new(LogicalColumn::Utf8(d.meta_strings.clone())),
+                    values: Box::new(LogicalColumn::utf8(d.meta_strings.clone()).unwrap()),
                 },
             ),
         ],
@@ -414,21 +426,27 @@ fn write_recursive_tx(d: &TxData) -> Vec<u8> {
             "tx",
             LogicalColumn::Struct {
                 fields: vec![
-                    ("id".into(), LogicalColumn::Utf8(d.ids.clone())),
-                    ("amount".into(), LogicalColumn::Binary(d.amounts.clone())),
-                    ("currency".into(), LogicalColumn::Utf8(d.currencies.clone())),
+                    ("id".into(), LogicalColumn::utf8(d.ids.clone()).unwrap()),
+                    (
+                        "amount".into(),
+                        LogicalColumn::binary(d.amounts.clone()).unwrap(),
+                    ),
+                    (
+                        "currency".into(),
+                        LogicalColumn::utf8(d.currencies.clone()).unwrap(),
+                    ),
                     (
                         "parent_id".into(),
                         LogicalColumn::Nullable {
                             present: d.parent_present.clone(),
-                            value: Box::new(LogicalColumn::Utf8(d.parent_ids.clone())),
+                            value: Box::new(LogicalColumn::utf8(d.parent_ids.clone()).unwrap()),
                         },
                     ),
                     (
                         "metadata".into(),
                         LogicalColumn::List {
                             offsets: d.meta_offsets.clone(),
-                            values: Box::new(LogicalColumn::Utf8(d.meta_strings.clone())),
+                            values: Box::new(LogicalColumn::utf8(d.meta_strings.clone()).unwrap()),
                         },
                     ),
                 ],
@@ -559,13 +577,16 @@ fn write_flat_sensor(d: &SensorData) -> Vec<u8> {
     write_columns(
         flat_sensor_schema(),
         vec![
-            ("sr_device_id", LogicalColumn::Utf8(d.device_ids.clone())),
+            (
+                "sr_device_id",
+                LogicalColumn::utf8(d.device_ids.clone()).unwrap(),
+            ),
             // row_count = offsets.len() - 1 = n  ✓
             (
                 "sr_reading_key",
                 LogicalColumn::List {
                     offsets: d.reading_outer_offsets.clone(),
-                    values: Box::new(LogicalColumn::Utf8(d.reading_keys.clone())),
+                    values: Box::new(LogicalColumn::utf8(d.reading_keys.clone()).unwrap()),
                 },
             ),
             (
@@ -590,7 +611,7 @@ fn write_recursive_sensor(d: &SensorData) -> Vec<u8> {
                 fields: vec![
                     (
                         "device_id".into(),
-                        LogicalColumn::Utf8(d.device_ids.clone()),
+                        LogicalColumn::utf8(d.device_ids.clone()).unwrap(),
                     ),
                     (
                         "readings".into(),
@@ -598,7 +619,10 @@ fn write_recursive_sensor(d: &SensorData) -> Vec<u8> {
                             offsets: d.reading_outer_offsets.clone(),
                             values: Box::new(LogicalColumn::Struct {
                                 fields: vec![
-                                    ("key".into(), LogicalColumn::Utf8(d.reading_keys.clone())),
+                                    (
+                                        "key".into(),
+                                        LogicalColumn::utf8(d.reading_keys.clone()).unwrap(),
+                                    ),
                                     (
                                         "value".into(),
                                         LogicalColumn::Primitive(ColumnData::F64(
@@ -755,21 +779,24 @@ fn write_flat_mr(d: &MrData) -> Vec<u8> {
     write_columns(
         flat_mr_schema(),
         vec![
-            ("mr_request_id", LogicalColumn::Utf8(d.request_ids.clone())),
-            ("mr_method", LogicalColumn::Utf8(d.methods.clone())),
-            ("mr_path", LogicalColumn::Utf8(d.paths.clone())),
+            (
+                "mr_request_id",
+                LogicalColumn::utf8(d.request_ids.clone()).unwrap(),
+            ),
+            ("mr_method", LogicalColumn::utf8(d.methods.clone()).unwrap()),
+            ("mr_path", LogicalColumn::utf8(d.paths.clone()).unwrap()),
             (
                 "mr_status_text",
-                LogicalColumn::Utf8(d.status_texts.clone()),
+                LogicalColumn::utf8(d.status_texts.clone()).unwrap(),
             ),
             (
                 "mr_tags",
                 LogicalColumn::List {
                     offsets: d.tag_offsets.clone(),
-                    values: Box::new(LogicalColumn::Utf8(d.tags.clone())),
+                    values: Box::new(LogicalColumn::utf8(d.tags.clone()).unwrap()),
                 },
             ),
-            ("mr_notes", LogicalColumn::Utf8(d.notes.clone())),
+            ("mr_notes", LogicalColumn::utf8(d.notes.clone()).unwrap()),
         ],
     )
 }
@@ -783,22 +810,28 @@ fn write_recursive_mr(d: &MrData) -> Vec<u8> {
                 fields: vec![
                     (
                         "request_id".into(),
-                        LogicalColumn::Utf8(d.request_ids.clone()),
+                        LogicalColumn::utf8(d.request_ids.clone()).unwrap(),
                     ),
-                    ("method".into(), LogicalColumn::Utf8(d.methods.clone())),
-                    ("path".into(), LogicalColumn::Utf8(d.paths.clone())),
+                    (
+                        "method".into(),
+                        LogicalColumn::utf8(d.methods.clone()).unwrap(),
+                    ),
+                    ("path".into(), LogicalColumn::utf8(d.paths.clone()).unwrap()),
                     (
                         "status_text".into(),
-                        LogicalColumn::Utf8(d.status_texts.clone()),
+                        LogicalColumn::utf8(d.status_texts.clone()).unwrap(),
                     ),
                     (
                         "tags".into(),
                         LogicalColumn::List {
                             offsets: d.tag_offsets.clone(),
-                            values: Box::new(LogicalColumn::Utf8(d.tags.clone())),
+                            values: Box::new(LogicalColumn::utf8(d.tags.clone()).unwrap()),
                         },
                     ),
-                    ("notes".into(), LogicalColumn::Utf8(d.notes.clone())),
+                    (
+                        "notes".into(),
+                        LogicalColumn::utf8(d.notes.clone()).unwrap(),
+                    ),
                 ],
             },
         )],
@@ -881,9 +914,9 @@ fn verify_tx_roundtrip(flat: &[u8], rec: &[u8], n: usize) {
     };
     assert_eq!(ids.len(), n, "[tx flat] id row count mismatch");
     assert!(
-        ids[0].starts_with("tx-"),
+        ids.get(0).unwrap().starts_with("tx-"),
         "[tx flat] id[0] format wrong: {}",
-        ids[0]
+        ids.get(0).unwrap()
     );
 
     // Recursive: verify tx.id
@@ -899,7 +932,11 @@ fn verify_tx_roundtrip(flat: &[u8], rec: &[u8], n: usize) {
     let LogicalColumn::Utf8(rec_ids) = &id_field.1 else {
         panic!("[tx rec] id field is not Utf8");
     };
-    assert_eq!(rec_ids[0], ids[0], "[tx rec] id[0] mismatch");
+    assert_eq!(
+        rec_ids.get(0).unwrap(),
+        ids.get(0).unwrap(),
+        "[tx rec] id[0] mismatch"
+    );
 }
 
 fn verify_sensor_roundtrip(flat: &[u8], rec: &[u8], n: usize) {
@@ -928,9 +965,9 @@ fn verify_sensor_roundtrip(flat: &[u8], rec: &[u8], n: usize) {
 
     // Verify first device ID is a known device pool entry
     assert!(
-        devs[0].starts_with("device-"),
+        devs.get(0).unwrap().starts_with("device-"),
         "[sensor flat] device_id[0] format: {}",
-        devs[0]
+        devs.get(0).unwrap()
     );
 
     // Recursive: verify sensors struct and nested list
@@ -972,9 +1009,10 @@ fn verify_mr_roundtrip(flat: &[u8], rec: &[u8], n: usize) {
     };
     assert_eq!(methods.len(), n, "[mr flat] method row count mismatch");
     assert_eq!(
-        methods[0], "GET",
+        methods.get(0).unwrap(),
+        "GET",
         "[mr flat] method[0] wrong: {}",
-        methods[0]
+        methods.get(0).unwrap()
     );
 
     // Recursive: verify mr.method
@@ -987,7 +1025,11 @@ fn verify_mr_roundtrip(flat: &[u8], rec: &[u8], n: usize) {
     let LogicalColumn::Utf8(rec_methods) = &meth_field.1 else {
         panic!("[mr rec] method is not Utf8");
     };
-    assert_eq!(rec_methods[0], methods[0], "[mr rec] method[0] mismatch");
+    assert_eq!(
+        rec_methods.get(0).unwrap(),
+        methods.get(0).unwrap(),
+        "[mr rec] method[0] mismatch"
+    );
 }
 
 // ---------------------------------------------------------------------------

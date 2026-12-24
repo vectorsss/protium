@@ -28,7 +28,7 @@ fn columns(stripe: usize) -> Vec<Column> {
     out.push((
         "text".into(),
         LogicalType::Utf8,
-        LogicalColumn::Utf8(numbers(7).iter().map(text).collect()),
+        LogicalColumn::utf8(numbers(7).iter().map(text)).unwrap(),
     ));
     let present: Vec<bool> = numbers(3).iter().map(|n| n % 3 > 0).collect();
     let values = numbers(3).into_iter().filter(|n| n % 3 > 0).collect();
@@ -117,7 +117,7 @@ fn optimizer_result_does_not_depend_on_threads() {
 #[test]
 fn errors_name_the_column() {
     let ints = |n| LogicalColumn::Primitive(ColumnData::I64(vec![1; n]));
-    let text = LogicalColumn::Utf8(vec!["a".into(); 5]);
+    let text = LogicalColumn::utf8(vec!["a"; 5]).unwrap();
     for threads in [1, 4] {
         let error = |columns: &[(&str, LogicalColumn)]| {
             write_columns(&mut writer(threads), columns)

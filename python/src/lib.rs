@@ -29,6 +29,7 @@ use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
 use protium::arrow::{
@@ -36,8 +37,8 @@ use protium::arrow::{
 };
 use protium::optimizer::{Optimizer, reshape_to_schema_type};
 use protium::{
-    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DEFAULT_STRIPE_ROWS, DataType, LogicalColumn,
-    ProtiumReader, ProtiumWriter, Schema, f16,
+    BytesColumn, CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DEFAULT_STRIPE_ROWS, DataType,
+    LogicalColumn, ProtiumReader, ProtiumWriter, Schema, StringColumn, f16,
 };
 
 // ---------------------------------------------------------------------------
@@ -306,7 +307,7 @@ fn extract_logical_column(
     if let Ok(list) = value.downcast::<PyList>() {
         if list.is_empty() {
             // Can't infer type from empty list; default to Utf8.
-            let col = LogicalColumn::Utf8(vec![]);
+            let col = LogicalColumn::Utf8(StringColumn::new());
             let spec = ColumnSpec::utf8(
                 "__placeholder__",
                 default_offset_coders(),
@@ -318,12 +319,12 @@ fn extract_logical_column(
         // Peek at the first element to decide the column type.
         let first = list.get_item(0)?;
         if first.is_instance_of::<PyString>() {
-            let mut strings: Vec<String> = Vec::with_capacity(list.len());
+            let mut strings = StringColumn::with_capacity(list.len(), 0);
             for item in list.iter() {
-                let s: String = item.extract().map_err(|_| {
+                let s: PyBackedStr = item.extract().map_err(|_| {
                     PyTypeError::new_err("list elements must all be str for a string column")
                 })?;
-                strings.push(s);
+                strings.push(&s).map_err(protium_err)?;
             }
             let col = LogicalColumn::Utf8(strings);
             let spec = ColumnSpec::utf8(
@@ -335,16 +336,12 @@ fn extract_logical_column(
         }
 
         if first.is_instance_of::<PyBytes>() {
-            let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(list.len());
+            let mut blobs = BytesColumn::with_capacity(list.len(), 0);
             for item in list.iter() {
-                let b: Vec<u8> = item
-                    .downcast::<PyBytes>()
-                    .map_err(|_| {
-                        PyTypeError::new_err("list elements must all be bytes for a binary column")
-                    })?
-                    .as_bytes()
-                    .to_vec();
-                blobs.push(b);
+                let b = item.downcast::<PyBytes>().map_err(|_| {
+                    PyTypeError::new_err("list elements must all be bytes for a binary column")
+                })?;
+                blobs.push(b.as_bytes()).map_err(protium_err)?;
             }
             let col = LogicalColumn::Binary(blobs);
             let spec = ColumnSpec::binary(
@@ -513,7 +510,7 @@ fn logical_column_to_python(py: Python<'_>, col: LogicalColumn) -> PyResult<PyOb
         }
         LogicalColumn::Bool(values) => Ok(PyArray1::from_vec(py, values).into_any().unbind()),
         LogicalColumn::Utf8(strings) => {
-            let list = PyList::new(py, strings.iter().map(|s| s.as_str()))?;
+            let list = PyList::new(py, strings.iter())?;
             Ok(list.into())
         }
         LogicalColumn::Binary(blobs) => {
@@ -1095,7 +1092,7 @@ fn read_table(
             let col = protium_reader
                 .read_column_at_stripe(&spec.name, stripe_idx)
                 .map_err(protium_err)?;
-            let arr = to_arrow_array_as(&col, &spec.logical_type, field.data_type())
+            let arr = to_arrow_array_as(col, &spec.logical_type, field.data_type())
                 .map_err(protium_err)?;
             arrays.push(arr);
         }

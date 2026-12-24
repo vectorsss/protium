@@ -6,31 +6,37 @@
 
 use std::sync::Arc;
 
-use arrow::array::{
-    ArrayRef, BinaryArray, BooleanArray, BooleanBufferBuilder, Decimal256Array, DictionaryArray,
-    DurationMicrosecondArray, DurationMillisecondArray, DurationNanosecondArray,
-    DurationSecondArray, FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, ListArray, MapArray, StringArray, StructArray,
-    Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
-    UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
+use arrow::array::types::{
+    ArrowPrimitiveType, BinaryType, ByteArrayType, Date32Type, Date64Type, Decimal128Type,
+    Decimal256Type, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
+    DurationSecondType, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
+    Time64NanosecondType, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    Utf8Type,
 };
-use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow::array::{
+    ArrayRef, BooleanArray, DictionaryArray, FixedSizeBinaryArray, GenericByteArray, ListArray,
+    MapArray, PrimitiveArray, StructArray, UnionArray,
+};
+use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{DataType, Field, Fields, UnionFields, i256};
-
-use crate::core::coder::ColumnData;
-use crate::core::error::{ProtiumError, Result};
-use crate::core::schema::{LogicalColumn, LogicalType};
+use arrow::error::ArrowError;
 
 use super::schema::logical_type_to_arrow_field;
+use crate::core::coder::ColumnData;
+use crate::core::error::{ProtiumError, Result};
+use crate::core::schema::{LogicalColumn, LogicalType, TimeUnit, validate_offsets};
+use crate::core::slices::{Slice, SliceColumn};
 
 /// Like [`to_arrow_array`], but returns an array of type `target`, which may have
 /// plain types where `lt` has dictionaries. See [`super::decode_dictionaries`].
 pub fn to_arrow_array_as(
-    col: &LogicalColumn,
+    column: LogicalColumn,
     lt: &LogicalType,
     target: &DataType,
 ) -> Result<ArrayRef> {
-    let array = to_arrow_array(col, lt)?;
+    let array = to_arrow_array(column, lt)?;
     if array.data_type() == target {
         return Ok(array);
     }
@@ -38,875 +44,340 @@ pub fn to_arrow_array_as(
         .map_err(|e| ProtiumError::Format(format!("decoding dictionary: {e}")))
 }
 
-/// Convert a Protium [`LogicalColumn`] to an Arrow [`ArrayRef`].
+/// Convert a Protium [`LogicalColumn`] of type `lt` to an Arrow [`ArrayRef`].
 ///
-/// The `logical_type` parameter drives the Arrow schema of the returned array
-/// (i.e. which DataType fields are emitted). For nullable wrappers the
-/// present mask is converted to Arrow's null bitmap.
+/// The array takes over the buffers of the column where their layouts are the same: numbers,
+/// texts and byte strings are not copied, unless there are nulls between them.
 ///
 /// # Errors
 ///
-/// Returns `ProtiumError::RuntimeType` for type mismatches (e.g., data doesn't
-/// match the declared `logical_type`), or `ProtiumError::Format` for overflow
-/// conditions (e.g., list offsets exceed `i32::MAX`).
-pub fn to_arrow_array(col: &LogicalColumn, lt: &LogicalType) -> Result<ArrayRef> {
-    match (col, lt) {
-        // ------------------------------------------------------------------ //
-        // Primitive types                                                     //
-        // ------------------------------------------------------------------ //
-        (LogicalColumn::Primitive(ColumnData::I8(v)), LogicalType::Primitive { .. }) => {
-            Ok(Arc::new(Int8Array::from(v.clone())))
-        }
-        (LogicalColumn::Primitive(ColumnData::I16(v)), LogicalType::Primitive { .. }) => {
-            Ok(Arc::new(Int16Array::from(v.clone())))
-        }
-        (LogicalColumn::Primitive(ColumnData::I32(v)), LogicalType::Primitive { .. }) => {
-            Ok(Arc::new(Int32Array::from(v.clone())))
-        }
-        (LogicalColumn::Primitive(ColumnData::I64(v)), LogicalType::Primitive { .. }) => {
-            Ok(Arc::new(Int64Array::from(v.clone())))
-        }
-        (LogicalColumn::Primitive(ColumnData::U8(v)), LogicalType::Primitive { .. }) => {
-            Ok(Arc::new(UInt8Array::from(v.clone())))
-        }
-        (LogicalColumn::Primitive(ColumnData::U16(v)), LogicalType::Primitive { .. }) => {
-            Ok(Arc::new(UInt16Array::from(v.clone())))
-        }
-        (LogicalColumn::Primitive(ColumnData::U32(v)), LogicalType::Primitive { .. }) => {
-            Ok(Arc::new(UInt32Array::from(v.clone())))
-        }
-        (LogicalColumn::Primitive(ColumnData::U64(v)), LogicalType::Primitive { .. }) => {
-            Ok(Arc::new(UInt64Array::from(v.clone())))
-        }
-        (LogicalColumn::Primitive(ColumnData::F16(v)), LogicalType::Primitive { .. }) => {
-            Ok(Arc::new(Float16Array::from(v.clone())))
-        }
-        (LogicalColumn::Primitive(ColumnData::F32(v)), LogicalType::Primitive { .. }) => {
-            Ok(Arc::new(Float32Array::from(v.clone())))
-        }
-        (LogicalColumn::Primitive(ColumnData::F64(v)), LogicalType::Primitive { .. }) => {
-            Ok(Arc::new(Float64Array::from(v.clone())))
-        }
+/// Returns [`ProtiumError::Format`] if the column does not have the type `lt`, and if Arrow
+/// cannot hold it, for example because an offset exceeds `i32::MAX`.
+pub fn to_arrow_array(column: LogicalColumn, lt: &LogicalType) -> Result<ArrayRef> {
+    convert(column, lt, None)
+}
 
-        // ------------------------------------------------------------------ //
-        // Utf8 and Binary                                                     //
-        // ------------------------------------------------------------------ //
-        (LogicalColumn::Utf8(v), LogicalType::Utf8) => Ok(Arc::new(StringArray::from(
-            v.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-        ))),
-        (LogicalColumn::Binary(v), LogicalType::Binary) => Ok(Arc::new(BinaryArray::from(
-            v.iter().map(|b| b.as_slice()).collect::<Vec<_>>(),
-        ))),
+/// Which rows of an array have a value in a column. A column with nulls holds only the
+/// values, and Arrow has a place for every row.
+#[derive(Clone, Copy)]
+struct Rows<'a> {
+    present: &'a [bool],
+    /// Whether the other rows are null. If not, they are inside of something that is, and
+    /// have a value that means nothing.
+    null: bool,
+}
 
-        // ------------------------------------------------------------------ //
-        // Nullable (recursive) — compact inner, expanded Arrow representation       //
-        // ------------------------------------------------------------------ //
-        (LogicalColumn::Nullable { present, value }, LogicalType::Nullable { inner }) => {
-            to_arrow_nullable(present, value, inner)
+/// Without `rows` every row has a value.
+fn convert(column: LogicalColumn, lt: &LogicalType, rows: Option<Rows>) -> Result<ArrayRef> {
+    use LogicalColumn as LC;
+    use LogicalType as LT;
+    Ok(match (column, lt) {
+        (LC::Primitive(values), LT::Primitive { .. }) => match values {
+            ColumnData::I8(v) => numbers::<Int8Type>(v, rows)?,
+            ColumnData::I16(v) => numbers::<Int16Type>(v, rows)?,
+            ColumnData::I32(v) => numbers::<Int32Type>(v, rows)?,
+            ColumnData::I64(v) => numbers::<Int64Type>(v, rows)?,
+            ColumnData::U8(v) => numbers::<UInt8Type>(v, rows)?,
+            ColumnData::U16(v) => numbers::<UInt16Type>(v, rows)?,
+            ColumnData::U32(v) => numbers::<UInt32Type>(v, rows)?,
+            ColumnData::U64(v) => numbers::<UInt64Type>(v, rows)?,
+            ColumnData::F16(v) => numbers::<Float16Type>(v, rows)?,
+            ColumnData::F32(v) => numbers::<Float32Type>(v, rows)?,
+            ColumnData::F64(v) => numbers::<Float64Type>(v, rows)?,
+            ColumnData::Bytes(_) => return Err(format_error("a column of single bytes")),
+        },
+        (LC::Utf8(v), LT::Utf8) => slices::<str, Utf8Type>(v, rows)?,
+        (LC::Binary(v), LT::Binary) => slices::<[u8], BinaryType>(v, rows)?,
+        (LC::Bool(v), LT::Bool) => {
+            let values = spread(v, rows)?;
+            let values = BooleanBuffer::collect_bool(values.len(), |row| values[row]);
+            Arc::new(BooleanArray::new(values, nulls(rows)))
         }
-
-        // ------------------------------------------------------------------ //
-        // List (recursive) — offsets + inner values                                 //
-        // ------------------------------------------------------------------ //
-        (LogicalColumn::List { offsets, values }, LogicalType::List { inner }) => {
-            to_arrow_list(offsets, values, inner)
+        (LC::Uuid(v), LT::Uuid) => {
+            let values = spread(v, rows)?;
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_be_bytes()).collect();
+            let array = FixedSizeBinaryArray::try_new(16, bytes.into(), nulls(rows));
+            Arc::new(array.map_err(arrow_error)?)
         }
+        (LC::Decimal128 { values }, LT::Decimal128 { precision, scale }) => {
+            let array = primitive::<Decimal128Type>(values, rows)?;
+            let array = array.with_precision_and_scale(*precision, *scale as i8);
+            Arc::new(array.map_err(arrow_error)?)
+        }
+        (LC::Decimal256 { values }, LT::Decimal256 { precision, scale }) => {
+            let values = values.iter().map(|v| {
+                let (high, low) = v.to_parts();
+                i256::from_parts(low, high)
+            });
+            let array = primitive::<Decimal256Type>(values.collect(), rows)?;
+            let array = array.with_precision_and_scale(*precision, *scale as i8);
+            Arc::new(array.map_err(arrow_error)?)
+        }
+        (LC::Date32 { values }, LT::Date { .. }) => numbers::<Date32Type>(values, rows)?,
+        (LC::Date64 { values }, LT::Date { .. }) => numbers::<Date64Type>(values, rows)?,
+        (LC::Datetime { values }, LT::Datetime { unit, timezone }) => {
+            let zone = timezone.as_deref().map(Arc::from);
+            macro_rules! timestamps {
+                ($type:ty) => {
+                    Arc::new(primitive::<$type>(values, rows)?.with_timezone_opt::<Arc<str>>(zone))
+                };
+            }
+            match unit {
+                TimeUnit::Seconds => timestamps!(TimestampSecondType),
+                TimeUnit::Millis => timestamps!(TimestampMillisecondType),
+                TimeUnit::Micros => timestamps!(TimestampMicrosecondType),
+                TimeUnit::Nanos => timestamps!(TimestampNanosecondType),
+            }
+        }
+        (LC::Time { values }, LT::Time { unit }) => {
+            let narrow = |values: Vec<i64>| {
+                let values = values.into_iter().map(i32::try_from);
+                let values: std::result::Result<Vec<i32>, _> = values.collect();
+                values.map_err(|_| format_error("a time is too large for Arrow"))
+            };
+            match unit {
+                TimeUnit::Seconds => numbers::<Time32SecondType>(narrow(values)?, rows)?,
+                TimeUnit::Millis => numbers::<Time32MillisecondType>(narrow(values)?, rows)?,
+                TimeUnit::Micros => numbers::<Time64MicrosecondType>(values, rows)?,
+                TimeUnit::Nanos => numbers::<Time64NanosecondType>(values, rows)?,
+            }
+        }
+        (LC::Duration { values }, LT::Duration { unit }) => match unit {
+            TimeUnit::Seconds => numbers::<DurationSecondType>(values, rows)?,
+            TimeUnit::Millis => numbers::<DurationMillisecondType>(values, rows)?,
+            TimeUnit::Micros => numbers::<DurationMicrosecondType>(values, rows)?,
+            TimeUnit::Nanos => numbers::<DurationNanosecondType>(values, rows)?,
+        },
 
-        // ------------------------------------------------------------------ //
-        // Map (recursive)                                                            //
-        // ------------------------------------------------------------------ //
+        (LC::Nullable { present, value }, LT::Nullable { inner }) => {
+            let present = spread(present, rows)?;
+            let rows = Rows {
+                present: &present,
+                null: true,
+            };
+            let any_null = present.contains(&false);
+            convert(*value, inner, any_null.then_some(rows))?
+        }
+        (LC::List { offsets, values }, LT::List { inner }) => {
+            validate_offsets(&offsets, values.row_count())?;
+            let values = convert(*values, inner, None)?;
+            let item = Arc::new(logical_type_to_arrow_field("item", inner));
+            let array =
+                ListArray::try_new(item, arrow_offsets(offsets, rows)?, values, nulls(rows));
+            Arc::new(array.map_err(arrow_error)?)
+        }
         (
-            LogicalColumn::Map {
+            LC::Map {
                 offsets,
                 keys,
                 values,
             },
-            LogicalType::Map {
-                key: key_lt,
-                value: val_lt,
-            },
-        ) => to_arrow_map(offsets, keys, values, key_lt, val_lt),
-
-        // ------------------------------------------------------------------ //
-        // Struct (recursive)                                                         //
-        // ------------------------------------------------------------------ //
+            LT::Map { key, value },
+        ) => {
+            validate_offsets(&offsets, keys.row_count())?;
+            let fields = Fields::from(vec![
+                logical_type_to_arrow_field("key", key),
+                logical_type_to_arrow_field("value", value),
+            ]);
+            let columns = vec![convert(*keys, key, None)?, convert(*values, value, None)?];
+            let entries = StructArray::try_new(fields.clone(), columns, None);
+            let field = Field::new("entries", DataType::Struct(fields), false);
+            let array = MapArray::try_new(
+                Arc::new(field),
+                arrow_offsets(offsets, rows)?,
+                entries.map_err(arrow_error)?,
+                nulls(rows),
+                false,
+            );
+            Arc::new(array.map_err(arrow_error)?)
+        }
+        (LC::Struct { fields }, LT::Struct { fields: specs }) => {
+            if fields.len() != specs.len() {
+                return Err(format_error("a struct has the wrong number of fields"));
+            }
+            let mut arrow_fields = Vec::with_capacity(fields.len());
+            let mut arrays = Vec::with_capacity(fields.len());
+            let inside = rows.map(|rows| Rows {
+                null: false,
+                ..rows
+            });
+            for ((name, column), spec) in fields.into_iter().zip(specs) {
+                arrow_fields.push(logical_type_to_arrow_field(&name, &spec.logical_type));
+                arrays.push(convert(column, &spec.logical_type, inside)?);
+            }
+            let array = StructArray::try_new(arrow_fields.into(), arrays, nulls(rows));
+            Arc::new(array.map_err(arrow_error)?)
+        }
+        (LC::Union { tags, variants }, LT::Union { variants: specs }) => {
+            union(tags, variants, specs, rows)?
+        }
         (
-            LogicalColumn::Struct { fields },
-            LogicalType::Struct {
-                fields: spec_fields,
-            },
-        ) => to_arrow_struct(fields, spec_fields),
-
-        // ------------------------------------------------------------------ //
-        // Union (recursive) — dense union                                           //
-        // ------------------------------------------------------------------ //
-        (
-            LogicalColumn::Union { tags, variants },
-            LogicalType::Union {
-                variants: spec_variants,
-            },
-        ) => to_arrow_union(tags, variants, spec_variants),
-
-        // ------------------------------------------------------------------ //
-        // Dictionary{inner} — recursive                                   //
-        // ------------------------------------------------------------------ //
-        (
-            LogicalColumn::Dictionary {
+            LC::Dictionary {
                 dictionary,
                 indices,
             },
-            LogicalType::Dictionary { inner },
-        ) => to_arrow_dict(dictionary, indices, inner),
-
-        // ------------------------------------------------------------------ //
-        // Semantic types                                                       //
-        // ------------------------------------------------------------------ //
-        (LogicalColumn::Bool(v), LogicalType::Bool) => Ok(Arc::new(BooleanArray::from(v.clone()))),
-
-        (LogicalColumn::Decimal128 { values }, LogicalType::Decimal128 { precision, scale }) => {
-            use arrow::array::Decimal128Array;
-            let arr = Decimal128Array::from(values.clone())
-                .with_precision_and_scale(*precision, *scale as i8)
-                .map_err(|e| ProtiumError::Format(format!("Decimal128 precision/scale: {e}")))?;
-            Ok(Arc::new(arr) as ArrayRef)
-        }
-
-        (
-            LogicalColumn::Date32 { values },
-            LogicalType::Date {
-                unit: crate::core::schema::DateUnit::Days,
-            },
+            LT::Dictionary { inner },
         ) => {
-            use arrow::array::Date32Array;
-            Ok(Arc::new(Date32Array::from(values.clone())) as ArrayRef)
-        }
-
-        (
-            LogicalColumn::Date64 { values },
-            LogicalType::Date {
-                unit: crate::core::schema::DateUnit::Millis,
-            },
-        ) => {
-            use arrow::array::Date64Array;
-            Ok(Arc::new(Date64Array::from(values.clone())) as ArrayRef)
-        }
-
-        (LogicalColumn::Datetime { values }, LogicalType::Datetime { unit, timezone }) => {
-            use crate::core::schema::TimeUnit;
-            use arrow::array::TimestampMicrosecondArray;
-            use arrow::array::TimestampMillisecondArray;
-            use arrow::array::TimestampNanosecondArray;
-            use arrow::array::TimestampSecondArray;
-            let tz: Option<Arc<str>> = timezone.as_deref().map(Arc::from);
-            match unit {
-                TimeUnit::Seconds => {
-                    let arr = TimestampSecondArray::from(values.clone()).with_timezone_opt(tz);
-                    Ok(Arc::new(arr) as ArrayRef)
-                }
-                TimeUnit::Millis => {
-                    let arr = TimestampMillisecondArray::from(values.clone()).with_timezone_opt(tz);
-                    Ok(Arc::new(arr) as ArrayRef)
-                }
-                TimeUnit::Micros => {
-                    let arr = TimestampMicrosecondArray::from(values.clone()).with_timezone_opt(tz);
-                    Ok(Arc::new(arr) as ArrayRef)
-                }
-                TimeUnit::Nanos => {
-                    let arr = TimestampNanosecondArray::from(values.clone()).with_timezone_opt(tz);
-                    Ok(Arc::new(arr) as ArrayRef)
-                }
-            }
-        }
-
-        (LogicalColumn::Time { values }, LogicalType::Time { unit }) => {
-            use crate::core::schema::TimeUnit;
-            let small = || {
-                values
-                    .iter()
-                    .map(|&v| i32::try_from(v))
-                    .collect::<std::result::Result<Vec<i32>, _>>()
-                    .map_err(|_| ProtiumError::Format("a time is too large for Arrow".into()))
+            // The rows without a value have index 0, which must be there.
+            let one_unused = Rows {
+                present: &[false],
+                null: false,
             };
-            Ok(match unit {
-                TimeUnit::Seconds => Arc::new(Time32SecondArray::from(small()?)),
-                TimeUnit::Millis => Arc::new(Time32MillisecondArray::from(small()?)),
-                TimeUnit::Micros => Arc::new(Time64MicrosecondArray::from(values.clone())),
-                TimeUnit::Nanos => Arc::new(Time64NanosecondArray::from(values.clone())),
-            })
+            let empty = rows.is_some() && dictionary.row_count() == 0;
+            let values = convert(*dictionary, inner, empty.then_some(one_unused))?;
+            let indices = primitive::<UInt32Type>(indices, rows)?;
+            let array = DictionaryArray::<UInt32Type>::try_new(indices, values);
+            Arc::new(array.map_err(arrow_error)?)
         }
-
-        (LogicalColumn::Duration { values }, LogicalType::Duration { unit }) => {
-            use crate::core::schema::TimeUnit;
-            let values = values.clone();
-            Ok(match unit {
-                TimeUnit::Seconds => Arc::new(DurationSecondArray::from(values)),
-                TimeUnit::Millis => Arc::new(DurationMillisecondArray::from(values)),
-                TimeUnit::Micros => Arc::new(DurationMicrosecondArray::from(values)),
-                TimeUnit::Nanos => Arc::new(DurationNanosecondArray::from(values)),
-            })
-        }
-
-        (LogicalColumn::Decimal256 { values }, LogicalType::Decimal256 { precision, scale }) => {
-            let arr = Decimal256Array::from_iter_values(values.iter().map(|v| {
-                let (high, low) = v.to_parts();
-                i256::from_parts(low, high)
-            }))
-            .with_precision_and_scale(*precision, *scale as i8)
-            .map_err(|e| ProtiumError::Format(format!("Decimal256 precision/scale: {e}")))?;
-            Ok(Arc::new(arr))
-        }
-
-        (LogicalColumn::Uuid(values), LogicalType::Uuid) => {
-            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_be_bytes()).collect();
-            let arr = FixedSizeBinaryArray::try_new(16, bytes.into(), None)
-                .map_err(|e| ProtiumError::Format(format!("Arrow UUID array: {e}")))?;
-            Ok(Arc::new(arr))
-        }
-
-        // ------------------------------------------------------------------ //
-        // Type mismatch                                                       //
-        // ------------------------------------------------------------------ //
-        _ => Err(ProtiumError::Format(format!(
-            "to_arrow_array: logical type {lt:?} does not match column variant {}",
-            col_type_name(col)
-        ))),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Nullable → Arrow with null bitmap
-// ---------------------------------------------------------------------------
-
-fn to_arrow_nullable(
-    present: &[bool],
-    value: &LogicalColumn,
-    inner: &LogicalType,
-) -> Result<ArrayRef> {
-    let null_buf = build_null_buffer(present);
-
-    // For inner types we need to expand compact → full-length first.
-    match (value, inner) {
-        (LogicalColumn::Primitive(data), LogicalType::Primitive { .. }) => {
-            let expanded = expand_nullable_primitive(present, data);
-            primitive_with_nulls(expanded, &null_buf, inner)
-        }
-        (LogicalColumn::Utf8(strings), LogicalType::Utf8) => {
-            let expanded = expand_nullable_strings(present, strings);
-            let arr = StringArray::from(expanded.iter().map(|s| s.as_deref()).collect::<Vec<_>>());
-            Ok(Arc::new(arr.with_validity_opt(null_buf)) as ArrayRef)
-        }
-        (LogicalColumn::Binary(blobs), LogicalType::Binary) => {
-            let expanded = expand_nullable_binary(present, blobs);
-            let arr = BinaryArray::from(expanded.iter().map(|b| b.as_deref()).collect::<Vec<_>>());
-            Ok(Arc::new(arr.with_validity_opt(null_buf)) as ArrayRef)
-        }
-        (LogicalColumn::Bool(v), LogicalType::Bool) => {
-            let mut values = v.iter().copied();
-            let expanded: BooleanArray = present
-                .iter()
-                .map(|&p| if p { values.next() } else { None })
-                .collect();
-            Ok(Arc::new(expanded))
-        }
-        // For nested types (List, Struct, Map, Nullable, Union) we expand the
-        // compact column to full length using Arrow's `take` kernel:
-        // 1. Convert the compact inner column to Arrow (k rows).
-        // 2. Build a one-element "zero row" array for the inner type.
-        // 3. Use `take` to scatter: null positions get index 0 from the
-        //    zero-row array (appended at the tail), valid positions get
-        //    indices 1..k from the compact array.
-        // 4. Apply the null bitmap.
-        _ => {
-            let n = present.len();
-            // Convert compact inner to Arrow (k rows)
-            let compact_arr = to_arrow_array(value, inner)?;
-            let k = compact_arr.len();
-
-            // Build a zero-row (1 element) for the inner type as a fallback
-            // for null positions
-            let zero_inner = make_zero_row(inner)?;
-            let zero_arr = to_arrow_array(&zero_inner, inner)?;
-
-            // Concatenate: [zero_row, ...compact_rows]
-            let combined = arrow::compute::concat(&[zero_arr.as_ref(), compact_arr.as_ref()])
-                .map_err(|e| ProtiumError::Format(format!("arrow concat: {e}")))?;
-
-            // Build take-indices: null → 0 (zero row); valid → 1..k in compact order
-            let mut take_indices: Vec<u32> = Vec::with_capacity(n);
-            let mut compact_idx = 1u32; // compact array starts at index 1 in combined
-            for &p in present {
-                if p {
-                    take_indices.push(compact_idx);
-                    compact_idx += 1;
-                } else {
-                    take_indices.push(0); // points to the zero row
-                }
-            }
-            let _ = k; // compact_idx validates we consumed exactly k elements
-
-            let indices_arr = UInt32Array::from(take_indices);
-            let expanded = arrow::compute::take(combined.as_ref(), &indices_arr, None)
-                .map_err(|e| ProtiumError::Format(format!("arrow take: {e}")))?;
-
-            // Apply the null buffer
-            let data = expanded
-                .to_data()
-                .into_builder()
-                .null_bit_buffer(null_buf.map(|nb| nb.into_inner().into_inner()))
-                .build()
-                .map_err(|e| ProtiumError::Format(format!("Arrow ArrayData build: {e}")))?;
-            Ok(arrow::array::make_array(data))
-        }
-    }
-}
-
-/// Build an Arrow `NullBuffer` from a Protium present slice.
-/// Returns `None` if all values are present (no nulls), which Arrow
-/// treats as "fully valid."
-fn build_null_buffer(present: &[bool]) -> Option<NullBuffer> {
-    let all_present = present.iter().all(|&p| p);
-    if all_present {
-        return None;
-    }
-    let mut bb = BooleanBufferBuilder::new(present.len());
-    for &p in present {
-        bb.append(p);
-    }
-    Some(NullBuffer::new(bb.finish()))
-}
-
-/// Expand a compact ColumnData (only non-null values) to full-length,
-/// inserting 0 / false placeholders at null positions.
-fn expand_nullable_primitive(present: &[bool], compact: &ColumnData) -> ColumnData {
-    let n = present.len();
-    match compact {
-        ColumnData::I8(v) => {
-            let mut out = vec![0i8; n];
-            let mut src = v.iter();
-            for (i, &p) in present.iter().enumerate() {
-                if p {
-                    out[i] = *src.next().unwrap_or(&0);
-                }
-            }
-            ColumnData::I8(out)
-        }
-        ColumnData::I16(v) => {
-            let mut out = vec![0i16; n];
-            let mut src = v.iter();
-            for (i, &p) in present.iter().enumerate() {
-                if p {
-                    out[i] = *src.next().unwrap_or(&0);
-                }
-            }
-            ColumnData::I16(out)
-        }
-        ColumnData::I32(v) => {
-            let mut out = vec![0i32; n];
-            let mut src = v.iter();
-            for (i, &p) in present.iter().enumerate() {
-                if p {
-                    out[i] = *src.next().unwrap_or(&0);
-                }
-            }
-            ColumnData::I32(out)
-        }
-        ColumnData::I64(v) => {
-            let mut out = vec![0i64; n];
-            let mut src = v.iter();
-            for (i, &p) in present.iter().enumerate() {
-                if p {
-                    out[i] = *src.next().unwrap_or(&0);
-                }
-            }
-            ColumnData::I64(out)
-        }
-        ColumnData::U8(v) => {
-            let mut out = vec![0u8; n];
-            let mut src = v.iter();
-            for (i, &p) in present.iter().enumerate() {
-                if p {
-                    out[i] = *src.next().unwrap_or(&0);
-                }
-            }
-            ColumnData::U8(out)
-        }
-        ColumnData::U16(v) => {
-            let mut out = vec![0u16; n];
-            let mut src = v.iter();
-            for (i, &p) in present.iter().enumerate() {
-                if p {
-                    out[i] = *src.next().unwrap_or(&0);
-                }
-            }
-            ColumnData::U16(out)
-        }
-        ColumnData::U32(v) => {
-            let mut out = vec![0u32; n];
-            let mut src = v.iter();
-            for (i, &p) in present.iter().enumerate() {
-                if p {
-                    out[i] = *src.next().unwrap_or(&0);
-                }
-            }
-            ColumnData::U32(out)
-        }
-        ColumnData::U64(v) => {
-            let mut out = vec![0u64; n];
-            let mut src = v.iter();
-            for (i, &p) in present.iter().enumerate() {
-                if p {
-                    out[i] = *src.next().unwrap_or(&0);
-                }
-            }
-            ColumnData::U64(out)
-        }
-        ColumnData::F16(v) => {
-            let mut out = vec![half::f16::ZERO; n];
-            let mut src = v.iter();
-            for (i, &p) in present.iter().enumerate() {
-                if p {
-                    out[i] = *src.next().unwrap_or(&half::f16::ZERO);
-                }
-            }
-            ColumnData::F16(out)
-        }
-        ColumnData::F32(v) => {
-            let mut out = vec![0.0f32; n];
-            let mut src = v.iter();
-            for (i, &p) in present.iter().enumerate() {
-                if p {
-                    out[i] = *src.next().unwrap_or(&0.0);
-                }
-            }
-            ColumnData::F32(out)
-        }
-        ColumnData::F64(v) => {
-            let mut out = vec![0.0f64; n];
-            let mut src = v.iter();
-            for (i, &p) in present.iter().enumerate() {
-                if p {
-                    out[i] = *src.next().unwrap_or(&0.0);
-                }
-            }
-            ColumnData::F64(out)
-        }
-        ColumnData::Bytes(_) => compact.clone(), // Should not happen for primitives
-    }
-}
-
-/// Expand compact `Option<String>` list to full-length with `None` at null positions.
-fn expand_nullable_strings(present: &[bool], compact: &[String]) -> Vec<Option<String>> {
-    let n = present.len();
-    let mut out = vec![None; n];
-    let mut src = compact.iter();
-    for (i, &p) in present.iter().enumerate() {
-        if p {
-            out[i] = src.next().cloned();
-        }
-    }
-    out
-}
-
-/// Expand compact `Option<Vec<u8>>` list to full-length with `None` at null positions.
-fn expand_nullable_binary(present: &[bool], compact: &[Vec<u8>]) -> Vec<Option<Vec<u8>>> {
-    let n = present.len();
-    let mut out = vec![None; n];
-    let mut src = compact.iter();
-    for (i, &p) in present.iter().enumerate() {
-        if p {
-            out[i] = src.next().cloned();
-        }
-    }
-    out
-}
-
-/// Build a single "zero" row for a given LogicalType.
-fn make_zero_row(lt: &LogicalType) -> Result<LogicalColumn> {
-    Ok(match lt {
-        LogicalType::Primitive { data_type } => LogicalColumn::Primitive(match data_type {
-            crate::core::coder::DataType::I8 => ColumnData::I8(vec![0]),
-            crate::core::coder::DataType::I16 => ColumnData::I16(vec![0]),
-            crate::core::coder::DataType::I32 => ColumnData::I32(vec![0]),
-            crate::core::coder::DataType::I64 => ColumnData::I64(vec![0]),
-            crate::core::coder::DataType::U8 => ColumnData::U8(vec![0]),
-            crate::core::coder::DataType::U16 => ColumnData::U16(vec![0]),
-            crate::core::coder::DataType::U32 => ColumnData::U32(vec![0]),
-            crate::core::coder::DataType::U64 => ColumnData::U64(vec![0]),
-            crate::core::coder::DataType::F16 => ColumnData::F16(vec![half::f16::ZERO]),
-            crate::core::coder::DataType::F32 => ColumnData::F32(vec![0.0]),
-            crate::core::coder::DataType::F64 => ColumnData::F64(vec![0.0]),
-            crate::core::coder::DataType::Bytes => ColumnData::Bytes(vec![]),
-        }),
-        LogicalType::Utf8 => LogicalColumn::Utf8(vec![String::new()]),
-        LogicalType::Binary => LogicalColumn::Binary(vec![vec![]]),
-        LogicalType::List { .. } => LogicalColumn::List {
-            offsets: vec![0, 0],
-            values: Box::new(make_empty_inner_for_list(lt)?),
-        },
-        LogicalType::Map { key, value } => LogicalColumn::Map {
-            offsets: vec![0, 0],
-            keys: Box::new(make_empty_col(key)),
-            values: Box::new(make_empty_col(value)),
-        },
-        LogicalType::Nullable { inner } => LogicalColumn::Nullable {
-            present: vec![false],
-            value: Box::new(make_zero_row(inner)?),
-        },
-        LogicalType::Struct { fields } => {
-            let f: Result<Vec<_>> = fields
-                .iter()
-                .map(|f| Ok((f.name.clone(), make_zero_row(&f.logical_type)?)))
-                .collect();
-            LogicalColumn::Struct { fields: f? }
-        }
-        LogicalType::Union { variants } => {
-            // Use tag 0 with zero row for variant 0
-            let vars: Result<Vec<_>> = variants
-                .iter()
-                .enumerate()
-                .map(|(i, (n, v_lt))| {
-                    let data = if i == 0 {
-                        make_zero_row(v_lt)?
-                    } else {
-                        make_empty_col(v_lt)
-                    };
-                    Ok((n.clone(), data))
-                })
-                .collect();
-            LogicalColumn::Union {
-                tags: vec![0],
-                variants: vars?,
-            }
-        }
-        // Semantic type extensions
-        LogicalType::Bool => LogicalColumn::Bool(vec![false]),
-        LogicalType::Decimal128 { .. } => LogicalColumn::Decimal128 {
-            values: vec![0i128],
-        },
-        LogicalType::Date {
-            unit: crate::core::schema::DateUnit::Days,
-        } => LogicalColumn::Date32 { values: vec![0i32] },
-        LogicalType::Date {
-            unit: crate::core::schema::DateUnit::Millis,
-        } => LogicalColumn::Date64 { values: vec![0i64] },
-        LogicalType::Datetime { .. } => LogicalColumn::Datetime { values: vec![0i64] },
-        LogicalType::Time { .. } => LogicalColumn::Time { values: vec![0] },
-        LogicalType::Duration { .. } => LogicalColumn::Duration { values: vec![0] },
-        LogicalType::Decimal256 { .. } => LogicalColumn::Decimal256 {
-            values: vec![Default::default()],
-        },
-        LogicalType::Uuid => LogicalColumn::Uuid(vec![0]),
-        // Dictionary{inner} — 1-row dict: dictionary has 1 entry, index 0.
-        LogicalType::Dictionary { inner } => LogicalColumn::Dictionary {
-            dictionary: Box::new(make_zero_row(inner)?),
-            indices: vec![0],
-        },
-    })
-}
-
-/// Build an empty (0-row) LogicalColumn for the given type.
-fn make_empty_col(lt: &LogicalType) -> LogicalColumn {
-    match lt {
-        LogicalType::Primitive { data_type } => LogicalColumn::Primitive(match data_type {
-            crate::core::coder::DataType::I8 => ColumnData::I8(vec![]),
-            crate::core::coder::DataType::I16 => ColumnData::I16(vec![]),
-            crate::core::coder::DataType::I32 => ColumnData::I32(vec![]),
-            crate::core::coder::DataType::I64 => ColumnData::I64(vec![]),
-            crate::core::coder::DataType::U8 => ColumnData::U8(vec![]),
-            crate::core::coder::DataType::U16 => ColumnData::U16(vec![]),
-            crate::core::coder::DataType::U32 => ColumnData::U32(vec![]),
-            crate::core::coder::DataType::U64 => ColumnData::U64(vec![]),
-            crate::core::coder::DataType::F16 => ColumnData::F16(vec![]),
-            crate::core::coder::DataType::F32 => ColumnData::F32(vec![]),
-            crate::core::coder::DataType::F64 => ColumnData::F64(vec![]),
-            crate::core::coder::DataType::Bytes => ColumnData::Bytes(vec![]),
-        }),
-        LogicalType::Utf8 => LogicalColumn::Utf8(vec![]),
-        LogicalType::Binary => LogicalColumn::Binary(vec![]),
-        LogicalType::List { inner } => LogicalColumn::List {
-            offsets: vec![0],
-            values: Box::new(make_empty_col(inner)),
-        },
-        LogicalType::Map { key, value } => LogicalColumn::Map {
-            offsets: vec![0],
-            keys: Box::new(make_empty_col(key)),
-            values: Box::new(make_empty_col(value)),
-        },
-        LogicalType::Nullable { inner } => LogicalColumn::Nullable {
-            present: vec![],
-            value: Box::new(make_empty_col(inner)),
-        },
-        LogicalType::Union { variants } => LogicalColumn::Union {
-            tags: vec![],
-            variants: variants
-                .iter()
-                .map(|(n, v_lt)| (n.clone(), make_empty_col(v_lt)))
-                .collect(),
-        },
-        LogicalType::Struct { fields } => LogicalColumn::Struct {
-            fields: fields
-                .iter()
-                .map(|f| (f.name.clone(), make_empty_col(&f.logical_type)))
-                .collect(),
-        },
-        // Semantic types
-        LogicalType::Bool => LogicalColumn::Bool(vec![]),
-        LogicalType::Decimal128 { .. } => LogicalColumn::Decimal128 { values: vec![] },
-        LogicalType::Date {
-            unit: crate::core::schema::DateUnit::Days,
-        } => LogicalColumn::Date32 { values: vec![] },
-        LogicalType::Date {
-            unit: crate::core::schema::DateUnit::Millis,
-        } => LogicalColumn::Date64 { values: vec![] },
-        LogicalType::Datetime { .. } => LogicalColumn::Datetime { values: vec![] },
-        LogicalType::Time { .. } => LogicalColumn::Time { values: vec![] },
-        LogicalType::Duration { .. } => LogicalColumn::Duration { values: vec![] },
-        LogicalType::Decimal256 { .. } => LogicalColumn::Decimal256 { values: vec![] },
-        LogicalType::Uuid => LogicalColumn::Uuid(vec![]),
-        // Dictionary{inner}: empty dictionary, no indices.
-        LogicalType::Dictionary { inner } => LogicalColumn::Dictionary {
-            dictionary: Box::new(make_empty_col(inner)),
-            indices: vec![],
-        },
-    }
-}
-
-/// Helper for making empty inner column for a 1-row empty list/map.
-fn make_empty_inner_for_list(lt: &LogicalType) -> Result<LogicalColumn> {
-    Ok(match lt {
-        LogicalType::List { inner } => make_empty_col(inner),
-        LogicalType::Map { key, .. } => make_empty_col(key),
-        _ => make_empty_col(lt),
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Primitive with null buffer
-// ---------------------------------------------------------------------------
-
-fn primitive_with_nulls(
-    expanded: ColumnData,
-    null_buf: &Option<NullBuffer>,
-    _lt: &LogicalType,
-) -> Result<ArrayRef> {
-    let nulls = null_buf.clone();
-    Ok(match expanded {
-        ColumnData::I8(v) => Arc::new(Int8Array::new(ScalarBuffer::from(v), nulls)),
-        ColumnData::I16(v) => Arc::new(Int16Array::new(ScalarBuffer::from(v), nulls)),
-        ColumnData::I32(v) => Arc::new(Int32Array::new(ScalarBuffer::from(v), nulls)),
-        ColumnData::I64(v) => Arc::new(Int64Array::new(ScalarBuffer::from(v), nulls)),
-        ColumnData::U8(v) => Arc::new(UInt8Array::new(ScalarBuffer::from(v), nulls)),
-        ColumnData::U16(v) => Arc::new(UInt16Array::new(ScalarBuffer::from(v), nulls)),
-        ColumnData::U32(v) => Arc::new(UInt32Array::new(ScalarBuffer::from(v), nulls)),
-        ColumnData::U64(v) => Arc::new(UInt64Array::new(ScalarBuffer::from(v), nulls)),
-        ColumnData::F16(v) => Arc::new(Float16Array::new(ScalarBuffer::from(v), nulls)),
-        ColumnData::F32(v) => Arc::new(Float32Array::new(ScalarBuffer::from(v), nulls)),
-        ColumnData::F64(v) => Arc::new(Float64Array::new(ScalarBuffer::from(v), nulls)),
-        ColumnData::Bytes(_) => {
-            return Err(ProtiumError::Format(
-                "primitive_with_nulls: Bytes is not a valid primitive".into(),
-            ));
+        (column, lt) => {
+            return Err(ProtiumError::Format(format!(
+                "to_arrow_array: logical type {lt:?} does not match column variant {}",
+                variant_name(&column)
+            )));
         }
     })
 }
 
-// ---------------------------------------------------------------------------
-// List
-// ---------------------------------------------------------------------------
-
-fn to_arrow_list(
-    offsets: &[u32],
-    values: &LogicalColumn,
-    inner_lt: &LogicalType,
-) -> Result<ArrayRef> {
-    // Convert offsets from u32 to i32 (Arrow uses i32 for List)
-    let i32_offsets: Vec<i32> = offsets
-        .iter()
-        .map(|&o| {
-            i32::try_from(o).map_err(|_| {
-                ProtiumError::Format(format!(
-                    "list offset {o} exceeds i32::MAX; cannot represent as Arrow List"
-                ))
-            })
-        })
-        .collect::<Result<_>>()?;
-
-    let inner_arr = to_arrow_array(values, inner_lt)?;
-    let arrow_inner_field = Arc::new(logical_type_to_arrow_field("item", inner_lt));
-    let offset_buf = OffsetBuffer::new(ScalarBuffer::from(i32_offsets));
-    let arr = ListArray::new(arrow_inner_field, offset_buf, inner_arr, None);
-    Ok(Arc::new(arr))
-}
-
-// ---------------------------------------------------------------------------
-// Map
-// ---------------------------------------------------------------------------
-
-fn to_arrow_map(
-    offsets: &[u32],
-    keys: &LogicalColumn,
-    values: &LogicalColumn,
-    key_lt: &LogicalType,
-    val_lt: &LogicalType,
-) -> Result<ArrayRef> {
-    let key_arr = to_arrow_array(keys, key_lt)?;
-    let val_arr = to_arrow_array(values, val_lt)?;
-
-    // Arrow Map is internally List<Struct<keys: K, values: V>>
-    // with keys that are never null
-    let struct_fields = Fields::from(vec![
-        logical_type_to_arrow_field("key", key_lt),
-        logical_type_to_arrow_field("value", val_lt),
-    ]);
-    let entries = StructArray::new(struct_fields, vec![key_arr, val_arr], None);
-
-    let i32_offsets: Vec<i32> = offsets
-        .iter()
-        .map(|&o| {
-            i32::try_from(o)
-                .map_err(|_| ProtiumError::Format(format!("map offset {o} exceeds i32::MAX")))
-        })
-        .collect::<Result<_>>()?;
-
-    let offset_buf = OffsetBuffer::new(ScalarBuffer::from(i32_offsets));
-    let entries_dt = {
-        use arrow::array::Array;
-        entries.data_type().clone()
+/// `values` at the places of their rows, and defaults at the others.
+fn spread<T: Copy + Default>(values: Vec<T>, rows: Option<Rows>) -> Result<Vec<T>> {
+    let Some(Rows { present, .. }) = rows else {
+        return Ok(values);
     };
-    let arr = MapArray::new(
-        Arc::new(Field::new("entries", entries_dt, false)),
-        offset_buf,
-        entries,
-        None,
-        false, // keys_sorted = false
-    );
-    Ok(Arc::new(arr))
+    let mut next = 0;
+    // Without branches, because nulls are often hard to predict.
+    let value_of_row = |&present: &bool| {
+        let value = values.get(next).copied().unwrap_or_default();
+        next += usize::from(present);
+        if present { value } else { T::default() }
+    };
+    let out = present.iter().map(value_of_row).collect();
+    check_count(next, values.len())?;
+    Ok(out)
 }
 
-// ---------------------------------------------------------------------------
-// Struct
-// ---------------------------------------------------------------------------
-
-fn to_arrow_struct(
-    fields: &[(String, LogicalColumn)],
-    spec_fields: &[crate::core::schema::FieldSpec],
-) -> Result<ArrayRef> {
-    if fields.len() != spec_fields.len() {
-        return Err(ProtiumError::Format(format!(
-            "to_arrow_struct: expected {} fields but got {}",
-            spec_fields.len(),
-            fields.len()
-        )));
+fn check_count(present: usize, values: usize) -> Result<()> {
+    if present != values {
+        let message = format!("{values} values for {present} rows that are not null");
+        return Err(ProtiumError::Format(message));
     }
-
-    let mut arrow_fields = Vec::with_capacity(fields.len());
-    let mut arrays = Vec::with_capacity(fields.len());
-
-    for ((name, col), spec) in fields.iter().zip(spec_fields.iter()) {
-        let arr = to_arrow_array(col, &spec.logical_type)?;
-        arrow_fields.push(logical_type_to_arrow_field(name, &spec.logical_type));
-        arrays.push(arr);
-    }
-
-    let arrow_struct_fields = Fields::from(arrow_fields);
-    let arr = StructArray::new(arrow_struct_fields, arrays, None);
-    Ok(Arc::new(arr))
+    Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Union (dense)
-// ---------------------------------------------------------------------------
+fn nulls(rows: Option<Rows>) -> Option<NullBuffer> {
+    let present = rows.filter(|rows| rows.null)?.present;
+    Some(BooleanBuffer::collect_bool(present.len(), |row| present[row]).into())
+}
 
-fn to_arrow_union(
-    tags: &[u8],
-    variants: &[(String, LogicalColumn)],
-    spec_variants: &[(String, LogicalType)],
+fn primitive<T: ArrowPrimitiveType>(
+    values: Vec<T::Native>,
+    rows: Option<Rows>,
+) -> Result<PrimitiveArray<T>> {
+    PrimitiveArray::try_new(spread(values, rows)?.into(), nulls(rows)).map_err(arrow_error)
+}
+
+fn numbers<T: ArrowPrimitiveType>(values: Vec<T::Native>, rows: Option<Rows>) -> Result<ArrayRef> {
+    Ok(Arc::new(primitive::<T>(values, rows)?))
+}
+
+fn slices<S: Slice + ?Sized, T: ByteArrayType<Offset = i32>>(
+    values: SliceColumn<S>,
+    rows: Option<Rows>,
 ) -> Result<ArrayRef> {
-    if variants.len() != spec_variants.len() {
+    let (offsets, data) = values.into_parts();
+    let offsets = arrow_offsets(offsets, rows)?;
+    let array = GenericByteArray::<T>::try_new(offsets, Buffer::from_vec(data), nulls(rows));
+    Ok(Arc::new(array.map_err(arrow_error)?))
+}
+
+/// The offsets of a column in ascending order, as Arrow has them. Rows without a value have
+/// no elements.
+fn arrow_offsets(mut offsets: Vec<u32>, rows: Option<Rows>) -> Result<OffsetBuffer<i32>> {
+    if let Some(Rows { present, .. }) = rows {
+        let mut row = 0;
+        let mut spread = Vec::with_capacity(present.len() + 1);
+        spread.push(0);
+        spread.extend(present.iter().map(|&present| {
+            row += usize::from(present);
+            offsets.get(row).copied().unwrap_or_default()
+        }));
+        check_count(row, offsets.len().saturating_sub(1))?;
+        offsets = spread;
+    }
+    let last = offsets.last().copied().unwrap_or(0);
+    if i32::try_from(last).is_err() {
         return Err(ProtiumError::Format(format!(
-            "to_arrow_union: expected {} variants but got {}",
-            spec_variants.len(),
-            variants.len()
+            "offset {last} exceeds i32::MAX; cannot represent it in Arrow"
         )));
     }
+    let count = offsets.len();
+    // `u32` and `i32` are the same up to `i32::MAX`.
+    let offsets = ScalarBuffer::new(Buffer::from_vec(offsets), 0, count);
+    Ok(OffsetBuffer::new(offsets))
+}
 
-    // Arrow dense union: type_ids + offsets + per-type child arrays.
-    // Protium stores compact per-variant columns; we need per-variant
-    // row index tracking (offset within that variant's child array).
-    let n_variants = variants.len();
-
-    let mut union_fields_vec: Vec<(i8, Arc<Field>)> = Vec::with_capacity(n_variants);
-    let mut children: Vec<ArrayRef> = Vec::with_capacity(n_variants);
-
-    for (i, ((v_name, v_col), (_, v_lt))) in variants.iter().zip(spec_variants.iter()).enumerate() {
-        let child_arr = to_arrow_array(v_col, v_lt)?;
-        let type_id = i as i8;
-        let field = Arc::new(logical_type_to_arrow_field(v_name, v_lt));
-        union_fields_vec.push((type_id, field));
-        children.push(child_arr);
+/// A dense union: its children hold only the rows of their variant, as in Protium.
+fn union(
+    tags: Vec<u8>,
+    variants: Vec<(String, LogicalColumn)>,
+    specs: &[(String, LogicalType)],
+    rows: Option<Rows>,
+) -> Result<ArrayRef> {
+    if variants.len() != specs.len() {
+        return Err(format_error("a union has the wrong number of variants"));
     }
-
-    // Dense union: offsets[i] = index into the child array for type_ids[i]
-    let mut variant_offsets: Vec<i32> = vec![0; n_variants];
-    let mut type_ids: Vec<i8> = Vec::with_capacity(tags.len());
-    let mut offsets: Vec<i32> = Vec::with_capacity(tags.len());
-
-    for &tag in tags {
-        let t = tag as usize;
-        let off = variant_offsets[t];
-        type_ids.push(tag as i8);
-        offsets.push(off);
-        variant_offsets[t] += 1;
+    if rows.is_some_and(|rows| rows.null) {
+        return Err(format_error("Arrow unions cannot be null"));
     }
+    let mut next = vec![0; variants.len()];
+    let mut offsets = Vec::with_capacity(tags.len());
+    for &tag in &tags {
+        let offset = next
+            .get_mut(usize::from(tag))
+            .ok_or_else(|| format_error("a union has a tag without a variant"))?;
+        offsets.push(*offset);
+        *offset += 1;
+    }
+    // Rows without a value refer to an additional one at the end of the first variant.
+    let mut first = vec![true; next.first().copied().unwrap_or(0) as usize];
+    let tags = spread(tags, rows)?;
+    if let Some(Rows { present, .. }) = rows {
+        offsets = spread(offsets, rows)?;
+        for (offset, _) in offsets.iter_mut().zip(present).filter(|(_, p)| !**p) {
+            *offset = first.len() as i32;
+        }
+        first.push(false);
+    }
+    let first = Rows {
+        present: &first,
+        null: false,
+    };
 
-    let union_fields = UnionFields::new(
-        union_fields_vec.iter().map(|(id, _)| *id),
-        union_fields_vec.iter().map(|(_, f)| f.as_ref().clone()),
-    );
-
-    let arr = UnionArray::try_new(
-        union_fields,
-        ScalarBuffer::from(type_ids),
-        Some(ScalarBuffer::from(offsets)),
+    let mut fields = Vec::with_capacity(variants.len());
+    let mut children = Vec::with_capacity(variants.len());
+    for (id, ((name, column), (_, lt))) in variants.into_iter().zip(specs).enumerate() {
+        fields.push((id as i8, Arc::new(logical_type_to_arrow_field(&name, lt))));
+        let with_unused = rows.is_some() && id == 0;
+        children.push(convert(column, lt, with_unused.then_some(first))?);
+    }
+    let array = UnionArray::try_new(
+        fields.into_iter().collect::<UnionFields>(),
+        tags.into_iter().map(|tag| tag as i8).collect(),
+        Some(offsets.into()),
         children,
-    )
-    .map_err(|e| ProtiumError::Format(format!("Arrow UnionArray::try_new: {e}")))?;
-
-    Ok(Arc::new(arr))
+    );
+    Ok(Arc::new(array.map_err(arrow_error)?))
 }
 
-// ---------------------------------------------------------------------------
-// Dictionary{inner} — recursive
-// ---------------------------------------------------------------------------
-
-/// Convert a Protium recursive `Dictionary { dictionary, indices }` to an Arrow
-/// `DictionaryArray<UInt32>`.
-///
-/// The `dictionary` LogicalColumn is converted to an Arrow array via
-/// [`to_arrow_array`], then used as the dictionary values buffer.  If the
-/// inner type is not directly supported as an Arrow dictionary value type
-/// this returns a clear `ProtiumError::Format("unsupported")` rather than a
-/// wrong mapping.
-fn to_arrow_dict(
-    dictionary: &LogicalColumn,
-    indices: &[u32],
-    inner: &LogicalType,
-) -> Result<ArrayRef> {
-    use arrow::datatypes::UInt32Type;
-
-    let dict_arr = to_arrow_array(dictionary, inner)?;
-    let index_arr = UInt32Array::from(indices.to_vec());
-    let dict_final = DictionaryArray::<UInt32Type>::try_new(index_arr, dict_arr)
-        .map_err(|e| ProtiumError::Format(format!("Dictionary{{inner}} arrow error: {e}")))?;
-    Ok(Arc::new(dict_final))
+fn format_error(message: &str) -> ProtiumError {
+    ProtiumError::Format(message.into())
 }
 
-// ---------------------------------------------------------------------------
-// Helper: variant name for error messages
-// ---------------------------------------------------------------------------
+fn arrow_error(e: ArrowError) -> ProtiumError {
+    ProtiumError::Format(format!("converting to Arrow: {e}"))
+}
 
-fn col_type_name(col: &LogicalColumn) -> &'static str {
-    match col {
+fn variant_name(column: &LogicalColumn) -> &'static str {
+    match column {
         LogicalColumn::Primitive(_) => "Primitive",
         LogicalColumn::Utf8(_) => "Utf8",
         LogicalColumn::Binary(_) => "Binary",
@@ -929,44 +400,13 @@ fn col_type_name(col: &LogicalColumn) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// Trait extension: add validity from an optional NullBuffer
-// ---------------------------------------------------------------------------
-
-trait WithValidityOpt: Sized {
-    fn with_validity_opt(self, nb: Option<NullBuffer>) -> Self;
-}
-
-impl WithValidityOpt for StringArray {
-    fn with_validity_opt(self, nb: Option<NullBuffer>) -> Self {
-        match nb {
-            None => self,
-            Some(nulls) => {
-                let (off, data, _) = self.into_parts();
-                StringArray::new(off, data, Some(nulls))
-            }
-        }
-    }
-}
-
-impl WithValidityOpt for BinaryArray {
-    fn with_validity_opt(self, nb: Option<NullBuffer>) -> Self {
-        match nb {
-            None => self,
-            Some(nulls) => {
-                let (off, data, _) = self.into_parts();
-                BinaryArray::new(off, data, Some(nulls))
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::{Array, Int64Array, StringArray};
 
     #[test]
     fn primitive_i64_no_nulls() {
@@ -974,7 +414,7 @@ mod tests {
         let lt = LogicalType::Primitive {
             data_type: crate::core::coder::DataType::I64,
         };
-        let arr = to_arrow_array(&col, &lt).unwrap();
+        let arr = to_arrow_array(col, &lt).unwrap();
         assert_eq!(arr.len(), 3);
         assert_eq!(arr.null_count(), 0);
     }
@@ -990,21 +430,20 @@ mod tests {
                 data_type: crate::core::coder::DataType::I64,
             }),
         };
-        let arr = to_arrow_array(&col, &lt).unwrap();
+        let arr = to_arrow_array(col, &lt).unwrap();
         assert_eq!(arr.len(), 3);
         assert_eq!(arr.null_count(), 1);
         let int_arr = arr.as_any().downcast_ref::<Int64Array>().unwrap();
         assert_eq!(int_arr.value(0), 10);
-        use arrow::array::Array;
         assert!(Array::is_null(int_arr, 1));
         assert_eq!(int_arr.value(2), 30);
     }
 
     #[test]
     fn utf8_basic() {
-        let col = LogicalColumn::Utf8(vec!["hello".to_string(), "world".to_string()]);
+        let col = LogicalColumn::utf8(["hello", "world"]).unwrap();
         let lt = LogicalType::Utf8;
-        let arr = to_arrow_array(&col, &lt).unwrap();
+        let arr = to_arrow_array(col, &lt).unwrap();
         assert_eq!(arr.len(), 2);
         let str_arr = arr.as_any().downcast_ref::<StringArray>().unwrap();
         assert_eq!(str_arr.value(0), "hello");
@@ -1022,7 +461,7 @@ mod tests {
                 data_type: crate::core::coder::DataType::I32,
             }),
         };
-        let arr = to_arrow_array(&col, &lt).unwrap();
+        let arr = to_arrow_array(col, &lt).unwrap();
         assert_eq!(arr.len(), 3); // 3 rows
         let list_arr = arr.as_any().downcast_ref::<ListArray>().unwrap();
         assert_eq!(list_arr.value_length(0), 2); // row 0 has 2 elements

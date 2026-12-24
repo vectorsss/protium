@@ -46,14 +46,19 @@ fn hex(text: &str) -> Vec<u8> {
 fn show(column: &LogicalColumn, row: usize) -> String {
     let before = |flags: &[bool]| flags[..row].iter().filter(|p| **p).count();
     match column {
-        LogicalColumn::Bool(v) => v[row].to_string(),
-        LogicalColumn::Primitive(ColumnData::I64(v)) => v[row].to_string(),
-        LogicalColumn::Primitive(ColumnData::U64(v)) => v[row].to_string(),
-        LogicalColumn::Primitive(ColumnData::F64(v)) => format!("{:?}", v[row]),
+        LogicalColumn::Bool(v) => v.get(row).unwrap().to_string(),
+        LogicalColumn::Primitive(ColumnData::I64(v)) => v.get(row).unwrap().to_string(),
+        LogicalColumn::Primitive(ColumnData::U64(v)) => v.get(row).unwrap().to_string(),
+        LogicalColumn::Primitive(ColumnData::F64(v)) => format!("{:?}", v.get(row).unwrap()),
         LogicalColumn::Datetime { values } => format!("t{}", values[row]),
-        LogicalColumn::Utf8(v) => format!("{:?}", v[row]),
+        LogicalColumn::Utf8(v) => format!("{:?}", v.get(row).unwrap()),
         LogicalColumn::Binary(v) => {
-            let digits: String = v[row].iter().map(|b| format!("{b:02x}")).collect();
+            let digits: String = v
+                .get(row)
+                .unwrap()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
             format!("x{digits}")
         }
         LogicalColumn::Nullable { present, value } if present[row] => show(value, before(present)),

@@ -9,7 +9,8 @@ use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 
 use crate::{
-    ColumnData, DataType, I256, LogicalColumn, LogicalType, ProtiumError, Result, Schema, f16,
+    BytesColumn, ColumnData, DataType, I256, LogicalColumn, LogicalType, ProtiumError, Result,
+    Schema, StringColumn, f16,
 };
 
 use super::{pq_error, schema_from_parquet_schema};
@@ -475,20 +476,20 @@ fn leaf_column(lt: &LogicalType, values: Values) -> Result<LogicalColumn> {
         },
         (LogicalType::Utf8, Values::Bytes(v)) => LogicalColumn::Utf8(strings(v)?),
         (LogicalType::Dictionary { .. }, Values::Bytes(v)) => {
-            LogicalColumn::dict_encode_utf8(strings(v)?)
+            LogicalColumn::dict_encode_utf8(&strings(v)?)?
         }
         (LogicalType::Binary, Values::Bytes(v)) => {
-            LogicalColumn::Binary(v.iter().map(|b| b.data().to_vec()).collect())
+            LogicalColumn::binary(v.iter().map(|b| b.data()))?
         }
         (LogicalType::Binary, Values::Fixed(v)) => {
-            LogicalColumn::Binary(v.iter().map(|b| b.data().to_vec()).collect())
+            LogicalColumn::binary(v.iter().map(|b| b.data()))?
         }
         // A decimal with too many digits, in the bytes of its integer.
         (LogicalType::Binary, Values::I32(v)) => {
-            LogicalColumn::Binary(v.iter().map(|x| x.to_be_bytes().to_vec()).collect())
+            LogicalColumn::binary(v.iter().map(|x| x.to_be_bytes()))?
         }
         (LogicalType::Binary, Values::I64(v)) => {
-            LogicalColumn::Binary(v.iter().map(|x| x.to_be_bytes().to_vec()).collect())
+            LogicalColumn::binary(v.iter().map(|x| x.to_be_bytes()))?
         }
         _ => return Err(damaged()),
     })
@@ -496,10 +497,10 @@ fn leaf_column(lt: &LogicalType, values: Values) -> Result<LogicalColumn> {
 
 fn empty(lt: &LogicalType) -> Result<LogicalColumn> {
     Ok(match lt {
-        LogicalType::Dictionary { .. } => LogicalColumn::dict_encode_utf8(Vec::new()),
+        LogicalType::Dictionary { .. } => LogicalColumn::dict_encode_utf8([""; 0])?,
         LogicalType::Bool => LogicalColumn::Bool(Vec::new()),
-        LogicalType::Utf8 => LogicalColumn::Utf8(Vec::new()),
-        LogicalType::Binary => LogicalColumn::Binary(Vec::new()),
+        LogicalType::Utf8 => LogicalColumn::Utf8(StringColumn::new()),
+        LogicalType::Binary => LogicalColumn::Binary(BytesColumn::new()),
         LogicalType::Date { .. } => LogicalColumn::Date32 { values: Vec::new() },
         LogicalType::Datetime { .. } => LogicalColumn::Datetime { values: Vec::new() },
         LogicalType::Decimal128 { .. } => LogicalColumn::Decimal128 { values: Vec::new() },
@@ -524,15 +525,14 @@ fn empty(lt: &LogicalType) -> Result<LogicalColumn> {
     })
 }
 
-fn strings(values: Vec<ByteArray>) -> Result<Vec<String>> {
-    values
-        .iter()
-        .map(|b| {
-            std::str::from_utf8(b.data())
-                .map(str::to_owned)
-                .map_err(|e| ProtiumError::Format(format!("text in the file is not UTF-8: {e}")))
-        })
-        .collect()
+fn strings(values: Vec<ByteArray>) -> Result<StringColumn> {
+    let mut strings = StringColumn::with_capacity(values.len(), 0);
+    for value in &values {
+        let text = std::str::from_utf8(value.data())
+            .map_err(|e| ProtiumError::Format(format!("text in the file is not UTF-8: {e}")))?;
+        strings.push(text)?;
+    }
+    Ok(strings)
 }
 
 /// The integer of a decimal, from big-endian two's complement.

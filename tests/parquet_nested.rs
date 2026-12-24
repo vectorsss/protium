@@ -103,9 +103,9 @@ fn nested() -> (Schema, HashMap<String, LogicalColumn>) {
             "map".to_owned(),
             LogicalColumn::Map {
                 offsets: vec![0, 2, 2, 3, 4],
-                keys: Box::new(LogicalColumn::Utf8(
-                    ["a", "b", "", "a"].map(str::to_owned).to_vec(),
-                )),
+                keys: Box::new(
+                    LogicalColumn::utf8(["a", "b", "", "a"].map(str::to_owned).to_vec()).unwrap(),
+                ),
                 values: Box::new(some(vec![true, true, false, true], ints(vec![1, 2, 3]))),
             },
         ),
@@ -120,9 +120,12 @@ fn nested() -> (Schema, HashMap<String, LogicalColumn>) {
                             "y".into(),
                             LogicalColumn::List {
                                 offsets: vec![0, 1, 1, 3],
-                                values: Box::new(LogicalColumn::Utf8(
-                                    ["p", "", "NA"].map(str::to_owned).to_vec(),
-                                )),
+                                values: Box::new(
+                                    LogicalColumn::utf8(
+                                        ["p", "", "NA"].map(str::to_owned).to_vec(),
+                                    )
+                                    .unwrap(),
+                                ),
                             },
                         ),
                     ],
@@ -275,7 +278,7 @@ fn text_stays_text() {
         "t".to_owned(),
         some(
             vec![true, true, false, true, true],
-            LogicalColumn::Utf8(text),
+            LogicalColumn::utf8(text).unwrap(),
         ),
     )]);
     let [parquet, back] = ["a.parquet", "b.protium"].map(|name| dir.path().join(name));
@@ -303,10 +306,7 @@ fn another_schema_changes_the_types() {
                 values: Box::new(LogicalColumn::Struct {
                     fields: vec![
                         ("a".into(), ints(vec![1, 2])),
-                        (
-                            "t".into(),
-                            LogicalColumn::Utf8(vec!["x".into(), "x".into()]),
-                        ),
+                        ("t".into(), LogicalColumn::utf8(["x", "x"]).unwrap()),
                     ],
                 }),
             },
@@ -346,7 +346,7 @@ fn another_schema_changes_the_types() {
     );
     assert_eq!(
         got["new"],
-        some(vec![false, false], LogicalColumn::Utf8(vec![]))
+        some(vec![false, false], LogicalColumn::utf8([""; 0]).unwrap())
     );
     let LogicalColumn::List { values, .. } = &got["s"] else {
         panic!("{:?}", got["s"]);
@@ -354,15 +354,9 @@ fn another_schema_changes_the_types() {
     let LogicalColumn::Struct { fields } = values.as_ref() else {
         panic!("{values:?}");
     };
-    assert_eq!(
-        fields[0].1.clone().materialize_dict_utf8().unwrap(),
-        ["x", "x"]
-    );
+    assert_eq!(fields[0].1.materialize_dict_utf8().unwrap(), vec!["x", "x"]);
     assert_eq!(fields[1].1, some(vec![false, false], ints(vec![])));
-    assert_eq!(
-        fields[2].1,
-        LogicalColumn::Utf8(vec!["1".into(), "2".into()])
-    );
+    assert_eq!(fields[2].1, LogicalColumn::utf8(["1", "2"]).unwrap());
 
     // 300 does not fit, and a column without nulls must be in the file.
     let u8 = LogicalType::Primitive {
@@ -513,7 +507,7 @@ fn a_failed_conversion_leaves_the_output_alone() {
             tags: vec![0],
             variants: vec![
                 ("i".into(), some(vec![true], ints(vec![1]))),
-                ("s".into(), LogicalColumn::Utf8(vec![])),
+                ("s".into(), LogicalColumn::utf8([""; 0]).unwrap()),
             ],
         },
     )]);

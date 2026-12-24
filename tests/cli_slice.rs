@@ -45,11 +45,8 @@ fn write_3col(dir: &TempDir) -> PathBuf {
         LogicalColumn::Primitive(ColumnData::I64(vec![1, 2, 3])),
     )
     .unwrap();
-    w.write_column(
-        "name",
-        LogicalColumn::Utf8(vec!["a".into(), "b".into(), "c".into()]),
-    )
-    .unwrap();
+    w.write_column("name", LogicalColumn::utf8(["a", "b", "c"]).unwrap())
+        .unwrap();
     w.write_column(
         "score",
         LogicalColumn::Primitive(ColumnData::I64(vec![10, 20, 30])),

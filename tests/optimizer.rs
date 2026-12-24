@@ -109,7 +109,7 @@ fn optimize_primitive_f64() {
 #[test]
 fn optimize_utf8() {
     let strings: Vec<String> = (0..200).map(|i| format!("value_{i:04}")).collect();
-    let lc = LogicalColumn::Utf8(strings.clone());
+    let lc = LogicalColumn::utf8(strings.clone()).unwrap();
     let lt = LogicalType::Utf8;
 
     let schema = Optimizer::new()
@@ -118,14 +118,14 @@ fn optimize_utf8() {
     let spec = &schema.columns[0];
     // Utf8 = 2 encodings (lengths + data)
     assert_eq!(spec.encodings.len(), 2);
-    let result = roundtrip_spec(spec, LogicalColumn::Utf8(strings.clone()));
-    assert_eq!(result, LogicalColumn::Utf8(strings));
+    let result = roundtrip_spec(spec, LogicalColumn::utf8(strings.clone()).unwrap());
+    assert_eq!(result, LogicalColumn::utf8(strings).unwrap());
 }
 
 #[test]
 fn optimize_binary() {
     let blobs: Vec<Vec<u8>> = (0..100u8).map(|i| vec![i, i + 1, i + 2]).collect();
-    let lc = LogicalColumn::Binary(blobs.clone());
+    let lc = LogicalColumn::binary(blobs.clone()).unwrap();
     let lt = LogicalType::Binary;
 
     let schema = Optimizer::new()
@@ -133,8 +133,8 @@ fn optimize_binary() {
         .expect("optimize");
     let spec = &schema.columns[0];
     assert_eq!(spec.encodings.len(), 2);
-    let result = roundtrip_spec(spec, LogicalColumn::Binary(blobs.clone()));
-    assert_eq!(result, LogicalColumn::Binary(blobs));
+    let result = roundtrip_spec(spec, LogicalColumn::binary(blobs.clone()).unwrap());
+    assert_eq!(result, LogicalColumn::binary(blobs).unwrap());
 }
 
 // ---------------------------------------------------------------------------
@@ -191,7 +191,7 @@ fn optimize_flat_nullable_utf8() {
         .collect();
     let lc = LogicalColumn::Nullable {
         present: present.clone(),
-        value: Box::new(LogicalColumn::Utf8(strings.clone())),
+        value: Box::new(LogicalColumn::utf8(strings.clone()).unwrap()),
     };
     let lt = LogicalType::Nullable {
         inner: Box::new(LogicalType::Utf8),
@@ -204,14 +204,14 @@ fn optimize_flat_nullable_utf8() {
     assert_eq!(spec.encodings.len(), 3); // present + lengths + data
     let lc2 = LogicalColumn::Nullable {
         present: present.clone(),
-        value: Box::new(LogicalColumn::Utf8(strings.clone())),
+        value: Box::new(LogicalColumn::utf8(strings.clone()).unwrap()),
     };
     let result = roundtrip_spec(spec, lc2);
     assert_eq!(
         result,
         LogicalColumn::Nullable {
             present,
-            value: Box::new(LogicalColumn::Utf8(strings)),
+            value: Box::new(LogicalColumn::utf8(strings).unwrap()),
         }
     );
 }
@@ -397,7 +397,7 @@ fn optimize_list_utf8() {
     ];
     let lc = LogicalColumn::List {
         offsets: offsets.clone(),
-        values: Box::new(LogicalColumn::Utf8(strings.clone())),
+        values: Box::new(LogicalColumn::utf8(strings.clone()).unwrap()),
     };
     let lt = LogicalType::List {
         inner: Box::new(LogicalType::Utf8),
@@ -441,13 +441,7 @@ fn optimize_list_single_row() {
 fn optimize_map_utf8_to_primitive() {
     // Map<Utf8, I32>: 3 rows
     let offsets = vec![0u32, 2, 3, 5];
-    let keys = LogicalColumn::Utf8(vec![
-        "a".into(),
-        "b".into(),
-        "c".into(),
-        "d".into(),
-        "e".into(),
-    ]);
+    let keys = LogicalColumn::utf8(["a", "b", "c", "d", "e"]).unwrap();
     let values = LogicalColumn::Primitive(ColumnData::I32(vec![1, 2, 3, 4, 5]));
     let lc = LogicalColumn::Map {
         offsets: offsets.clone(),
@@ -530,7 +524,7 @@ fn optimize_recursive_nullable_utf8() {
         .collect();
     let lc = LogicalColumn::Nullable {
         present: present.clone(),
-        value: Box::new(LogicalColumn::Utf8(strings.clone())),
+        value: Box::new(LogicalColumn::utf8(strings.clone()).unwrap()),
     };
     let lt = LogicalType::Nullable {
         inner: Box::new(LogicalType::Utf8),
@@ -596,7 +590,7 @@ fn optimize_nullable_struct() {
         ),
         (
             "y".to_string(),
-            LogicalColumn::Utf8((0..struct_count).map(|i| format!("y{i}")).collect()),
+            LogicalColumn::utf8((0..struct_count).map(|i| format!("y{i}"))).unwrap(),
         ),
     ];
     let inner_lc = LogicalColumn::Struct {
@@ -652,7 +646,7 @@ fn optimize_union_two_variants() {
     let a_count = tags.iter().filter(|&&t| t == 0).count();
     let b_count = n - a_count;
     let a_data = LogicalColumn::Primitive(ColumnData::I32((0..a_count as i32).collect()));
-    let b_data = LogicalColumn::Utf8((0..b_count).map(|i| format!("b{i}")).collect());
+    let b_data = LogicalColumn::utf8((0..b_count).map(|i| format!("b{i}"))).unwrap();
     let lc = LogicalColumn::Union {
         tags: tags.clone(),
         variants: vec![("a".to_string(), a_data), ("b".to_string(), b_data)],
@@ -692,7 +686,7 @@ fn optimize_deep_nesting_5_levels() {
 
     // Build sample data from the inside out
     // Map<Utf8, I64>: 4 entries
-    let map_keys = LogicalColumn::Utf8(vec!["k1".into(), "k2".into(), "k3".into(), "k4".into()]);
+    let map_keys = LogicalColumn::utf8(["k1", "k2", "k3", "k4"]).unwrap();
     let map_values = LogicalColumn::Primitive(ColumnData::I64(vec![100, 200, 300, 400]));
 
     // Nullable<Map>: 2 non-null, 1 null → present=[true,false,true]
@@ -824,7 +818,7 @@ fn optimize_multi_column_schema() {
         (
             "name".to_string(),
             LogicalType::Utf8,
-            LogicalColumn::Utf8((0..500).map(|i| format!("user_{i}")).collect()),
+            LogicalColumn::utf8((0..500).map(|i| format!("user_{i}"))).unwrap(),
         ),
         (
             "score".to_string(),
@@ -918,7 +912,7 @@ fn optimizer_result_is_valid_schema() {
                 let items: Vec<String> = (0..1000).map(|i| format!("tag{}", i % 10)).collect();
                 LogicalColumn::List {
                     offsets,
-                    values: Box::new(LogicalColumn::Utf8(items)),
+                    values: Box::new(LogicalColumn::utf8(items).unwrap()),
                 }
             },
         ),
@@ -1160,7 +1154,7 @@ fn zstd_specs(spec: &ColumnSpec) -> Vec<&CoderSpec> {
 fn optimize_zstd_level_default_is_parameter_free() {
     // A Utf8 column's data leaf terminates in zstd.
     let lt = LogicalType::Utf8;
-    let lc = LogicalColumn::Utf8((0..500).map(|i| format!("row-{i}")).collect());
+    let lc = LogicalColumn::utf8((0..500).map(|i| format!("row-{i}"))).unwrap();
 
     let schema = Optimizer::new()
         .optimize(vec![("s".into(), lt, lc)])
@@ -1179,7 +1173,7 @@ fn optimize_zstd_level_default_is_parameter_free() {
 #[test]
 fn optimize_zstd_level_global_override() {
     let lt = LogicalType::Utf8;
-    let lc = LogicalColumn::Utf8((0..500).map(|i| format!("row-{i}")).collect());
+    let lc = LogicalColumn::utf8((0..500).map(|i| format!("row-{i}"))).unwrap();
 
     let schema = Optimizer::new()
         .with_zstd_level(19)
@@ -1212,7 +1206,7 @@ fn optimize_promotes_low_cardinality_utf8_to_dict() {
     let strings: Vec<String> = (0..100_000)
         .map(|i| palette[i % palette.len()].clone())
         .collect();
-    let lc = LogicalColumn::Utf8(strings.clone());
+    let lc = LogicalColumn::utf8(strings.clone()).unwrap();
     let lt = LogicalType::Utf8;
 
     let schema = Optimizer::new()
@@ -1231,7 +1225,10 @@ fn optimize_promotes_low_cardinality_utf8_to_dict() {
     );
 
     // Round-trips with value equality.
-    let result = roundtrip_spec(spec, LogicalColumn::dict_encode_utf8(strings.clone()));
+    let result = roundtrip_spec(
+        spec,
+        LogicalColumn::dict_encode_utf8(strings.clone()).unwrap(),
+    );
     let materialized = result
         .materialize_dict_utf8()
         .expect("materialize dict utf8");
@@ -1244,7 +1241,7 @@ fn optimize_keeps_high_cardinality_utf8_plain() {
     let strings: Vec<String> = (0..50_000)
         .map(|i| format!("unique_value_{i:08}"))
         .collect();
-    let lc = LogicalColumn::Utf8(strings.clone());
+    let lc = LogicalColumn::utf8(strings.clone()).unwrap();
     let lt = LogicalType::Utf8;
 
     let schema = Optimizer::new()
@@ -1258,8 +1255,8 @@ fn optimize_keeps_high_cardinality_utf8_plain() {
     );
     assert_eq!(spec.encodings.len(), 2);
 
-    let result = roundtrip_spec(spec, LogicalColumn::Utf8(strings.clone()));
-    assert_eq!(result, LogicalColumn::Utf8(strings));
+    let result = roundtrip_spec(spec, LogicalColumn::utf8(strings.clone()).unwrap());
+    assert_eq!(result, LogicalColumn::utf8(strings).unwrap());
 }
 
 #[test]
@@ -1535,7 +1532,7 @@ fn encodings_chosen_on_a_sample_accept_any_data() {
 #[test]
 fn datetimes_in_text_get_their_own_encoding() {
     let choose = |values: Vec<String>| {
-        let column = LogicalColumn::Utf8(values);
+        let column = LogicalColumn::utf8(values).unwrap();
         let schema = Optimizer::new()
             .optimize(vec![("t".into(), LogicalType::Utf8, column.clone())])
             .unwrap();
@@ -1634,7 +1631,7 @@ fn groups_are_chosen_for_all_files() {
                 .map(|_| (random() % cells) as i64 * 7919)
                 .collect();
             let operators = cells.iter().map(|cell| format!("operator {}", cell % 4));
-            let operators = LogicalColumn::Utf8(operators.collect());
+            let operators = LogicalColumn::utf8(operators).unwrap();
             let power = (0..2000).map(|_| (random() % 97) as i64).collect();
             let number = LogicalType::Primitive {
                 data_type: DataType::I64,
@@ -1658,7 +1655,7 @@ fn groups_are_chosen_for_all_files() {
 #[test]
 fn files_must_have_the_same_columns() {
     let column = |name: &str| {
-        let values = LogicalColumn::Utf8(vec!["x".into()]);
+        let values = LogicalColumn::utf8(["x"]).unwrap();
         vec![(name.to_owned(), LogicalType::Utf8, values)]
     };
     let optimizer = Optimizer::new();

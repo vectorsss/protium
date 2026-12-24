@@ -127,7 +127,7 @@ fn union_rows_map_to_their_own_variant_values() {
             tags: tags.clone(),
             variants: vec![
                 ("i".into(), LogicalColumn::Primitive(ColumnData::I64(ints))),
-                ("s".into(), LogicalColumn::Utf8(strs)),
+                ("s".into(), LogicalColumn::utf8(strs).unwrap()),
             ],
         },
     );

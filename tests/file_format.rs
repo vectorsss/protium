@@ -181,7 +181,7 @@ fn write_sample_file<W: Write + Seek>(sink: W, schema: Schema, s: &Sample) -> pr
         "tag",
         LogicalColumn::Primitive(ColumnData::I64(s.tag.clone())),
     )?;
-    writer.write_column("name", LogicalColumn::Utf8(s.name.clone()))?;
+    writer.write_column("name", LogicalColumn::utf8(s.name.clone()).unwrap())?;
     writer.write_column(
         "weight",
         LogicalColumn::Nullable {
@@ -242,7 +242,7 @@ fn multi_column_roundtrip_in_memory() {
         all["tag"],
         LogicalColumn::Primitive(ColumnData::I64(s.tag.clone()))
     );
-    assert_eq!(all["name"], LogicalColumn::Utf8(s.name.clone()));
+    assert_eq!(all["name"], LogicalColumn::utf8(s.name.clone()).unwrap());
     assert_eq!(
         all["weight"],
         LogicalColumn::Nullable {
@@ -284,7 +284,7 @@ fn multi_column_roundtrip_on_disk() {
     let mut reader = ProtiumReader::new(file, &registry).unwrap();
     assert_eq!(reader.row_count(), n as u64);
     let got = reader.read_column("name").unwrap();
-    assert_eq!(got, LogicalColumn::Utf8(s.name));
+    assert_eq!(got, LogicalColumn::utf8(s.name).unwrap());
 }
 
 #[test]
@@ -366,13 +366,16 @@ fn utf8_roundtrip_including_non_ascii_and_empty() {
 
     let registry = CoderRegistry::default();
     let mut w = ProtiumWriter::new(Cursor::new(Vec::new()), schema, &registry).unwrap();
-    w.write_column("s", LogicalColumn::Utf8(strings.clone()))
+    w.write_column("s", LogicalColumn::utf8(strings.clone()).unwrap())
         .unwrap();
     let bytes = w.finish().unwrap().into_inner();
 
     let mut r = ProtiumReader::new(Cursor::new(bytes), &registry).unwrap();
     assert_eq!(r.row_count(), n as u64);
-    assert_eq!(r.read_column("s").unwrap(), LogicalColumn::Utf8(strings));
+    assert_eq!(
+        r.read_column("s").unwrap(),
+        LogicalColumn::utf8(strings).unwrap()
+    );
 }
 
 #[test]
@@ -395,12 +398,15 @@ fn binary_roundtrip_with_invalid_utf8_bytes() {
 
     let registry = CoderRegistry::default();
     let mut w = ProtiumWriter::new(Cursor::new(Vec::new()), schema, &registry).unwrap();
-    w.write_column("b", LogicalColumn::Binary(blobs.clone()))
+    w.write_column("b", LogicalColumn::binary(blobs.clone()).unwrap())
         .unwrap();
     let bytes = w.finish().unwrap().into_inner();
 
     let mut r = ProtiumReader::new(Cursor::new(bytes), &registry).unwrap();
-    assert_eq!(r.read_column("b").unwrap(), LogicalColumn::Binary(blobs));
+    assert_eq!(
+        r.read_column("b").unwrap(),
+        LogicalColumn::binary(blobs).unwrap()
+    );
 }
 
 #[test]
@@ -486,7 +492,7 @@ fn nullable_utf8_roundtrip() {
         "s",
         LogicalColumn::Nullable {
             present: present.clone(),
-            value: Box::new(LogicalColumn::Utf8(strings.clone())),
+            value: Box::new(LogicalColumn::utf8(strings.clone()).unwrap()),
         },
     )
     .unwrap();
@@ -498,7 +504,7 @@ fn nullable_utf8_roundtrip() {
         got,
         LogicalColumn::Nullable {
             present,
-            value: Box::new(LogicalColumn::Utf8(strings)),
+            value: Box::new(LogicalColumn::utf8(strings).unwrap()),
         }
     );
 }
@@ -531,7 +537,7 @@ fn array_of_utf8_roundtrip() {
         "tags",
         LogicalColumn::List {
             offsets: offsets.clone(),
-            values: Box::new(LogicalColumn::Utf8(strings.clone())),
+            values: Box::new(LogicalColumn::utf8(strings.clone()).unwrap()),
         },
     )
     .unwrap();
@@ -543,7 +549,7 @@ fn array_of_utf8_roundtrip() {
         got,
         LogicalColumn::List {
             offsets,
-            values: Box::new(LogicalColumn::Utf8(strings)),
+            values: Box::new(LogicalColumn::utf8(strings).unwrap()),
         }
     );
 }
@@ -765,7 +771,7 @@ fn dict_utf8_roundtrip_low_cardinality() {
         })
         .collect();
     let n = raw.len();
-    let encoded = LogicalColumn::dict_encode_utf8(raw.clone());
+    let encoded = LogicalColumn::dict_encode_utf8(raw.clone()).unwrap();
     assert!(
         matches!(&encoded, LogicalColumn::Dictionary { dictionary, .. }
             if matches!(dictionary.as_ref(), LogicalColumn::Utf8(d) if d.len() == 4))
@@ -846,7 +852,7 @@ fn dict_prim_roundtrip_low_cardinality_ints() {
 fn dict_utf8_rejects_out_of_range_indices() {
     // Hand-crafted — index 5 when dict has only 2 entries.
     let bogus = LogicalColumn::Dictionary {
-        dictionary: Box::new(LogicalColumn::Utf8(vec!["a".into(), "b".into()])),
+        dictionary: Box::new(LogicalColumn::utf8(["a", "b"]).unwrap()),
         indices: vec![0, 1, 5, 0],
     };
     let schema = Schema::new(vec![ColumnSpec::new(
@@ -977,7 +983,7 @@ fn write_stripe<W: Write + Seek>(
         .write_column("ts", LogicalColumn::Primitive(ColumnData::I64(ts)))
         .unwrap();
     writer
-        .write_column("name", LogicalColumn::Utf8(names))
+        .write_column("name", LogicalColumn::utf8(names).unwrap())
         .unwrap();
     writer
         .write_column(
@@ -1262,11 +1268,14 @@ fn dict_multi_stripe_merges_dictionaries() {
         dict_schema(dictionary_of(LogicalType::Utf8)),
         stripes
             .iter()
-            .map(|v| LogicalColumn::dict_encode_utf8(strings(v)))
+            .map(|v| LogicalColumn::dict_encode_utf8(strings(v)).unwrap())
             .collect(),
     );
     let all = strings(&stripes.concat());
-    assert_eq!(read_whole(bytes), LogicalColumn::dict_encode_utf8(all));
+    assert_eq!(
+        read_whole(bytes),
+        LogicalColumn::dict_encode_utf8(all).unwrap()
+    );
 }
 
 #[test]
@@ -1297,7 +1306,7 @@ fn dict_multi_stripe_merges_integers_and_floats() {
 fn dict_multi_stripe_merges_below_nullable() {
     let stripe = |present: &[bool], values: &[&str]| LogicalColumn::Nullable {
         present: present.to_vec(),
-        value: Box::new(LogicalColumn::dict_encode_utf8(strings(values))),
+        value: Box::new(LogicalColumn::dict_encode_utf8(strings(values)).unwrap()),
     };
     let bytes = write_stripes(
         dict_schema(LogicalType::Nullable {
@@ -1318,7 +1327,7 @@ fn dict_multi_stripe_merges_below_nullable() {
 #[test]
 fn dict_utf8_single_distinct_value() {
     let raw: Vec<String> = vec!["only".to_string(); 1000];
-    let encoded = LogicalColumn::dict_encode_utf8(raw.clone());
+    let encoded = LogicalColumn::dict_encode_utf8(raw.clone()).unwrap();
     let LogicalColumn::Dictionary {
         ref dictionary,
         ref indices,
@@ -1661,7 +1670,7 @@ fn every_flipped_bit_in_the_header_is_an_error() {
         .write_column("ts", LogicalColumn::Primitive(ColumnData::I64(vec![1, 2])))
         .unwrap();
     writer
-        .write_column("name", LogicalColumn::Utf8(vec!["a".into(), "b".into()]))
+        .write_column("name", LogicalColumn::utf8(["a", "b"]).unwrap())
         .unwrap();
     let written = writer.finish().unwrap().into_inner();
     let mut reader = ProtiumReader::new(Cursor::new(&written), &registry).unwrap();

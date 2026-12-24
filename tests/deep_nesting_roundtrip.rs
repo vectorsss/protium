@@ -124,7 +124,7 @@ fn deep_data() -> LogicalColumn {
     let outer_offsets: Vec<u32> = vec![0, 2, 3, 3];
 
     let map_offsets: Vec<u32> = vec![0, 2, 2, 3];
-    let keys = LogicalColumn::Utf8(vec!["a".into(), "b".into(), "c".into()]);
+    let keys = LogicalColumn::utf8(["a", "b", "c"]).unwrap();
 
     let list_offsets: Vec<u32> = vec![0, 1, 2, 4];
     let nullable_present = vec![true, false, true, false];
@@ -265,7 +265,7 @@ fn top_level_pruning_skips_other_columns_in_deep_schema() {
     let blobs_first_3 = blobs[..3].to_vec();
     writer.write_column("rec", deep_data()).expect("rec write");
     writer
-        .write_column("blob", LogicalColumn::Binary(blobs_first_3))
+        .write_column("blob", LogicalColumn::binary(blobs_first_3).unwrap())
         .expect("blob write");
     writer.finish().expect("finish");
 

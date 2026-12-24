@@ -76,7 +76,7 @@ fn write_simple_file(rows: u64) -> NamedTempFile {
         .write_column("val", LogicalColumn::Primitive(ColumnData::I32(vals)))
         .expect("write val");
     writer
-        .write_column("label", LogicalColumn::Utf8(labels))
+        .write_column("label", LogicalColumn::utf8(labels).unwrap())
         .expect("write label");
 
     writer.finish().expect("finish");

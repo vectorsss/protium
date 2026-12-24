@@ -62,11 +62,11 @@ fn all_types() -> Columns {
     let ticks = || per_row(|c| 1_700_000_000_000 + c as i64 * 977);
     let unit = TimeUnit::Millis;
     columns.extend([
-        ("utf8", T::Utf8, C::Utf8(per_row(text))),
+        ("utf8", T::Utf8, C::utf8(per_row(text)).unwrap()),
         (
             "binary",
             T::Binary,
-            C::Binary(per_row(|c| vec![c as u8; c % 6])),
+            C::binary(per_row(|c| vec![c as u8; c % 6])).unwrap(),
         ),
         ("bool", T::Bool, C::Bool(per_row(|c| c % 3 == 0))),
         (
@@ -131,7 +131,7 @@ fn all_types() -> Columns {
         (
             "dict",
             dictionary(T::Utf8),
-            C::dict_encode_utf8(per_row(text)),
+            C::dict_encode_utf8(per_row(text)).unwrap(),
         ),
         (
             "dict_numbers",
@@ -155,7 +155,7 @@ fn all_types() -> Columns {
             },
             C::Nullable {
                 present: per_row(is_there),
-                value: Box::new(C::Utf8(values.collect())),
+                value: Box::new(C::utf8(values).unwrap()),
             },
         ));
     }
@@ -254,7 +254,7 @@ fn floats_keep_their_bits() {
         f64::NEG_INFINITY,
     ];
     let floats = per_row(|c| special[c % 5]);
-    let text = LogicalColumn::Utf8(per_row(|c| format!("combination {c}")));
+    let text = LogicalColumn::utf8(per_row(|c| format!("combination {c}"))).unwrap();
     let columns = vec![
         (
             "f",
@@ -462,7 +462,7 @@ fn wrong_groups_are_errors() {
     };
     let values = LogicalColumn::List {
         offsets: vec![0; ROWS + 1],
-        values: Box::new(LogicalColumn::Utf8(vec![])),
+        values: Box::new(LogicalColumn::utf8([""; 0]).unwrap()),
     };
     columns.push(("list", list, values));
     for (groups, column, reason) in [

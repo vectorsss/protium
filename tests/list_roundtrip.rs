@@ -173,7 +173,7 @@ fn list_of_utf8_roundtrip() {
     );
     let data = LogicalColumn::List {
         offsets: outer_offsets.clone(),
-        values: Box::new(LogicalColumn::Utf8(strings.clone())),
+        values: Box::new(LogicalColumn::utf8(strings.clone()).unwrap()),
     };
 
     let result = roundtrip(spec, data);
@@ -185,7 +185,7 @@ fn list_of_utf8_roundtrip() {
         panic!("expected List");
     };
     assert_eq!(ro, outer_offsets);
-    assert_eq!(*rv, LogicalColumn::Utf8(strings));
+    assert_eq!(*rv, LogicalColumn::utf8(strings).unwrap());
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn list_of_utf8_with_empty_strings() {
     );
     let data = LogicalColumn::List {
         offsets: outer_offsets.clone(),
-        values: Box::new(LogicalColumn::Utf8(strings.clone())),
+        values: Box::new(LogicalColumn::utf8(strings.clone()).unwrap()),
     };
 
     let result = roundtrip(spec, data);
@@ -218,7 +218,7 @@ fn list_of_utf8_with_empty_strings() {
         panic!("expected List");
     };
     assert_eq!(ro, outer_offsets);
-    assert_eq!(*rv, LogicalColumn::Utf8(strings));
+    assert_eq!(*rv, LogicalColumn::utf8(strings).unwrap());
 }
 
 // ---------------------------------------------------------------------------
@@ -246,7 +246,10 @@ fn list_of_struct_roundtrip() {
     let inner_data = LogicalColumn::Struct {
         fields: vec![
             ("id".to_string(), LogicalColumn::Primitive(ids.clone())),
-            ("label".to_string(), LogicalColumn::Utf8(labels.clone())),
+            (
+                "label".to_string(),
+                LogicalColumn::utf8(labels.clone()).unwrap(),
+            ),
         ],
     };
 
@@ -270,7 +273,7 @@ fn list_of_struct_roundtrip() {
     };
     assert_eq!(fields.len(), 2);
     assert_eq!(fields[0].1, LogicalColumn::Primitive(ids));
-    assert_eq!(fields[1].1, LogicalColumn::Utf8(labels));
+    assert_eq!(fields[1].1, LogicalColumn::utf8(labels).unwrap());
 }
 
 // ---------------------------------------------------------------------------
@@ -682,10 +685,12 @@ fn compose_checks_the_lengths() {
     };
     for lt in [LogicalType::Utf8, LogicalType::Binary] {
         check(&lt, &[1, 1, 1], bytes(), "3 lengths for 2 rows");
-        check(&lt, &[1, 3], bytes(), "exceed");
-        check(&lt, &[1, u32::MAX], bytes(), "exceed");
-        check(&lt, &[1, 1], bytes(), "belong to no value");
+        check(&lt, &[1, 3], bytes(), "do not fit their bytes");
+        check(&lt, &[1, u32::MAX], bytes(), "too large");
+        check(&lt, &[1, 1], bytes(), "do not fit their bytes");
     }
+    let not_text = || ColumnData::Bytes("aé".into());
+    check(&LogicalType::Utf8, &[2, 1], not_text(), "not valid UTF-8");
     let list = LogicalType::List {
         inner: Box::new(LogicalType::Primitive {
             data_type: DataType::I32,

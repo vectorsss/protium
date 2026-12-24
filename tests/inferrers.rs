@@ -356,7 +356,7 @@ fn csv_round_trip_int_utf8() {
     let schema = schema_from_csv_str(csv).expect("infer");
 
     let ids = LogicalColumn::Primitive(ColumnData::I64(vec![10, 20]));
-    let labels = LogicalColumn::Utf8(vec!["hello".into(), "world".into()]);
+    let labels = LogicalColumn::utf8(["hello", "world"]).unwrap();
 
     let results = write_read_roundtrip(
         schema,
@@ -568,7 +568,7 @@ fn json_round_trip_flat_record() {
     let schema = schema_from_json_str(json).expect("infer");
 
     let ids = LogicalColumn::Primitive(ColumnData::I64(vec![1, 2]));
-    let labels = LogicalColumn::Utf8(vec!["hello".into(), "world".into()]);
+    let labels = LogicalColumn::utf8(["hello", "world"]).unwrap();
 
     let results = write_read_roundtrip(
         schema,

@@ -76,8 +76,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::{
-    ColumnData, ColumnSpec, DataType, DateUnit, FieldSpec, LogicalColumn, LogicalType,
-    MAX_NESTED_DEPTH, ProtiumError, Result, Schema, TimeUnit,
+    BytesColumn, ColumnData, ColumnSpec, DataType, DateUnit, FieldSpec, LogicalColumn, LogicalType,
+    MAX_NESTED_DEPTH, ProtiumError, Result, Schema, StringColumn, TimeUnit,
 };
 
 use super::encodings::default_encodings;
@@ -1126,24 +1126,22 @@ fn avro_values_to_logical_column(
         // Utf8
         // ----------------------------------------------------------------
         LogicalType::Utf8 => {
-            let v: Vec<String> = values
-                .iter()
-                .enumerate()
-                .map(|(i, val)| avro_to_string(val, i))
-                .collect::<Result<_>>()?;
-            Ok(LogicalColumn::Utf8(v))
+            let mut texts = StringColumn::with_capacity(values.len(), 0);
+            for (i, value) in values.iter().enumerate() {
+                texts.push(avro_to_str(value, i)?)?;
+            }
+            Ok(LogicalColumn::Utf8(texts))
         }
 
         // ----------------------------------------------------------------
         // Binary
         // ----------------------------------------------------------------
         LogicalType::Binary => {
-            let v: Vec<Vec<u8>> = values
-                .iter()
-                .enumerate()
-                .map(|(i, val)| avro_to_bytes(val, i))
-                .collect::<Result<_>>()?;
-            Ok(LogicalColumn::Binary(v))
+            let mut blobs = BytesColumn::with_capacity(values.len(), 0);
+            for (i, value) in values.iter().enumerate() {
+                blobs.push(&avro_to_bytes(value, i)?)?;
+            }
+            Ok(LogicalColumn::Binary(blobs))
         }
 
         // ----------------------------------------------------------------
@@ -1319,7 +1317,7 @@ fn avro_values_to_logical_column(
         // ----------------------------------------------------------------
         LogicalType::Dictionary { inner } => {
             match avro_values_to_logical_column(values, inner)? {
-                LogicalColumn::Utf8(strings) => Ok(LogicalColumn::dict_encode_utf8(strings)),
+                LogicalColumn::Utf8(strings) => LogicalColumn::dict_encode_utf8(&strings),
                 LogicalColumn::Primitive(numbers) => LogicalColumn::dict_encode_primitive(numbers),
                 // Neither Avro nor the optimizer makes dictionaries of other
                 // types. Give every row its own entry.
@@ -1682,11 +1680,10 @@ fn avro_to_f64(val: &apache_avro::types::Value, row: usize) -> Result<f64> {
     }
 }
 
-fn avro_to_string(val: &apache_avro::types::Value, row: usize) -> Result<String> {
+fn avro_to_str(val: &apache_avro::types::Value, row: usize) -> Result<&str> {
     use apache_avro::types::Value as AV;
     match val {
-        AV::String(s) => Ok(s.clone()),
-        AV::Enum(_, s) => Ok(s.clone()),
+        AV::String(s) | AV::Enum(_, s) => Ok(s),
         other => Err(ProtiumError::Format(format!(
             "row {row}: expected string/enum for Utf8, got {other:?}"
         ))),
@@ -1868,10 +1865,10 @@ fn logical_column_to_avro_value(
             Ok(column_data_row_to_avro(cd, row_idx))
         }
         (LogicalColumn::Utf8(v), LogicalType::Utf8) => {
-            Ok(AV::String(v.get(row_idx).cloned().unwrap_or_default()))
+            Ok(AV::String(v.get(row_idx).unwrap_or_default().to_owned()))
         }
         (LogicalColumn::Binary(v), LogicalType::Binary) => {
-            Ok(AV::Bytes(v.get(row_idx).cloned().unwrap_or_default()))
+            Ok(AV::Bytes(v.get(row_idx).unwrap_or_default().to_owned()))
         }
         (LogicalColumn::Nullable { .. }, LogicalType::Nullable { .. }) => {
             match view.compact(row_idx) {
@@ -2105,13 +2102,7 @@ mod data_tests {
         );
         cols.insert(
             "label".into(),
-            LogicalColumn::Utf8(vec![
-                "alpha".into(),
-                "beta".into(),
-                "gamma".into(),
-                "delta".into(),
-                "epsilon".into(),
-            ]),
+            LogicalColumn::utf8(["alpha", "beta", "gamma", "delta", "epsilon"]).unwrap(),
         );
 
         let tmp = NamedTempFile::new().unwrap();
@@ -2206,11 +2197,11 @@ mod data_tests {
                 fields: vec![
                     (
                         "city".into(),
-                        LogicalColumn::Utf8(vec!["Paris".into(), "Berlin".into()]),
+                        LogicalColumn::utf8(["Paris", "Berlin"]).unwrap(),
                     ),
                     (
                         "zip".into(),
-                        LogicalColumn::Utf8(vec!["75001".into(), "10115".into()]),
+                        LogicalColumn::utf8(["75001", "10115"]).unwrap(),
                     ),
                 ],
             },
@@ -2298,11 +2289,7 @@ mod data_tests {
             "scores".into(),
             LogicalColumn::Map {
                 offsets: vec![0, 2, 3],
-                keys: Box::new(LogicalColumn::Utf8(vec![
-                    "a".into(),
-                    "b".into(),
-                    "c".into(),
-                ])),
+                keys: Box::new(LogicalColumn::utf8(["a", "b", "c"]).unwrap()),
                 values: Box::new(LogicalColumn::Primitive(ColumnData::I64(vec![1, 2, 3]))),
             },
         );

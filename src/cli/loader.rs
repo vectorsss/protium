@@ -48,7 +48,8 @@ use protium::optimizer::reshape_to_schema_type;
 use protium::schema::asn1::{BerDecoder, BerReader};
 use protium::schema::csv::CsvInferOptions;
 use protium::{
-    ColumnData, DataType, FieldSpec, I256, LogicalColumn, LogicalType, Schema, TimeUnit, f16,
+    ColumnData, DataType, FieldSpec, I256, LogicalColumn, LogicalType, Schema, StringColumn,
+    TimeUnit, f16,
 };
 
 use super::stats::fmt_logical_type;
@@ -325,7 +326,7 @@ pub struct RawChunk {
 /// The values of a column as the input has them.
 pub enum Values {
     /// Text, and the texts that mean null.
-    Text(Vec<String>, Rc<[String]>),
+    Text(StringColumn, Rc<[String]>),
     Json(Vec<serde_json::Value>),
     Typed(LogicalType, LogicalColumn),
     /// The input does not have the column. It has this many rows.
@@ -371,7 +372,7 @@ impl Values {
     fn slice(&self, start: usize, rows: usize) -> Option<Self> {
         let range = start..start + rows;
         Some(match self {
-            Self::Text(values, nulls) => Self::Text(values.get(range)?.to_vec(), Rc::clone(nulls)),
+            Self::Text(values, nulls) => Self::Text(values.slice(range)?, Rc::clone(nulls)),
             Self::Json(values) => Self::Json(values.get(range)?.to_vec()),
             Self::Typed(lt, column) => Self::Typed(lt.clone(), column.slice(start, rows).ok()?),
             Self::Missing(_) => Self::Missing(rows),
@@ -399,7 +400,7 @@ impl Values {
             return None;
         }
         let text = match value {
-            Self::Text(values, _) => values.first().map(|v| format!("{v:?}")),
+            Self::Text(values, _) => values.get(0).map(|v| format!("{v:?}")),
             Self::Json(values) => values.first().map(ToString::to_string),
             Self::Typed(_, LogicalColumn::Nullable { present, .. }) if present == [false] => {
                 Some("null".into())
@@ -419,10 +420,11 @@ impl Values {
 
 /// The only value of a column, for a message.
 fn as_text(column: &LogicalColumn) -> Option<String> {
-    let text = numbers_or_text(column)?.pop()?;
+    let texts = numbers_or_text(column)?;
+    let text = texts.iter().next()?;
     Some(match column {
         LogicalColumn::Utf8(_) | LogicalColumn::Binary(_) => format!("{text:?}"),
-        _ => text,
+        _ => text.to_owned(),
     })
 }
 
@@ -481,12 +483,12 @@ fn read_csv_chunks(
         .iter()
         .map(|spec| hdr_map.get(spec.name.as_str()).copied())
         .collect();
-    let empty = || vec![Vec::with_capacity(cap); places.len()];
-    let mut raw: Vec<Vec<String>> = empty();
+    let empty = || vec![StringColumn::with_capacity(cap, 0); places.len()];
+    let mut raw: Vec<StringColumn> = empty();
     let mut rows = 0;
     let mut first_row = 0;
     let nulls: Rc<[String]> = opts.null_values.as_slice().into();
-    let mut emit = |raw: Vec<Vec<String>>, first_row, rows| {
+    let mut emit = |raw: Vec<StringColumn>, first_row, rows| {
         let columns = places.iter().zip(raw).map(|(place, values)| match place {
             Some(_) => Values::Text(values, Rc::clone(&nulls)),
             None => Values::Missing(rows),
@@ -501,7 +503,7 @@ fn read_csv_chunks(
         let record = result.with_context(|| format!("reading CSV row {}", row_idx + 1))?;
         for (values, place) in raw.iter_mut().zip(&places) {
             if let Some(i) = *place {
-                values.push(record.get(i).unwrap_or("").to_owned());
+                values.push(record.get(i).unwrap_or(""))?;
             }
         }
         rows += 1;
@@ -662,12 +664,12 @@ fn convert_column(
         }
         (column, T::Uuid, T::Uuid) => column,
         (LogicalColumn::Uuid(values), _, T::Binary) => {
-            LogicalColumn::Binary(values.iter().map(|v| v.to_be_bytes().to_vec()).collect())
+            LogicalColumn::binary(values.iter().map(|v| v.to_be_bytes()))?
         }
         (LogicalColumn::Binary(blobs), _, T::Uuid) => LogicalColumn::Uuid(
             blobs
                 .iter()
-                .map(|b| b.as_slice().try_into().map(u128::from_be_bytes))
+                .map(|b| b.try_into().map(u128::from_be_bytes))
                 .collect::<Result<_, _>>()
                 .context("a UUID must have 16 bytes")?,
         ),
@@ -757,19 +759,19 @@ fn convert_column(
             LogicalColumn::Struct { fields }
         }
 
-        (LogicalColumn::Utf8(strings), _, T::Binary) => {
-            LogicalColumn::Binary(strings.into_iter().map(String::into_bytes).collect())
-        }
+        (LogicalColumn::Utf8(strings), _, T::Binary) => LogicalColumn::Binary(strings.into()),
         (LogicalColumn::Decimal128 { values }, T::Decimal128 { scale, .. }, to)
             if !matches!(to, T::Utf8) =>
         {
-            let strings: Vec<_> = values.iter().map(|v| format!("{v}e-{scale}")).collect();
+            let strings =
+                StringColumn::from_values(values.iter().map(|v| format!("{v}e-{scale}")))?;
             strings_to_logical_column(&strings, to, &[])?
         }
         (LogicalColumn::Decimal256 { values }, T::Decimal256 { scale, .. }, to)
             if !matches!(to, T::Utf8) =>
         {
-            let strings: Vec<_> = values.iter().map(|v| format!("{v}e-{scale}")).collect();
+            let strings =
+                StringColumn::from_values(values.iter().map(|v| format!("{v}e-{scale}")))?;
             strings_to_logical_column(&strings, to, &[])?
         }
         (column, from, to) => {
@@ -831,9 +833,9 @@ fn same_values(from: &LogicalType, to: &LogicalType) -> bool {
 }
 
 /// The values as text that [`strings_to_logical_column`] can read.
-fn numbers_or_text(column: &LogicalColumn) -> Option<Vec<String>> {
-    fn text<T: ToString>(values: &[T]) -> Option<Vec<String>> {
-        Some(values.iter().map(T::to_string).collect())
+fn numbers_or_text(column: &LogicalColumn) -> Option<StringColumn> {
+    fn text<T: ToString>(values: &[T]) -> Option<StringColumn> {
+        StringColumn::from_values(values.iter().map(T::to_string)).ok()
     }
     match column {
         LogicalColumn::Primitive(numbers) => match numbers {
@@ -852,16 +854,17 @@ fn numbers_or_text(column: &LogicalColumn) -> Option<Vec<String>> {
         },
         LogicalColumn::Bool(v) => text(v),
         LogicalColumn::Utf8(v) => Some(v.clone()),
-        LogicalColumn::Binary(v) => v
-            .iter()
-            .map(|b| String::from_utf8(b.clone()).ok())
-            .collect(),
+        LogicalColumn::Binary(v) => {
+            StringColumn::from_parts(v.offsets().to_vec(), v.data().to_vec()).ok()
+        }
         LogicalColumn::Date32 { values } => text(values),
         LogicalColumn::Date64 { values }
         | LogicalColumn::Datetime { values }
         | LogicalColumn::Time { values }
         | LogicalColumn::Duration { values } => text(values),
-        LogicalColumn::Uuid(v) => Some(v.iter().map(|&v| protium::format_uuid(v)).collect()),
+        LogicalColumn::Uuid(v) => {
+            StringColumn::from_values(v.iter().map(|&v| protium::format_uuid(v))).ok()
+        }
         _ => None,
     }
 }
@@ -1193,6 +1196,7 @@ pub fn json_values_to_logical_column(
                     ),
                 })
                 .collect::<anyhow::Result<_>>()?;
+            let strings = StringColumn::from_values(strings)?;
             let cd = parse_primitive_vec(&strings, *data_type)?;
             Ok(LogicalColumn::Primitive(cd))
         }
@@ -1216,7 +1220,7 @@ pub fn json_values_to_logical_column(
                     ),
                 })
                 .collect::<anyhow::Result<_>>()?;
-            Ok(LogicalColumn::Utf8(strings))
+            Ok(LogicalColumn::utf8(strings)?)
         }
 
         LogicalType::Bool => {
@@ -1250,7 +1254,7 @@ pub fn json_values_to_logical_column(
                     ),
                 })
                 .collect::<anyhow::Result<_>>()?;
-            Ok(LogicalColumn::Binary(blobs))
+            Ok(LogicalColumn::binary(blobs)?)
         }
 
         // ----------------------------------------------------------------
@@ -1454,7 +1458,10 @@ pub fn json_values_to_logical_column(
         | LogicalType::Time { .. }
         | LogicalType::Duration { .. }
         | LogicalType::Decimal256 { .. }
-        | LogicalType::Uuid => strings_to_logical_column(&json_values_to_strings(values), lt, &[]),
+        | LogicalType::Uuid => {
+            let texts = StringColumn::from_values(values.iter().map(json_value_to_string))?;
+            strings_to_logical_column(&texts, lt, &[])
+        }
     }
 }
 
@@ -1528,11 +1535,6 @@ fn pick_union_variant(
                 }
             )
         })
-}
-
-/// Convert JSON values to strings, for the types that are parsed from text.
-fn json_values_to_strings(values: &[serde_json::Value]) -> Vec<String> {
-    values.iter().map(json_value_to_string).collect()
 }
 
 /// Convert a [`serde_json::Value`] to a plain string.
@@ -1612,7 +1614,7 @@ fn parse_json_records(
 ///
 /// Other types return an error with a clear message.
 pub fn strings_to_logical_column(
-    values: &[String],
+    values: &StringColumn,
     lt: &LogicalType,
     nulls: &[String],
 ) -> anyhow::Result<LogicalColumn> {
@@ -1621,11 +1623,8 @@ pub fn strings_to_logical_column(
             let cd = parse_primitive_vec(values, *data_type)?;
             Ok(LogicalColumn::Primitive(cd))
         }
-        LogicalType::Utf8 => Ok(LogicalColumn::Utf8(values.to_vec())),
-        LogicalType::Binary => {
-            let blobs: Vec<Vec<u8>> = values.iter().map(|s| s.as_bytes().to_vec()).collect();
-            Ok(LogicalColumn::Binary(blobs))
-        }
+        LogicalType::Utf8 => Ok(LogicalColumn::Utf8(values.clone())),
+        LogicalType::Binary => Ok(LogicalColumn::Binary(values.clone().into())),
         LogicalType::Nullable { inner } => match inner.as_ref() {
             // Nullable<Dictionary<T>>: the optimizer can promote the inner of a
             // nullable column. Load as Nullable<T> (T = the dict's inner), then
@@ -1638,7 +1637,7 @@ pub fn strings_to_logical_column(
                 Ok(reshape_to_schema_type(plain, lt)?)
             }
             inner => {
-                let (present, non_null_strs) = split_nullable(values, nulls);
+                let (present, non_null_strs) = split_nullable(values, nulls)?;
                 Ok(LogicalColumn::Nullable {
                     present,
                     value: Box::new(strings_to_logical_column(&non_null_strs, inner, nulls)?),
@@ -1767,11 +1766,11 @@ pub fn strings_to_logical_column(
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn parse_bools(values: &[String]) -> anyhow::Result<LogicalColumn> {
+fn parse_bools(values: &StringColumn) -> anyhow::Result<LogicalColumn> {
     let bools: Vec<bool> = values
         .iter()
         .enumerate()
-        .map(|(i, s)| match s.as_str() {
+        .map(|(i, s)| match s {
             "true" | "True" | "TRUE" | "1" => Ok(true),
             "false" | "False" | "FALSE" | "0" => Ok(false),
             _ => bail!("row {i}: expected true or false, got {s:?}"),
@@ -1785,18 +1784,20 @@ fn parse_bools(values: &[String]) -> anyhow::Result<LogicalColumn> {
 /// `present[i] = true` means row `i` is not null; the non-null values are
 /// collected in order into `non_null_values` (same contract as `LogicalColumn`
 /// nullable variants).
-fn split_nullable(values: &[String], nulls: &[String]) -> (Vec<bool>, Vec<String>) {
+fn split_nullable(
+    values: &StringColumn,
+    nulls: &[String],
+) -> anyhow::Result<(Vec<bool>, StringColumn)> {
     let mut present = Vec::with_capacity(values.len());
-    let mut non_null = Vec::new();
-    for v in values {
-        if nulls.contains(v) {
-            present.push(false);
-        } else {
-            present.push(true);
-            non_null.push(v.clone());
+    let mut non_null = StringColumn::with_capacity(values.len(), values.data().len());
+    for value in values {
+        let is_null = nulls.iter().any(|null| null == value);
+        present.push(!is_null);
+        if !is_null {
+            non_null.push(value)?;
         }
     }
-    (present, non_null)
+    Ok((present, non_null))
 }
 
 /// Whether an integer is written the way that numbers are printed, without leading
@@ -1824,7 +1825,7 @@ fn is_exact(text: &str, value: f64, printed: Option<&dyn Fn() -> String>) -> boo
 
 /// Parse a slice of string values into a [`ColumnData`] of the requested type. Values
 /// that the type would change are an error.
-fn parse_primitive_vec(values: &[String], dt: DataType) -> anyhow::Result<ColumnData> {
+fn parse_primitive_vec(values: &StringColumn, dt: DataType) -> anyhow::Result<ColumnData> {
     macro_rules! parse {
         ($rust_ty:ty, $ctor:ident, $exact:expr) => {{
             let v: Vec<$rust_ty> = values
@@ -1880,8 +1881,8 @@ fn parse_primitive_vec(values: &[String], dt: DataType) -> anyhow::Result<Column
 pub fn raw_bytes(lc: &LogicalColumn) -> usize {
     match lc {
         LogicalColumn::Primitive(cd) => column_data_bytes(cd),
-        LogicalColumn::Utf8(v) => v.iter().map(|s| s.len() + 4).sum::<usize>(),
-        LogicalColumn::Binary(v) => v.iter().map(|b| b.len() + 4).sum::<usize>(),
+        LogicalColumn::Utf8(v) => v.data().len() + v.len() * 4,
+        LogicalColumn::Binary(v) => v.data().len() + v.len() * 4,
         // Recursive types: recurse into physical sub-columns via a rough estimate.
         LogicalColumn::Struct { fields } => fields.iter().map(|(_, lc)| raw_bytes(lc)).sum(),
         LogicalColumn::List { offsets, values } => offsets.len() * 4 + raw_bytes(values),

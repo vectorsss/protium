@@ -693,8 +693,8 @@ pub fn write_csv_with_options<W: std::io::Write>(
 fn format_cell(view: &RowView<'_>, row: usize) -> String {
     match view.col {
         LogicalColumn::Primitive(cd) => format_column_data_cell(cd, row),
-        LogicalColumn::Utf8(v) => v.get(row).cloned().unwrap_or_default(),
-        LogicalColumn::Binary(v) => v.get(row).map(|b| hex_encode(b)).unwrap_or_default(),
+        LogicalColumn::Utf8(v) => v.get(row).unwrap_or_default().to_owned(),
+        LogicalColumn::Binary(v) => v.get(row).map(hex_encode).unwrap_or_default(),
         LogicalColumn::Nullable { .. } => view
             .compact(row)
             .map(|idx| format_cell(&view.children[0], idx))
@@ -753,7 +753,7 @@ fn logical_column_row_to_json(view: &RowView<'_>, row: usize) -> Option<serde_js
     use serde_json::{Value, json};
     match view.col {
         LogicalColumn::Primitive(cd) => Some(column_data_row_to_json(cd, row)),
-        LogicalColumn::Utf8(v) => v.get(row).map(|s| Value::String(s.clone())),
+        LogicalColumn::Utf8(v) => v.get(row).map(|s| Value::String(s.to_owned())),
         LogicalColumn::Binary(v) => v.get(row).map(|b| Value::String(hex_encode(b))),
         LogicalColumn::Struct { fields } => {
             let mut obj = serde_json::Map::new();
@@ -918,11 +918,7 @@ mod tests {
         );
         cols.insert(
             "name".to_string(),
-            LogicalColumn::Utf8(vec![
-                "alice".to_string(),
-                "bob".to_string(),
-                "carol".to_string(),
-            ]),
+            LogicalColumn::utf8(["alice", "bob", "carol"]).unwrap(),
         );
         cols.insert(
             "score".to_string(),
@@ -995,7 +991,7 @@ mod tests {
         let mut cols: HashMap<String, LogicalColumn> = HashMap::new();
         cols.insert(
             "blob".to_string(),
-            LogicalColumn::Binary(vec![vec![0xde, 0xad], vec![0xbe, 0xef]]),
+            LogicalColumn::binary(vec![vec![0xde, 0xad], vec![0xbe, 0xef]]).unwrap(),
         );
 
         let mut out = Vec::new();

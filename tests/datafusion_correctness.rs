@@ -665,11 +665,8 @@ fn utf8_edge_cases_roundtrip() {
     let tmp = NamedTempFile::new().unwrap();
     let reg = CoderRegistry::default();
     let mut w = ProtiumWriter::new(tmp.as_file().try_clone().unwrap(), schema, &reg).unwrap();
-    w.write_column(
-        "s",
-        LogicalColumn::Utf8(values.iter().map(|&s| s.to_string()).collect()),
-    )
-    .unwrap();
+    w.write_column("s", LogicalColumn::utf8(values.iter()).unwrap())
+        .unwrap();
     w.finish().unwrap();
 
     tokio_run!(async {
@@ -709,11 +706,8 @@ fn utf8_where_like() {
     let tmp = NamedTempFile::new().unwrap();
     let reg = CoderRegistry::default();
     let mut w = ProtiumWriter::new(tmp.as_file().try_clone().unwrap(), schema, &reg).unwrap();
-    w.write_column(
-        "name",
-        LogicalColumn::Utf8(rows.iter().map(|&s| s.to_string()).collect()),
-    )
-    .unwrap();
+    w.write_column("name", LogicalColumn::utf8(rows.iter()).unwrap())
+        .unwrap();
     w.finish().unwrap();
 
     tokio_run!(async {
@@ -741,11 +735,8 @@ fn utf8_case_sensitive_equality() {
     let tmp = NamedTempFile::new().unwrap();
     let reg = CoderRegistry::default();
     let mut w = ProtiumWriter::new(tmp.as_file().try_clone().unwrap(), schema, &reg).unwrap();
-    w.write_column(
-        "name",
-        LogicalColumn::Utf8(rows.iter().map(|&s| s.to_string()).collect()),
-    )
-    .unwrap();
+    w.write_column("name", LogicalColumn::utf8(rows.iter()).unwrap())
+        .unwrap();
     w.finish().unwrap();
 
     tokio_run!(async {
@@ -777,7 +768,7 @@ fn binary_roundtrip() {
     let tmp = NamedTempFile::new().unwrap();
     let reg = CoderRegistry::default();
     let mut w = ProtiumWriter::new(tmp.as_file().try_clone().unwrap(), schema, &reg).unwrap();
-    w.write_column("b", LogicalColumn::Binary(blobs.clone()))
+    w.write_column("b", LogicalColumn::binary(blobs.clone()).unwrap())
         .unwrap();
     w.finish().unwrap();
 
@@ -904,11 +895,7 @@ fn nullable_utf8_count_distinct() {
         "s",
         LogicalColumn::Nullable {
             present: vec![true, false, true, true, false],
-            value: Box::new(LogicalColumn::Utf8(vec![
-                "a".into(),
-                "c".into(),
-                "a".into(),
-            ])),
+            value: Box::new(LogicalColumn::utf8(["a", "c", "a"]).unwrap()),
         },
     )
     .unwrap();
@@ -958,7 +945,7 @@ fn struct_roundtrip_field_access() {
             fields: vec![
                 (
                     "name".into(),
-                    LogicalColumn::Utf8(vec!["Alice".into(), "Bob".into()]),
+                    LogicalColumn::utf8(["Alice", "Bob"]).unwrap(),
                 ),
                 (
                     "age".into(),
@@ -1028,7 +1015,7 @@ fn struct_sql_field_projection() {
             fields: vec![
                 (
                     "name".into(),
-                    LogicalColumn::Utf8(vec!["Alice".into(), "Bob".into()]),
+                    LogicalColumn::utf8(["Alice", "Bob"]).unwrap(),
                 ),
                 (
                     "age".into(),
@@ -1143,11 +1130,7 @@ fn list_with_where_on_flat_column() {
         "tags",
         LogicalColumn::List {
             offsets: vec![0, 2, 2, 3],
-            values: Box::new(LogicalColumn::Utf8(vec![
-                "a".into(),
-                "b".into(),
-                "a".into(),
-            ])),
+            values: Box::new(LogicalColumn::utf8(["a", "b", "a"]).unwrap()),
         },
     )
     .unwrap();
@@ -1338,11 +1321,8 @@ fn utf8_csv_unsafe_chars() {
     let tmp = NamedTempFile::new().unwrap();
     let reg = CoderRegistry::default();
     let mut w = ProtiumWriter::new(tmp.as_file().try_clone().unwrap(), schema, &reg).unwrap();
-    w.write_column(
-        "s",
-        LogicalColumn::Utf8(values.iter().map(|&s| s.to_string()).collect()),
-    )
-    .unwrap();
+    w.write_column("s", LogicalColumn::utf8(values.iter()).unwrap())
+        .unwrap();
     w.finish().unwrap();
 
     tokio_run!(async {
@@ -1378,7 +1358,7 @@ fn nullable_utf8_roundtrip() {
         "s",
         LogicalColumn::Nullable {
             present: vec![true, false, true, false],
-            value: Box::new(LogicalColumn::Utf8(vec!["hello".into(), "world".into()])),
+            value: Box::new(LogicalColumn::utf8(["hello", "world"]).unwrap()),
         },
     )
     .unwrap();
@@ -1418,11 +1398,9 @@ fn nullable_binary_roundtrip() {
         "b",
         LogicalColumn::Nullable {
             present: vec![true, false, true, false, true],
-            value: Box::new(LogicalColumn::Binary(vec![
-                vec![0x01],
-                vec![],
-                vec![0xAB, 0xCD],
-            ])),
+            value: Box::new(
+                LogicalColumn::binary(vec![vec![0x01], vec![], vec![0xAB, 0xCD]]).unwrap(),
+            ),
         },
     )
     .unwrap();
@@ -1469,11 +1447,7 @@ fn dict_utf8_roundtrip_sql() {
     w.write_column(
         "animal",
         LogicalColumn::Dictionary {
-            dictionary: Box::new(LogicalColumn::Utf8(vec![
-                "cat".into(),
-                "dog".into(),
-                "fish".into(),
-            ])),
+            dictionary: Box::new(LogicalColumn::utf8(["cat", "dog", "fish"]).unwrap()),
             indices: vec![0, 1, 0, 2, 1],
         },
     )
@@ -1512,7 +1486,7 @@ fn two_column_mixed_query() {
     .unwrap();
     w.write_column(
         "name",
-        LogicalColumn::Utf8(vec!["Alice".into(), "Bob".into(), "Carol".into()]),
+        LogicalColumn::utf8(["Alice", "Bob", "Carol"]).unwrap(),
     )
     .unwrap();
     w.finish().unwrap();
@@ -1593,11 +1567,7 @@ fn list_utf8_roundtrip() {
         "tags",
         LogicalColumn::List {
             offsets: vec![0, 2, 2, 3],
-            values: Box::new(LogicalColumn::Utf8(vec![
-                "hello".into(),
-                "world".into(),
-                "foo".into(),
-            ])),
+            values: Box::new(LogicalColumn::utf8(["hello", "world", "foo"]).unwrap()),
         },
     )
     .unwrap();
@@ -1645,13 +1615,7 @@ fn group_by_sum() {
     let mut w = ProtiumWriter::new(tmp.as_file().try_clone().unwrap(), schema, &reg).unwrap();
     w.write_column(
         "cat",
-        LogicalColumn::Utf8(vec![
-            "A".into(),
-            "B".into(),
-            "A".into(),
-            "B".into(),
-            "A".into(),
-        ]),
+        LogicalColumn::utf8(["A", "B", "A", "B", "A"]).unwrap(),
     )
     .unwrap();
     w.write_column(

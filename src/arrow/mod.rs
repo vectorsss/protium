@@ -46,6 +46,8 @@
 //!
 //! `to_arrow_array` expands the compact values to match Arrow's layout,
 //! inserting placeholder zeros (or empty strings) at null positions.
+//! Columns without nulls hand over their buffers: numbers, texts and byte
+//! strings are not copied.
 //!
 //! `from_arrow_array` on an array with a null buffer always produces the
 //! recursive `Nullable { present, value }` form. The inner `value` is

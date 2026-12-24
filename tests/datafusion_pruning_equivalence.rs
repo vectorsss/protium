@@ -200,7 +200,7 @@ fn stripe_columns(rng: &mut Rng, stripe: i64, rows: usize) -> Vec<(&'static str,
         .filter(|&&p| p)
         .map(|_| base + rng.range(0, 6))
         .collect();
-    let s = (0..rows)
+    let s: Vec<String> = (0..rows)
         .map(|_| {
             let v = base + rng.range(0, 6);
             if rng.percent(5) {
@@ -210,7 +210,7 @@ fn stripe_columns(rng: &mut Rng, stripe: i64, rows: usize) -> Vec<(&'static str,
             }
         })
         .collect();
-    let d = (0..rows)
+    let d: Vec<String> = (0..rows)
         .map(|_| format!("v{:02}", base + rng.range(0, 6)))
         .collect();
     let k_present: Vec<bool> = (0..rows).map(|_| rng.percent(80)).collect();
@@ -335,8 +335,8 @@ fn stripe_columns(rng: &mut Rng, stripe: i64, rows: usize) -> Vec<(&'static str,
                 value: Box::new(LogicalColumn::Primitive(ColumnData::I64(n))),
             },
         ),
-        ("s", LogicalColumn::Utf8(s)),
-        ("d", LogicalColumn::dict_encode_utf8(d)),
+        ("s", LogicalColumn::utf8(s).unwrap()),
+        ("d", LogicalColumn::dict_encode_utf8(d).unwrap()),
         (
             "k",
             LogicalColumn::Nullable {

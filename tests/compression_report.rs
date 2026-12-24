@@ -763,7 +763,7 @@ fn row_log_levels(n: usize, iters: usize) -> Row {
             vec![CoderSpec::new("pcodec")],
         ],
     )]);
-    let col = LogicalColumn::dict_encode_utf8(xs);
+    let col = LogicalColumn::dict_encode_utf8(xs).unwrap();
     Row {
         dataset: format!("log_levels_utf8 [{n}]"),
         raw_bytes: raw.len(),
@@ -803,7 +803,7 @@ fn row_user_agents(n: usize, iters: usize) -> Row {
             vec![CoderSpec::new("pcodec")],
         ],
     )]);
-    let col = LogicalColumn::dict_encode_utf8(xs);
+    let col = LogicalColumn::dict_encode_utf8(xs).unwrap();
     Row {
         dataset: format!("user_agents_utf8 [{n}]"),
         raw_bytes: raw.len(),
@@ -831,7 +831,7 @@ fn row_log_messages(n: usize, iters: usize) -> Row {
         ],
         vec![CoderSpec::new("zstd").with_param("level", 6)],
     )]);
-    let col = LogicalColumn::Utf8(xs);
+    let col = LogicalColumn::utf8(xs).unwrap();
     Row {
         dataset: format!("log_messages_utf8 [{n}]"),
         raw_bytes: raw.len(),
@@ -859,7 +859,7 @@ fn row_uuids(n: usize, iters: usize) -> Row {
         ],
         vec![CoderSpec::new("zstd")],
     )]);
-    let col = LogicalColumn::Utf8(xs);
+    let col = LogicalColumn::utf8(xs).unwrap();
     Row {
         dataset: format!("uuids_utf8 [{n}]"),
         raw_bytes: raw.len(),

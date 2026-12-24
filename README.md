@@ -313,13 +313,13 @@ writer.write_column(
 ).unwrap();
 writer.write_column(
     "name",
-    LogicalColumn::Utf8(vec!["a".into(), "b".into(), "c".into()]),
+    LogicalColumn::utf8(["a", "b", "c"]).unwrap(),
 ).unwrap();
 let bytes = writer.finish().unwrap().into_inner();
 
 let mut reader = ProtiumReader::new(Cursor::new(bytes), &registry).unwrap();
 let name = reader.read_column("name").unwrap();
-assert_eq!(name, LogicalColumn::Utf8(vec!["a".into(), "b".into(), "c".into()]));
+assert_eq!(name, LogicalColumn::utf8(["a", "b", "c"]).unwrap());
 ```
 
 ---
@@ -534,7 +534,7 @@ let registry = CoderRegistry::default();
 let mut writer = ProtiumWriter::new(Cursor::new(Vec::new()), schema, &registry)?;
 
 writer.write_column("ts", LogicalColumn::Primitive(ColumnData::I64(ts_values)))?;
-writer.write_column("name", LogicalColumn::Utf8(names))?;
+writer.write_column("name", LogicalColumn::utf8(names)?)?;
 writer.write_column(
     "weight",
     LogicalColumn::Nullable {
@@ -651,9 +651,10 @@ The corresponding `LogicalColumn` variant for the common cases:
 ```rust
 LogicalColumn::Primitive(ColumnData::I64(vec![...]))
 
-LogicalColumn::Utf8(vec!["a".into(), "b".into()])
+// All texts are in one buffer, as in Arrow. A column holds up to 4 GiB of them.
+LogicalColumn::utf8(["a", "b"]).unwrap()
 
-LogicalColumn::Binary(vec![vec![0xff, 0xfe], vec![0x00]])
+LogicalColumn::binary([vec![0xff, 0xfe], vec![0x00]]).unwrap()
 
 LogicalColumn::List { offsets: vec![0, 2, 5], values: Box::new(LogicalColumn::Primitive(ColumnData::I32(vec![1, 2, 3, 4, 5]))) }
 //  row 0 = [1, 2]    (offsets[0]..offsets[1])
@@ -661,7 +662,7 @@ LogicalColumn::List { offsets: vec![0, 2, 5], values: Box::new(LogicalColumn::Pr
 
 LogicalColumn::Struct { fields: vec![
     ("id".into(),   LogicalColumn::Primitive(ColumnData::I64(vec![1, 2]))),
-    ("name".into(), LogicalColumn::Utf8(vec!["a".into(), "b".into()])),
+    ("name".into(), LogicalColumn::utf8(["a", "b"]).unwrap()),
 ] }
 
 LogicalColumn::Nullable {
@@ -670,7 +671,7 @@ LogicalColumn::Nullable {
 }
 
 LogicalColumn::Dictionary {
-    dictionary: Box::new(LogicalColumn::Utf8(vec!["pending".into(), "done".into()])),
+    dictionary: Box::new(LogicalColumn::utf8(["pending", "done"]).unwrap()),
     indices: vec![0, 1, 0, 0, 1],
 }
 // convenience constructors (return a `Dictionary { inner }`):

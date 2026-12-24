@@ -566,7 +566,7 @@ fn logical_column_row_to_json_value(view: &RowView<'_>, row: usize) -> Option<se
 
     match view.col {
         LogicalColumn::Primitive(cd) => Some(column_data_to_json(cd, row)),
-        LogicalColumn::Utf8(v) => v.get(row).map(|s| Value::String(s.clone())),
+        LogicalColumn::Utf8(v) => v.get(row).map(|s| Value::String(s.to_owned())),
         LogicalColumn::Binary(v) => v.get(row).map(|b| Value::String(hex_encode(b))),
         LogicalColumn::Nullable { .. } => match view.compact(row) {
             Some(idx) => logical_column_row_to_json_value(&view.children[0], idx),
@@ -739,7 +739,7 @@ mod tests {
         );
         cols.insert(
             "label".to_string(),
-            LogicalColumn::Utf8(vec!["x".to_string(), "y".to_string()]),
+            LogicalColumn::utf8(["x", "y"]).unwrap(),
         );
 
         let mut out = Vec::new();

@@ -127,7 +127,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Convert through Arrow and back.
     let lc_via_arrow = {
-        let arrow_arr = to_arrow_array(&lc_protium, &target_spec.logical_type)?;
+        let arrow_arr = to_arrow_array(lc_protium.clone(), &target_spec.logical_type)?;
         from_arrow_array(&arrow_arr, &target_spec.logical_type)?
     };
 
@@ -335,7 +335,7 @@ fn synthesize_protium(
     )?;
     w.write_column(
         "label",
-        LogicalColumn::Utf8((0..100).map(|i| format!("row-{i}")).collect()),
+        LogicalColumn::utf8((0..100).map(|i| format!("row-{i}"))).unwrap(),
     )?;
     w.write_column(
         "score",

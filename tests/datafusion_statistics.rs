@@ -103,13 +103,7 @@ fn write_3col_file(path: &Path) {
     .expect("write score");
     w.write_column(
         "label",
-        LogicalColumn::Utf8(vec![
-            "apple".to_string(),
-            "banana".to_string(),
-            "cherry".to_string(),
-            "date".to_string(),
-            "elderberry".to_string(),
-        ]),
+        LogicalColumn::utf8(["apple", "banana", "cherry", "date", "elderberry"]).unwrap(),
     )
     .expect("write label");
     w.finish().expect("finish");

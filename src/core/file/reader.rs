@@ -893,7 +893,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
             let name = spec.name.clone();
             let lt = spec.logical_type.clone();
             let col = self.read_column_piece(i, stripe_idx)?;
-            let arr = to_arrow_array(&col, &lt).map_err(|e| ProtiumError::Schema {
+            let arr = to_arrow_array(col, &lt).map_err(|e| ProtiumError::Schema {
                 column: name.clone(),
                 reason: format!("Arrow conversion failed: {e}"),
             })?;

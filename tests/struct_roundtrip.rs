@@ -197,7 +197,10 @@ fn struct_mixed_primitive_utf8_roundtrip() {
                 "id".to_string(),
                 LogicalColumn::Primitive(ColumnData::I64(ids.clone())),
             ),
-            ("name".to_string(), LogicalColumn::Utf8(names.clone())),
+            (
+                "name".to_string(),
+                LogicalColumn::utf8(names.clone()).unwrap(),
+            ),
         ],
     };
 
@@ -209,7 +212,7 @@ fn struct_mixed_primitive_utf8_roundtrip() {
     assert_eq!(fields[0].0, "id");
     assert_eq!(fields[0].1, LogicalColumn::Primitive(ColumnData::I64(ids)));
     assert_eq!(fields[1].0, "name");
-    assert_eq!(fields[1].1, LogicalColumn::Utf8(names));
+    assert_eq!(fields[1].1, LogicalColumn::utf8(names).unwrap());
 }
 
 // ---------------------------------------------------------------------------
@@ -389,7 +392,7 @@ fn struct_multi_stripe_roundtrip() {
                 "id".to_string(),
                 LogicalColumn::Primitive(ColumnData::I32(ids)),
             ),
-            ("label".to_string(), LogicalColumn::Utf8(labels)),
+            ("label".to_string(), LogicalColumn::utf8(labels).unwrap()),
         ],
     };
 
@@ -430,7 +433,7 @@ fn struct_multi_stripe_roundtrip() {
         fields[0].1,
         LogicalColumn::Primitive(ColumnData::I32(expected_ids))
     );
-    assert_eq!(fields[1].1, LogicalColumn::Utf8(expected_labels));
+    assert_eq!(fields[1].1, LogicalColumn::utf8(expected_labels).unwrap());
 }
 
 // ---------------------------------------------------------------------------

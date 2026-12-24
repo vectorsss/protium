@@ -81,7 +81,7 @@ fn union_2_variant_roundtrip() {
     // int variant: rows 0,2,4 → values [10, 30, 50]
     let int_col = LogicalColumn::Primitive(ColumnData::I32(vec![10, 30, 50]));
     // text variant: rows 1,3,5 → ["a", "b", "c"]
-    let text_col = LogicalColumn::Utf8(vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+    let text_col = LogicalColumn::utf8(["a", "b", "c"]).unwrap();
 
     let data = LogicalColumn::Union {
         tags: tags.clone(),
@@ -143,11 +143,7 @@ fn union_3_variant_fully_populated() {
     // rows: i, s, b, i, s, b, i, s, b
     let tags = vec![0u8, 1, 2, 0, 1, 2, 0, 1, 2];
     let i_col = LogicalColumn::Primitive(ColumnData::I32(vec![1, 4, 7]));
-    let s_col = LogicalColumn::Utf8(vec![
-        "two".to_string(),
-        "five".to_string(),
-        "eight".to_string(),
-    ]);
+    let s_col = LogicalColumn::utf8(["two", "five", "eight"]).unwrap();
     let b_col = LogicalColumn::Primitive(ColumnData::U8(vec![3, 6, 9]));
 
     let data = LogicalColumn::Union {
@@ -212,7 +208,10 @@ fn union_skewed_to_one_variant() {
                 "num".to_string(),
                 LogicalColumn::Primitive(ColumnData::I64(nums.clone())),
             ),
-            ("label".to_string(), LogicalColumn::Utf8(labels.clone())),
+            (
+                "label".to_string(),
+                LogicalColumn::utf8(labels.clone()).unwrap(),
+            ),
         ],
     };
 
@@ -226,7 +225,7 @@ fn union_skewed_to_one_variant() {
     };
     assert_eq!(rt, tags);
     assert_eq!(rv[0].1, LogicalColumn::Primitive(ColumnData::I64(nums)));
-    assert_eq!(rv[1].1, LogicalColumn::Utf8(labels));
+    assert_eq!(rv[1].1, LogicalColumn::utf8(labels).unwrap());
 }
 
 // ---------------------------------------------------------------------------
@@ -477,10 +476,7 @@ fn union_multi_stripe_concat() {
                 "i".to_string(),
                 LogicalColumn::Primitive(ColumnData::I32(vec![10])),
             ),
-            (
-                "s".to_string(),
-                LogicalColumn::Utf8(vec!["hello".to_string()]),
-            ),
+            ("s".to_string(), LogicalColumn::utf8(["hello"]).unwrap()),
         ],
     };
     // Stripe 2: 2 rows: s("world"), i(20)
@@ -491,10 +487,7 @@ fn union_multi_stripe_concat() {
                 "i".to_string(),
                 LogicalColumn::Primitive(ColumnData::I32(vec![20])),
             ),
-            (
-                "s".to_string(),
-                LogicalColumn::Utf8(vec!["world".to_string()]),
-            ),
+            ("s".to_string(), LogicalColumn::utf8(["world"]).unwrap()),
         ],
     };
 
@@ -523,10 +516,7 @@ fn union_multi_stripe_concat() {
         rv[0].1,
         LogicalColumn::Primitive(ColumnData::I32(vec![10, 20]))
     );
-    assert_eq!(
-        rv[1].1,
-        LogicalColumn::Utf8(vec!["hello".to_string(), "world".to_string()])
-    );
+    assert_eq!(rv[1].1, LogicalColumn::utf8(["hello", "world"]).unwrap());
 }
 
 // ---------------------------------------------------------------------------

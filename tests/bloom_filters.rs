@@ -153,8 +153,8 @@ fn long_values_do_not_fill_the_footer() {
     )]);
     let registry = CoderRegistry::default();
     let mut w = ProtiumWriter::new(Cursor::new(Vec::new()), schema, &registry).unwrap();
-    let values = (0..100).map(|i| format!("{i}").repeat(2000)).collect();
-    w.write_column("payload", LogicalColumn::Utf8(values))
+    let values = (0..100).map(|i| format!("{i}").repeat(2000));
+    w.write_column("payload", LogicalColumn::utf8(values).unwrap())
         .unwrap();
     let bytes = w.finish().unwrap().into_inner();
     let filters = open(&bytes).stripe_column_filter(0, "payload").unwrap();

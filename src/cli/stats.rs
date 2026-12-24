@@ -561,12 +561,12 @@ fn stats_from_logical_column(col: &LogicalColumn) -> (StatValue, StatValue, u64)
             let min = strings
                 .iter()
                 .min()
-                .map(|s| StatValue::Str(s.clone()))
+                .map(|s| StatValue::Str(s.to_owned()))
                 .unwrap_or(StatValue::NotAvailable);
             let max = strings
                 .iter()
                 .max()
-                .map(|s| StatValue::Str(s.clone()))
+                .map(|s| StatValue::Str(s.to_owned()))
                 .unwrap_or(StatValue::NotAvailable);
             (min, max, strings.len() as u64)
         }

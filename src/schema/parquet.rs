@@ -534,7 +534,7 @@ mod writer_tests {
         );
         cols.insert(
             "label".into(),
-            LogicalColumn::Utf8(vec!["a".into(), "b".into(), "c".into()]),
+            LogicalColumn::utf8(["a", "b", "c"]).unwrap(),
         );
 
         // Write to a named temp file so we can re-open it for reading.
@@ -602,22 +602,21 @@ mod writer_tests {
             "name".into(),
             LogicalColumn::Nullable {
                 present: vec![true, false, true, false, true],
-                value: Box::new(LogicalColumn::Utf8(vec![
-                    "alpha".into(),
-                    "gamma".into(),
-                    "epsilon".into(),
-                ])),
+                value: Box::new(LogicalColumn::utf8(["alpha", "gamma", "epsilon"]).unwrap()),
             },
         );
         cols.insert(
             "blob".into(),
             LogicalColumn::Nullable {
                 present: vec![true, false, true, false, true],
-                value: Box::new(LogicalColumn::Binary(vec![
-                    vec![0xde, 0xad],
-                    vec![0xbe, 0xef],
-                    vec![0xfe, 0xed],
-                ])),
+                value: Box::new(
+                    LogicalColumn::binary(vec![
+                        vec![0xde, 0xad],
+                        vec![0xbe, 0xef],
+                        vec![0xfe, 0xed],
+                    ])
+                    .unwrap(),
+                ),
             },
         );
 

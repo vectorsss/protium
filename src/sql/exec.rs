@@ -348,7 +348,7 @@ fn read_stripe_batch(
     for (&col_idx, field) in col_indices.iter().zip(projected_schema.fields()) {
         let spec = &metadata.schema().columns[col_idx];
         let col = reader.read_column_at_stripe(&spec.name, stripe_idx)?;
-        let arr = to_arrow_array_as(&col, &spec.logical_type, field.data_type()).map_err(|e| {
+        let arr = to_arrow_array_as(col, &spec.logical_type, field.data_type()).map_err(|e| {
             ProtiumError::Schema {
                 column: spec.name.clone(),
                 reason: format!("Arrow conversion: {e}"),

@@ -1410,11 +1410,14 @@ mod tests {
         let nullable = |inner| T::Nullable {
             inner: Box::new(inner),
         };
-        let utf8 = || C::Utf8(vec!["a".into(), String::new(), "é".into(), "x".repeat(300)]);
+        let utf8 = || C::utf8(["a", "", "é", &"x".repeat(300)]).unwrap();
         let mut cases = vec![
             (T::Bool, C::Bool(vec![true, false])),
             (T::Utf8, utf8()),
-            (T::Binary, C::Binary(vec![vec![0, 255], vec![7; 300]])),
+            (
+                T::Binary,
+                C::binary(vec![vec![0, 255], vec![7; 300]]).unwrap(),
+            ),
             (T::Uuid, C::Uuid(vec![1, u128::MAX, 5])),
             (
                 T::Date {

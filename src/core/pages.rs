@@ -14,6 +14,7 @@ use super::error::{ProtiumError, Result};
 use super::pipeline::Pipeline;
 use super::rows::can_group;
 use super::schema::{LogicalColumn, LogicalType};
+use super::slices::{Slice, SliceColumn};
 
 /// Rows per page, unless a writer is told otherwise.
 pub(crate) const PAGE_ROWS: usize = 16 * 1024;
@@ -146,6 +147,10 @@ fn count_changes(column: &LogicalColumn) -> usize {
         let differ = |ends: &&[u32]| ends[1].wrapping_sub(ends[0]) != ends[2].wrapping_sub(ends[1]);
         offsets.windows(3).filter(differ).count()
     };
+    fn slices<T: Slice + ?Sized>(values: &SliceColumn<T>) -> usize {
+        let pairs = values.iter().zip(values.iter().skip(1));
+        pairs.filter(|(a, b)| a != b).count()
+    }
     match column {
         LC::Primitive(values) => match values {
             ColumnData::I8(v) => changes(v),
@@ -160,8 +165,8 @@ fn count_changes(column: &LogicalColumn) -> usize {
             ColumnData::F32(v) => bits(v, f32::to_bits),
             ColumnData::F64(v) => bits(v, f64::to_bits),
         },
-        LC::Utf8(v) => changes(v),
-        LC::Binary(v) => changes(v),
+        LC::Utf8(v) => slices(v),
+        LC::Binary(v) => slices(v),
         LC::Bool(v) => changes(v),
         LC::Decimal128 { values } => changes(values),
         LC::Decimal256 { values } => changes(values),
