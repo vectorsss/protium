@@ -75,13 +75,13 @@ fn schema_transaction_event() -> Schema {
                 vec![delta_leb_zstd(), zstd_only()],
             ),
             FieldSpec::utf8("currency", delta_leb_zstd(), zstd_only()),
-            // Nullable(Utf8): [present, item.offsets, item.data]
+            // Nullable(Utf8): [present, item.lengths, item.data]
             FieldSpec::nullable(
                 "parent_id",
                 LogicalType::Utf8,
                 vec![leb_zstd(), delta_leb_zstd(), zstd_only()],
             ),
-            // List(Utf8): [offsets, item.offsets, item.data]
+            // List(Utf8): [lengths, item.lengths, item.data]
             FieldSpec::list(
                 "metadata",
                 LogicalType::Utf8,
@@ -104,7 +104,7 @@ fn schema_sensor_reading() -> Schema {
         "sensors",
         vec![
             FieldSpec::utf8("device_id", delta_leb_zstd(), zstd_only()),
-            // List<Struct>: 1 encoding (outer offsets); struct fields use FieldSpec
+            // List<Struct>: 1 encoding (outer lengths); struct fields use FieldSpec
             FieldSpec::list("readings", inner, vec![delta_leb_zstd()]),
         ],
     )])
@@ -210,17 +210,17 @@ fn schema_wide_flat_50col() -> Schema {
 ///
 /// expected_encodings_len:
 ///   Nullable<F64>:                   2  [present, values]
-///   List<Nullable<F64>>:         1+2=3  [offsets, present, values]
+///   List<Nullable<F64>>:         1+2=3  [lengths, present, values]
 ///   Map<Utf8, List<Nullable<F64>>: 1+2+3=6  [map_off, key.off, key.data, lst.off, pres, f64]
 ///   Struct { metric: Map<...> }:     0  (struct; FieldSpec "metric" holds 6)
-///   List<inner_struct>:          1+0=1  [outer offsets only]
+///   List<inner_struct>:          1+0=1  [outer lengths only]
 ///   Struct "deep":                   0  (struct; FieldSpec "rows" holds 1)
 fn schema_deep_nesting() -> Schema {
     // Map<Utf8, List<Nullable<F64>>>:
-    // encodings[0] = map offsets
-    // encodings[1] = key.offsets   (Utf8 leaf 1)
+    // encodings[0] = map lengths
+    // encodings[1] = key.lengths   (Utf8 leaf 1)
     // encodings[2] = key.data      (Utf8 leaf 2)
-    // encodings[3] = list offsets  (List leaf 1)
+    // encodings[3] = list lengths  (List leaf 1)
     // encodings[4] = present       (Nullable leaf 1)
     // encodings[5] = f64 values    (F64 leaf 1)
     let map_type = LogicalType::Map {
@@ -239,10 +239,10 @@ fn schema_deep_nesting() -> Schema {
             "metric",
             map_type,
             vec![
-                delta_leb_zstd(), // map offsets
-                delta_leb_zstd(), // key.offsets
+                delta_leb_zstd(), // map lengths
+                delta_leb_zstd(), // key.lengths
                 zstd_only(),      // key.data
-                delta_leb_zstd(), // list offsets
+                delta_leb_zstd(), // list lengths
                 leb_zstd(),       // present
                 gorilla_zstd(),   // f64 values
             ],
@@ -252,7 +252,7 @@ fn schema_deep_nesting() -> Schema {
     Schema::new(vec![ColumnSpec::struct_col(
         "deep",
         vec![
-            // List<Struct>: 1 encoding (outer offsets); struct FieldSpec holds the rest
+            // List<Struct>: 1 encoding (outer lengths); struct FieldSpec holds the rest
             FieldSpec::list("rows", inner_struct, vec![delta_leb_zstd()]),
         ],
     )])

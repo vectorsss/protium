@@ -254,13 +254,13 @@ fn nullable_list_roundtrip() {
         inner_list,
         vec![
             present_coders(), // present bitmap (U8→Bytes)
-            delta_leb_zstd(), // list offsets
+            delta_leb_zstd(), // list lengths
             delta_leb_zstd(), // values
         ],
     );
 
     let present = vec![false, true, true, true];
-    // 3 non-null rows: [1,2], [], [3] → offsets [0,2,2,3], flat [1,2,3]
+    // 3 non-null rows: [1,2], [], [3] → lengths [0,2,2,3], flat [1,2,3]
     let inner_data = LogicalColumn::List {
         offsets: vec![0, 2, 2, 3],
         values: Box::new(LogicalColumn::Primitive(ColumnData::I32(vec![1, 2, 3]))),
@@ -313,7 +313,7 @@ fn list_of_nullable_roundtrip() {
         "items",
         inner_nullable,
         vec![
-            delta_leb_zstd(), // outer offsets
+            delta_leb_zstd(), // outer lengths
             present_coders(), // inner present (U8→Bytes)
             delta_leb_zstd(), // inner values (compacted)
         ],
@@ -466,10 +466,10 @@ fn nullable_struct_physical_fields() {
         }),
     };
     let pf = lt.physical_fields();
-    assert_eq!(pf.len(), 4); // present + a.values + b.offsets + b.data
+    assert_eq!(pf.len(), 4); // present + a.values + b.lengths + b.data
     assert_eq!(pf[0].role, "present");
     assert_eq!(pf[1].role, "item.a.values");
-    assert_eq!(pf[2].role, "item.b.offsets");
+    assert_eq!(pf[2].role, "item.b.lengths");
     assert_eq!(pf[3].role, "item.b.data");
 }
 
@@ -581,7 +581,7 @@ fn build_nested_list(n: usize) -> LogicalType {
 }
 
 fn encodings_for_nested_list(n: usize) -> Vec<Vec<CoderSpec>> {
-    // n offsets columns + 1 values column
+    // n lengths columns + 1 values column
     (0..=n).map(|_| vec![CoderSpec::new("zstd")]).collect()
 }
 
@@ -691,7 +691,7 @@ fn build_nested_map(n: usize) -> LogicalType {
 
 /// Flat encodings for an n-deep Map<Utf8, ...> nesting.
 fn encodings_for_nested_map(n: usize) -> Vec<Vec<CoderSpec>> {
-    // Each Map contributes: 1 (offsets) + 2 (Utf8 key) = 3 encodings
+    // Each Map contributes: 1 (lengths) + 2 (Utf8 key) = 3 encodings
     // plus 1 for the leaf I32 values
     (0..n * 3 + 1)
         .map(|_| vec![CoderSpec::new("zstd")])

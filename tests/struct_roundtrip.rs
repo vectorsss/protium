@@ -327,7 +327,7 @@ fn physical_fields_dotted_paths_flat_struct() {
     assert_eq!(pf.len(), 3);
     assert_eq!(pf[0].role, "id.values");
     assert_eq!(pf[0].data_type, DataType::I32);
-    assert_eq!(pf[1].role, "name.offsets");
+    assert_eq!(pf[1].role, "name.lengths");
     assert_eq!(pf[1].data_type, DataType::U32);
     assert_eq!(pf[2].role, "name.data");
     assert_eq!(pf[2].data_type, DataType::Bytes);
@@ -352,7 +352,7 @@ fn physical_fields_dotted_paths_nested_struct() {
     assert_eq!(pf.len(), 4, "expected 4 leaves, got {}", pf.len());
     assert_eq!(pf[0].role, "a.values");
     assert_eq!(pf[1].role, "inner.b.values");
-    assert_eq!(pf[2].role, "inner.c.offsets");
+    assert_eq!(pf[2].role, "inner.c.lengths");
     assert_eq!(pf[3].role, "inner.c.data");
 }
 

@@ -17,14 +17,14 @@
 //! | `Uuid` | `uuid` |
 //! | `Bytes` — strings | `datetime_text` |
 //! | `Bytes` — binary blobs | `zstd` |
-//! | `U32` offsets (list, map, utf8, binary) | `delta → leb128 → zstd` |
+//! | `U32` — lengths (list, map, utf8, binary), dictionary indices | `pcodec` |
 //!
-//! Integer data columns default to `pcodec`, which adapts per chunk internally
-//! (no monotonic/time-series assumption); monotonic `offsets` keep `delta`. Floats
+//! Integers default to `pcodec`, which adapts per chunk internally
+//! (no monotonic/time-series assumption). Floats
 //! default to `decimal_float`, which is `pcodec` with a better layout for decimals.
 //! Strings default to `datetime_text`, which is `zstd` unless all of them are datetimes.
 //!
-//! Composite types prepend one header encoding (offsets/present/tag) then
+//! Composite types prepend one header encoding (lengths/present/tag) then
 //! extend with the inner type's encodings.  [`crate::LogicalType::Struct`] always
 //! has empty top-level encodings; leaf encodings live in child
 //! [`crate::FieldSpec`] children.
@@ -41,15 +41,15 @@ use crate::{CoderSpec, DataType, DateUnit, LogicalType};
 pub fn default_encodings(lt: &LogicalType) -> Vec<Vec<CoderSpec>> {
     match lt {
         LogicalType::Primitive { data_type } => vec![prim_coders(*data_type)],
-        LogicalType::Utf8 => vec![offset_coders(), text_coders()],
-        LogicalType::Binary => vec![offset_coders(), data_coders()],
+        LogicalType::Utf8 => vec![prim_coders(DataType::U32), text_coders()],
+        LogicalType::Binary => vec![prim_coders(DataType::U32), data_coders()],
         LogicalType::List { inner } => {
-            let mut enc = vec![offset_coders()]; // offsets: U32
+            let mut enc = vec![prim_coders(DataType::U32)]; // lengths
             enc.extend(default_encodings(inner));
             enc
         }
         LogicalType::Map { key, value } => {
-            let mut enc = vec![offset_coders()]; // offsets: U32
+            let mut enc = vec![prim_coders(DataType::U32)]; // lengths
             enc.extend(default_encodings(key));
             enc.extend(default_encodings(value));
             enc
@@ -95,7 +95,7 @@ pub fn default_encodings(lt: &LogicalType) -> Vec<Vec<CoderSpec>> {
         // Dictionary{inner}: inner type encodings + one U32 indices pipeline.
         LogicalType::Dictionary { inner } => {
             let mut enc = default_encodings(inner);
-            enc.push(offset_coders()); // indices: U32
+            enc.push(prim_coders(DataType::U32)); // indices
             enc
         }
     }
@@ -114,9 +114,6 @@ pub fn default_encodings(lt: &LogicalType) -> Vec<Vec<CoderSpec>> {
 /// Floats default to `decimal_float`, which falls back to pcodec at the cost of one
 /// byte when the values are not decimals.
 /// The optimizer can still pick a different per-column pipeline when measured.
-///
-/// Note: this is for *data* leaves only — monotonic `offsets` keep `delta`
-/// (see [`offset_coders`]).
 pub(crate) fn prim_coders(dt: DataType) -> Vec<CoderSpec> {
     match dt {
         // Keep the light pipeline for small integers.
@@ -138,15 +135,6 @@ pub(crate) fn present_coders() -> Vec<CoderSpec> {
 /// produces a large unsigned wrap).
 pub(crate) fn u8_coders() -> Vec<CoderSpec> {
     vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")]
-}
-
-/// Pipeline for `U32` monotonically non-decreasing offset columns.
-pub(crate) fn offset_coders() -> Vec<CoderSpec> {
-    vec![
-        CoderSpec::new("delta"),
-        CoderSpec::new("leb128"),
-        CoderSpec::new("zstd"),
-    ]
 }
 
 /// Pipeline for the bytes of strings: zstd, except for datetimes of one format.

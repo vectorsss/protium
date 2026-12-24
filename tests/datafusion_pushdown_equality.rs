@@ -205,10 +205,10 @@ fn filter_t1_distinct_set_roundtrip() {
 
     let file2 = std::fs::File::open(tmp.path()).expect("open");
     let mut r = ProtiumReader::new(file2, &registry).expect("reader");
-    // Physical leaves for Utf8: [offsets, data]
+    // Physical leaves for Utf8: [lengths, data]
     let filters = r.stripe_column_filter(0, "col").expect("filter present");
     assert_eq!(filters.len(), 2, "two physical leaves");
-    // offsets leaf: no filter
+    // lengths leaf: no filter
     assert!(filters[0].is_none(), "offsets leaf has no filter");
     // data leaf: DistinctSet with 3 entries
     let data_filter = filters[1].as_ref().expect("data leaf has filter");

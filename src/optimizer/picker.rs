@@ -78,7 +78,7 @@ pub fn pick_from_candidates(
     }
 }
 
-/// Pick the best encoding for a **structural** leaf (offsets, present, tag, indices).
+/// Pick the best encoding for a **structural** leaf (lengths, present, tag, indices).
 pub fn pick_best_structural(
     role: &str,
     data: ColumnData,
@@ -112,8 +112,7 @@ pub fn pick_best_data(
 
 /// Pick the best encoding for a leaf given its role name.
 ///
-/// Structural roles (`offsets`, `present`, `tag`, `indices`, `data`, `dict_data`,
-/// `dict_offsets`, etc.) use role-driven heuristics; all other roles fall through
+/// Structural roles (`lengths`, `present`, `tag`, `indices`, `data`, `dict_data`) use role-driven heuristics; all other roles fall through
 /// to data-driven candidates.
 pub fn pick_best_leaf(
     role: &str,
@@ -124,16 +123,7 @@ pub fn pick_best_leaf(
 ) -> Result<Vec<CoderSpec>> {
     let is_structural = matches!(
         role,
-        "offsets"
-            | "outer_offsets"
-            | "inner_offsets"
-            | "dict_offsets"
-            | "present"
-            | "tag"
-            | "indices"
-            | "data"
-            | "dict_data"
-            | "uuid"
+        "lengths" | "present" | "tag" | "indices" | "data" | "dict_data" | "uuid"
     );
     if is_structural {
         pick_best_structural(role, data, terminal, registry, context)

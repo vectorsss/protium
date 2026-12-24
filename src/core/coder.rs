@@ -128,7 +128,7 @@ pub enum ColumnData {
     U8(Vec<u8>),
     /// Unsigned 16-bit integer column.
     U16(Vec<u16>),
-    /// Unsigned 32-bit integer column (also used for offsets and indices).
+    /// Unsigned 32-bit integer column (also used for lengths and indices).
     U32(Vec<u32>),
     /// Unsigned 64-bit integer column.
     U64(Vec<u64>),

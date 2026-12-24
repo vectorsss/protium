@@ -680,7 +680,7 @@ pub(super) fn compute_filters_for_logical_column(
         }
         // --- Utf8 ---
         (LogicalColumn::Utf8(strings), LogicalType::Utf8) => {
-            // offsets leaf: no filter
+            // lengths leaf: no filter
             let filter = build_filter(
                 strings.iter().map(String::as_str),
                 str::len,
@@ -691,7 +691,7 @@ pub(super) fn compute_filters_for_logical_column(
         }
         // --- Binary ---
         (LogicalColumn::Binary(blobs), LogicalType::Binary) => {
-            // offsets leaf: no filter; data leaf: Binary
+            // lengths leaf: no filter; data leaf: Binary
             let filter = build_filter(
                 blobs.iter().map(|b| truncate_bytes(b)),
                 |b| b.len(),
@@ -725,15 +725,15 @@ pub(super) fn compute_filters_for_logical_column(
             }
             result
         }
-        // --- List: offsets + inner ---
+        // --- List: lengths + inner ---
         (LogicalColumn::List { values, .. }, LogicalType::List { inner }) => {
-            let mut result = vec![None]; // offsets
+            let mut result = vec![None]; // lengths
             result.extend(compute_filters_for_logical_column(values, inner, bloom));
             result
         }
-        // --- Map: offsets + keys + values ---
+        // --- Map: lengths + keys + values ---
         (LogicalColumn::Map { keys, values, .. }, LogicalType::Map { key, value }) => {
-            let mut result = vec![None]; // offsets
+            let mut result = vec![None]; // lengths
             result.extend(compute_filters_for_logical_column(keys, key, bloom));
             result.extend(compute_filters_for_logical_column(values, value, bloom));
             result
@@ -829,7 +829,7 @@ fn leaf_stats(min: Option<MinMaxValue>, max: Option<MinMaxValue>) -> PhysicalCol
     }
 }
 
-/// The statistics of a leaf that holds structure, such as offsets, and not values.
+/// The statistics of a leaf that holds structure, such as lengths, and not values.
 fn structure_leaf() -> PhysicalColumnStats {
     leaf_stats(None, None)
 }
@@ -884,7 +884,7 @@ fn number_leaf(data: &ColumnData) -> PhysicalColumnStats {
 ///
 /// Returns one entry per physical field in the same order as
 /// `logical_type.physical_fields()`. For non-leaf-bearing roles (e.g. the
-/// `present` bitmap of a Nullable, offsets of a List) the entry has no bounds.
+/// `present` bitmap of a Nullable, lengths of a List) the entry has no bounds.
 pub(super) fn compute_stats_for_logical_column(
     data: &LogicalColumn,
     lt: &LogicalType,
@@ -895,7 +895,7 @@ pub(super) fn compute_stats_for_logical_column(
         (LC::Primitive(d), _) => {
             vec![number_leaf(d)]
         }
-        // [offsets, data]
+        // [lengths, data]
         (LC::Utf8(strings), LT::Utf8) => {
             let data = bounded_leaf(strings, |s| MinMaxValue::Utf8(truncate_str(s)));
             vec![structure_leaf(), data]

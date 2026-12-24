@@ -78,10 +78,10 @@ fn map_utf8_to_primitive_roundtrip() {
         LogicalType::Primitive {
             data_type: DataType::I32,
         },
-        // encodings: [offsets, key.offsets, key.data, value.values]
+        // encodings: [lengths, key.lengths, key.data, value.values]
         vec![
-            delta_leb_zstd(), // offsets
-            delta_leb_zstd(), // key string offsets
+            delta_leb_zstd(), // lengths
+            delta_leb_zstd(), // key string lengths
             zstd_only(),      // key string data
             delta_leb_zstd(), // value primitives
         ],
@@ -123,7 +123,7 @@ fn map_primitive_to_primitive_roundtrip() {
             data_type: DataType::I64,
         },
         vec![
-            delta_leb_zstd(), // offsets
+            delta_leb_zstd(), // lengths
             delta_leb_zstd(), // key.values
             delta_leb_zstd(), // value.values
         ],
@@ -165,14 +165,14 @@ fn map_utf8_to_struct_roundtrip() {
     };
 
     // Map<Utf8, Struct>:
-    // expected_encodings_len = 1 (offsets) + 2 (Utf8 key: inner_offsets+data) + 0 (Struct value: FieldSpec) = 3
+    // expected_encodings_len = 1 (lengths) + 2 (Utf8 key: inner_lengths+data) + 0 (Struct value: FieldSpec) = 3
     let spec = ColumnSpec::map(
         "events",
         LogicalType::Utf8,
         inner_struct,
         vec![
-            delta_leb_zstd(), // offsets
-            delta_leb_zstd(), // key string offsets
+            delta_leb_zstd(), // lengths
+            delta_leb_zstd(), // key string lengths
             zstd_only(),      // key string data
                               // no value entries — struct value encodings live in FieldSpec
         ],
@@ -352,9 +352,9 @@ fn map_physical_fields_utf8_to_primitive() {
     };
     let pf = lt.physical_fields();
     assert_eq!(pf.len(), 4);
-    assert_eq!(pf[0].role, "offsets");
+    assert_eq!(pf[0].role, "lengths");
     assert_eq!(pf[0].data_type, DataType::U32);
-    assert_eq!(pf[1].role, "key.offsets");
+    assert_eq!(pf[1].role, "key.lengths");
     assert_eq!(pf[1].data_type, DataType::U32);
     assert_eq!(pf[2].role, "key.data");
     assert_eq!(pf[2].data_type, DataType::Bytes);
@@ -374,9 +374,9 @@ fn map_physical_fields_primitive_to_struct() {
         }),
     };
     let pf = lt.physical_fields();
-    // offsets + key.values + value.x.values
+    // lengths + key.values + value.x.values
     assert_eq!(pf.len(), 3);
-    assert_eq!(pf[0].role, "offsets");
+    assert_eq!(pf[0].role, "lengths");
     assert_eq!(pf[1].role, "key.values");
     assert_eq!(pf[2].role, "value.x.values");
 }
@@ -629,7 +629,7 @@ fn list_of_struct_validate_rejects_inner_field_encoding_mismatch() {
     let inner_struct = LogicalType::Struct {
         fields: vec![bad_field],
     };
-    // List<Struct>: expected_encodings_len = 1 (only offsets)
+    // List<Struct>: expected_encodings_len = 1 (only lengths)
     let spec = ColumnSpec::list("bad", inner_struct, vec![delta_leb_zstd()]);
     let err = Schema::new(vec![spec])
         .validate()
@@ -694,7 +694,7 @@ fn list_of_list_of_struct_validates_deeply() {
     let spec = ColumnSpec::list(
         "bad",
         inner_list,
-        vec![delta_leb_zstd(), delta_leb_zstd()], // 2 offsets (correct count)
+        vec![delta_leb_zstd(), delta_leb_zstd()], // 2 lengths (correct count)
     );
     let err = Schema::new(vec![spec])
         .validate()

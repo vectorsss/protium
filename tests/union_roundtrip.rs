@@ -71,7 +71,7 @@ fn union_2_variant_roundtrip() {
         vec![
             tag_coders(),     // tag (U8)
             delta_leb_zstd(), // int: values
-            delta_leb_zstd(), // text: offsets
+            delta_leb_zstd(), // text: lengths
             zstd_only(),      // text: data
         ],
     );
@@ -134,7 +134,7 @@ fn union_3_variant_fully_populated() {
         vec![
             tag_coders(),     // tag
             delta_leb_zstd(), // i.values
-            delta_leb_zstd(), // s.offsets
+            delta_leb_zstd(), // s.lengths
             zstd_only(),      // s.data
             delta_leb_zstd(), // b.values
         ],
@@ -194,7 +194,7 @@ fn union_skewed_to_one_variant() {
         vec![
             tag_coders(),     // tag
             delta_leb_zstd(), // num.values
-            delta_leb_zstd(), // label.offsets
+            delta_leb_zstd(), // label.lengths
             zstd_only(),      // label.data
         ],
     );
@@ -338,12 +338,12 @@ fn union_physical_fields() {
         ],
     };
     let pf = lt.physical_fields();
-    assert_eq!(pf.len(), 4); // tag + num.values + text.offsets + text.data
+    assert_eq!(pf.len(), 4); // tag + num.values + text.lengths + text.data
     assert_eq!(pf[0].role, "tag");
     assert_eq!(pf[0].data_type, DataType::U8);
     assert_eq!(pf[1].role, "v_num.values");
     assert_eq!(pf[1].data_type, DataType::I32);
-    assert_eq!(pf[2].role, "v_text.offsets");
+    assert_eq!(pf[2].role, "v_text.lengths");
     assert_eq!(pf[2].data_type, DataType::U32);
     assert_eq!(pf[3].role, "v_text.data");
     assert_eq!(pf[3].data_type, DataType::Bytes);
@@ -597,7 +597,7 @@ fn union_rejects_empty_variant_name() {
 
 #[test]
 fn union_wrong_encoding_count_fails() {
-    // Union<I32, Utf8> needs 4 (tag+values+offsets+data); providing 3 fails
+    // Union<I32, Utf8> needs 4 (tag+values+lengths+data); providing 3 fails
     let spec = ColumnSpec::union(
         "u",
         vec![

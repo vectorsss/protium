@@ -116,7 +116,7 @@ fn optimize_utf8() {
         .optimize(vec![("s".into(), lt, lc)])
         .expect("optimize");
     let spec = &schema.columns[0];
-    // Utf8 = 2 encodings (offsets + data)
+    // Utf8 = 2 encodings (lengths + data)
     assert_eq!(spec.encodings.len(), 2);
     let result = roundtrip_spec(spec, LogicalColumn::Utf8(strings.clone()));
     assert_eq!(result, LogicalColumn::Utf8(strings));
@@ -201,7 +201,7 @@ fn optimize_flat_nullable_utf8() {
         .optimize(vec![("ns".into(), lt, lc)])
         .expect("optimize");
     let spec = &schema.columns[0];
-    assert_eq!(spec.encodings.len(), 3); // present + offsets + data
+    assert_eq!(spec.encodings.len(), 3); // present + lengths + data
     let lc2 = LogicalColumn::Nullable {
         present: present.clone(),
         value: Box::new(LogicalColumn::Utf8(strings.clone())),
@@ -363,7 +363,7 @@ fn optimize_list_primitive_i32() {
         .optimize(vec![("li".into(), lt, lc)])
         .expect("optimize");
     let spec = &schema.columns[0];
-    // List<Primitive(I32)>: 2 encodings (offsets + values)
+    // List<Primitive(I32)>: 2 encodings (lengths + values)
     assert_eq!(spec.encodings.len(), 2);
 
     // round-trip
@@ -407,7 +407,7 @@ fn optimize_list_utf8() {
         .optimize(vec![("ls".into(), lt, lc)])
         .expect("optimize");
     let spec = &schema.columns[0];
-    // List<Utf8>: 3 encodings (list_offsets + str_offsets + str_data)
+    // List<Utf8>: 3 encodings (list_lengths + str_lengths + str_data)
     assert_eq!(spec.encodings.len(), 3);
 }
 
@@ -465,7 +465,7 @@ fn optimize_map_utf8_to_primitive() {
         .optimize(vec![("m".into(), lt, lc)])
         .expect("optimize");
     let spec = &schema.columns[0];
-    // Map<Utf8, I32>: offsets + 2(Utf8 key) + 1(I32 value) = 4
+    // Map<Utf8, I32>: lengths + 2(Utf8 key) + 1(I32 value) = 4
     assert_eq!(spec.encodings.len(), 4);
 }
 
@@ -540,7 +540,7 @@ fn optimize_recursive_nullable_utf8() {
         .optimize(vec![("ns".into(), lt, lc)])
         .expect("optimize");
     let spec = &schema.columns[0];
-    // Nullable<Utf8>: 3 encodings (present + str_offsets + str_data)
+    // Nullable<Utf8>: 3 encodings (present + str_lengths + str_data)
     assert_eq!(spec.encodings.len(), 3);
 }
 
@@ -631,7 +631,7 @@ fn optimize_nullable_struct() {
         if let LogicalType::Struct { fields } = inner.as_ref() {
             assert_eq!(fields.len(), 2);
             assert_eq!(fields[0].encodings.len(), 1); // Primitive: 1
-            assert_eq!(fields[1].encodings.len(), 2); // Utf8: 2 (offsets + data)
+            assert_eq!(fields[1].encodings.len(), 2); // Utf8: 2 (lengths + data)
         } else {
             panic!("expected inner Struct");
         }
@@ -673,7 +673,7 @@ fn optimize_union_two_variants() {
         .optimize(vec![("u".into(), lt, lc)])
         .expect("optimize");
     let spec = &schema.columns[0];
-    // Union<I32, Utf8>: 1 (tag) + 1 (I32 values) + 2 (Utf8: offsets + data) = 4
+    // Union<I32, Utf8>: 1 (tag) + 1 (I32 values) + 2 (Utf8: lengths + data) = 4
     assert_eq!(spec.encodings.len(), 4);
 }
 
@@ -708,7 +708,7 @@ fn optimize_deep_nesting_5_levels() {
         }),
     };
 
-    // List<Nullable<Map>>: offsets over the nullable rows
+    // List<Nullable<Map>>: lengths over the nullable rows
     let list_lc = LogicalColumn::List {
         offsets: vec![0u32, 1], // one list element containing 1 nullable
         values: Box::new(nullable_lc),
@@ -750,7 +750,7 @@ fn optimize_deep_nesting_5_levels() {
         assert_eq!(fields.len(), 1);
         let field = &fields[0];
         // List<Nullable<Map<Utf8, I64>>>:
-        // list_offsets(1) + nullable_present(1) + map_offsets(1) + utf8_offsets(1) + utf8_data(1) + i64_values(1) = 6
+        // list_lengths(1) + nullable_present(1) + map_lengths(1) + utf8_lengths(1) + utf8_data(1) + i64_values(1) = 6
         assert_eq!(
             field.encodings.len(),
             6,
@@ -1224,7 +1224,7 @@ fn optimize_promotes_low_cardinality_utf8_to_dict() {
         "low-cardinality Utf8 should be promoted to Dictionary, got {:?}",
         spec.logical_type
     );
-    // Dictionary{Utf8} = offsets + data + indices = 3 encoding vectors.
+    // Dictionary{Utf8} = lengths + data + indices = 3 encoding vectors.
     assert_eq!(
         spec.encodings.len(),
         spec.logical_type.expected_encodings_len()
@@ -1504,7 +1504,7 @@ fn encodings_chosen_on_a_sample_accept_any_data() {
         let data_type = sample.data_type();
         let mut candidates = data_candidates(&sample, &terminal);
         let roles: &[&str] = match data_type {
-            DataType::U32 => &["offsets", "indices"],
+            DataType::U32 => &["lengths", "indices"],
             DataType::U8 => &["present", "tag", "bool"],
             DataType::Bytes if data.len() % 16 == 0 => &["data", "uuid"],
             DataType::Bytes => &["data"],

@@ -639,7 +639,7 @@ fn value_leaf(lt: &LogicalType) -> Option<usize> {
         | LogicalType::Datetime { .. }
         | LogicalType::Time { .. }
         | LogicalType::Duration { .. } => Some(0),
-        // The offsets come first.
+        // The lengths come first.
         LogicalType::Utf8 | LogicalType::Binary => Some(1),
         // The upper half comes first, and has the bounds of the whole value.
         LogicalType::Decimal128 { .. } | LogicalType::Decimal256 { .. } | LogicalType::Uuid => {

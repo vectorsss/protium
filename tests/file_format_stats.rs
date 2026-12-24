@@ -50,7 +50,7 @@ fn int_pipe() -> Vec<CoderSpec> {
     ]
 }
 
-/// Pipeline for U32 offsets (used for Utf8 / Binary / List offsets).
+/// Pipeline for U32 lengths (used for Utf8 / Binary / List lengths).
 fn u32_pipe() -> Vec<CoderSpec> {
     vec![
         CoderSpec::new("delta"),
@@ -211,7 +211,7 @@ fn stats_utf8_lex_order() {
     let registry = CoderRegistry::default();
     let mut reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
     let stats = reader.stripe_column_stats(0, "col").expect("stats");
-    // physical fields: [offsets: U32, data: Bytes]
+    // physical fields: [lengths: U32, data: Bytes]
     // Offsets carry no stats; data carries the string lex min/max.
     assert_eq!(stats.len(), 2);
     let data_stats = &stats[1];
@@ -339,7 +339,7 @@ fn stats_struct_two_leaves() {
 
     let registry = CoderRegistry::default();
     let mut reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
-    // Physical fields for Struct{a:I32, b:Utf8}: [a.values, b.offsets, b.data]
+    // Physical fields for Struct{a:I32, b:Utf8}: [a.values, b.lengths, b.data]
     let stats = reader.stripe_column_stats(0, "col").expect("stats");
     assert_eq!(stats.len(), 3, "Struct{{I32, Utf8}} -> 3 physical leaves");
 
@@ -347,7 +347,7 @@ fn stats_struct_two_leaves() {
     assert_eq!(stats[0].min, Some(MinMaxValue::I32(1)));
     assert_eq!(stats[0].max, Some(MinMaxValue::I32(5)));
 
-    // b.offsets → no stats
+    // b.lengths → no stats
     assert_eq!(stats[1].min, None);
     assert_eq!(stats[1].max, None);
 
@@ -367,7 +367,7 @@ fn stats_list_i32() {
         LogicalType::Primitive {
             data_type: DataType::I32,
         },
-        // [offsets pipeline (U32), item.values pipeline (I32)]
+        // [lengths pipeline (U32), item.values pipeline (I32)]
         vec![u32_pipe(), int_pipe()],
     )]);
     // [[1,2,3], [], [4,5]]
@@ -381,11 +381,11 @@ fn stats_list_i32() {
 
     let registry = CoderRegistry::default();
     let mut reader = ProtiumReader::new(Cursor::new(bytes), &registry).expect("reader");
-    // Physical fields: [offsets: U32, item.values: I32]
+    // Physical fields: [lengths: U32, item.values: I32]
     let stats = reader.stripe_column_stats(0, "col").expect("stats");
     assert_eq!(stats.len(), 2);
 
-    // offsets leaf → no stats
+    // lengths leaf → no stats
     assert_eq!(stats[0].min, None);
     assert_eq!(stats[0].max, None);
 

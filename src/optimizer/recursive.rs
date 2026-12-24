@@ -9,6 +9,7 @@
 //!
 //! [`optimize_column`] wraps this into a full [`ColumnSpec`].
 
+use crate::core::schema::{flatten, lengths};
 use std::hash::Hash;
 
 use foldhash::HashSet;
@@ -97,13 +98,10 @@ fn optimize_type_inner(
         // Utf8
         // ----------------------------------------------------------------
         (LogicalType::Utf8, LogicalColumn::Utf8(strings)) => {
-            let (offsets, bytes) = flatten_strings(&strings).map_err(|e| ProtiumError::Schema {
-                column: context.into(),
-                reason: e,
-            })?;
-            let off_enc = pick_best_leaf(
-                "offsets",
-                ColumnData::U32(offsets),
+            let (lengths, bytes) = flatten(&strings)?;
+            let len_enc = pick_best_leaf(
+                "lengths",
+                ColumnData::U32(lengths),
                 terminal,
                 registry,
                 context,
@@ -115,7 +113,7 @@ fn optimize_type_inner(
                 registry,
                 context,
             )?;
-            let plain = (LogicalType::Utf8, vec![off_enc, data_enc]);
+            let plain = (LogicalType::Utf8, vec![len_enc, data_enc]);
 
             if dict_allowed && few_distinct(strings.iter(), strings.len()) {
                 let dict_col = LogicalColumn::dict_encode_utf8(strings.clone());
@@ -137,13 +135,10 @@ fn optimize_type_inner(
         // Binary
         // ----------------------------------------------------------------
         (LogicalType::Binary, LogicalColumn::Binary(blobs)) => {
-            let (offsets, bytes) = flatten_binary(&blobs).map_err(|e| ProtiumError::Schema {
-                column: context.into(),
-                reason: e,
-            })?;
-            let off_enc = pick_best_leaf(
-                "offsets",
-                ColumnData::U32(offsets),
+            let (lengths, bytes) = flatten(&blobs)?;
+            let len_enc = pick_best_leaf(
+                "lengths",
+                ColumnData::U32(lengths),
                 terminal,
                 registry,
                 context,
@@ -155,7 +150,7 @@ fn optimize_type_inner(
                 registry,
                 context,
             )?;
-            Ok((LogicalType::Binary, vec![off_enc, data_enc]))
+            Ok((LogicalType::Binary, vec![len_enc, data_enc]))
         }
 
         // ----------------------------------------------------------------
@@ -206,9 +201,9 @@ fn optimize_type_inner(
         // recursive List
         // ----------------------------------------------------------------
         (LogicalType::List { inner }, LogicalColumn::List { offsets, values }) => {
-            let off_enc = pick_best_leaf(
-                "offsets",
-                ColumnData::U32(offsets),
+            let len_enc = pick_best_leaf(
+                "lengths",
+                ColumnData::U32(lengths(&offsets)),
                 terminal,
                 registry,
                 context,
@@ -216,7 +211,7 @@ fn optimize_type_inner(
             let inner_ctx = format!("{context}[item]");
             let (updated_inner, inner_encs) =
                 optimize_type_inner(*inner, *values, terminal, registry, &inner_ctx, true)?;
-            let mut encodings = vec![off_enc];
+            let mut encodings = vec![len_enc];
             encodings.extend(inner_encs);
             Ok((
                 LogicalType::List {
@@ -237,9 +232,9 @@ fn optimize_type_inner(
                 values,
             },
         ) => {
-            let off_enc = pick_best_leaf(
-                "offsets",
-                ColumnData::U32(offsets),
+            let len_enc = pick_best_leaf(
+                "lengths",
+                ColumnData::U32(lengths(&offsets)),
                 terminal,
                 registry,
                 context,
@@ -251,7 +246,7 @@ fn optimize_type_inner(
                 optimize_type_inner(*key, *keys, terminal, registry, &key_ctx, false)?;
             let (updated_value, val_encs) =
                 optimize_type_inner(*value, *values, terminal, registry, &val_ctx, true)?;
-            let mut encodings = vec![off_enc];
+            let mut encodings = vec![len_enc];
             encodings.extend(key_encs);
             encodings.extend(val_encs);
             Ok((
@@ -602,36 +597,4 @@ fn pick_dictionary_if_smaller(
 /// Convert a `&[bool]` present bitmap to a `Vec<u8>` (1 = present, 0 = null).
 pub(crate) fn present_to_bytes(present: &[bool]) -> Vec<u8> {
     present.iter().map(|&p| if p { 1u8 } else { 0u8 }).collect()
-}
-
-/// Flatten strings into (cumulative offsets, concatenated UTF-8 bytes).
-pub(crate) fn flatten_strings(
-    strings: &[String],
-) -> std::result::Result<(Vec<u32>, Vec<u8>), String> {
-    let mut offsets = Vec::with_capacity(strings.len() + 1);
-    let mut data = Vec::new();
-    offsets.push(0u32);
-    for s in strings {
-        data.extend_from_slice(s.as_bytes());
-        let len = data.len();
-        let off = u32::try_from(len).map_err(|_| "string data exceeds 4 GiB".to_string())?;
-        offsets.push(off);
-    }
-    Ok((offsets, data))
-}
-
-/// Flatten blobs into (cumulative offsets, concatenated bytes).
-pub(crate) fn flatten_binary(
-    blobs: &[Vec<u8>],
-) -> std::result::Result<(Vec<u32>, Vec<u8>), String> {
-    let mut offsets = Vec::with_capacity(blobs.len() + 1);
-    let mut data = Vec::new();
-    offsets.push(0u32);
-    for b in blobs {
-        data.extend_from_slice(b);
-        let len = data.len();
-        let off = u32::try_from(len).map_err(|_| "binary data exceeds 4 GiB".to_string())?;
-        offsets.push(off);
-    }
-    Ok((offsets, data))
 }

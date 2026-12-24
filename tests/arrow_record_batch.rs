@@ -412,7 +412,7 @@ fn record_batch_nullable_map() {
     };
 
     // Nullable<Map<Utf8, Nullable<I64>>>; physical leaves, in order:
-    //   present, map.offsets, key.offsets, key.data, value.present, value.values
+    //   present, map.lengths, key.lengths, key.data, value.present, value.values
     let logical_type = LogicalType::Nullable {
         inner: Box::new(LogicalType::Map {
             key: Box::new(LogicalType::Utf8),
@@ -425,8 +425,8 @@ fn record_batch_nullable_map() {
     };
     let encodings = vec![
         int2(),                                // present
-        int3(),                                // map offsets
-        int3(),                                // key offsets
+        int3(),                                // map lengths
+        int3(),                                // key lengths
         vec![protium::CoderSpec::new("zstd")], // key data
         int2(),                                // value present
         int3(),                                // value values

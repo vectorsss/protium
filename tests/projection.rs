@@ -63,7 +63,7 @@ fn source_schema() -> Schema {
                 inner: Box::new(LogicalType::Utf8),
             },
             vec![
-                vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")], // dict offsets (U32)
+                vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")], // dict lengths (U32)
                 vec![CoderSpec::new("zstd")],                           // dict data (Bytes)
                 vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")], // indices (U32)
             ],
@@ -467,7 +467,7 @@ fn zstd_only() -> Vec<CoderSpec> {
 fn nested_schema() -> Schema {
     Schema::new(vec![
         ColumnSpec::primitive("id", DataType::I64, i64_pipe()),
-        // List<I32>: [offsets, values]
+        // List<I32>: [lengths, values]
         ColumnSpec::list(
             "tags",
             LogicalType::Primitive {
@@ -483,7 +483,7 @@ fn nested_schema() -> Schema {
                 FieldSpec::utf8("b", i64_pipe(), zstd_only()),
             ],
         ),
-        // Map<Utf8, I32>: [offsets, key.offsets, key.data, value]
+        // Map<Utf8, I32>: [lengths, key.lengths, key.data, value]
         ColumnSpec::map(
             "attrs",
             LogicalType::Utf8,

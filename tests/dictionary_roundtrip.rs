@@ -60,9 +60,9 @@ fn dictionary_utf8_roundtrip() {
     let lt = LogicalType::Dictionary {
         inner: Box::new(LogicalType::Utf8),
     };
-    // Encodings: inner Utf8 needs [offsets, data], then 1 for indices.
+    // Encodings: inner Utf8 needs [lengths, data], then 1 for indices.
     let encodings = vec![
-        delta_leb_zstd(), // dict.offsets
+        delta_leb_zstd(), // dict.lengths
         zstd_pipe(),      // dict.data
         delta_leb_zstd(), // indices
     ];
@@ -126,12 +126,12 @@ fn nullable_dictionary_utf8_roundtrip() {
     };
     // Encodings:
     //   present (U8)   = 1
-    //   dict.offsets   = 1
+    //   dict.lengths   = 1
     //   dict.data      = 1
     //   indices        = 1
     let encodings = vec![
         leb_zstd(),       // present
-        delta_leb_zstd(), // dict.offsets
+        delta_leb_zstd(), // dict.lengths
         zstd_pipe(),      // dict.data
         delta_leb_zstd(), // indices
     ];

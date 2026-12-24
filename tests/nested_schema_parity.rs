@@ -256,18 +256,18 @@ fn write_recursive_log(d: &LogData) -> Vec<u8> {
 // Shape 2 — Transaction Event
 //
 // Flat physical layout (12 leaf physical fields):
-//   tx_id             → offsets(U32) + data(Bytes)           [Utf8]
-//   tx_amount         → offsets(U32) + data(Bytes)           [Binary]
-//   tx_currency       → offsets(U32) + data(Bytes)           [Utf8]
-//   tx_parent_id      → present(U8) + item.offsets(U32) + item.data(Bytes)  [Nullable(Utf8)]
-//   tx_metadata       → offsets(U32) + item.offsets(U32) + item.data(Bytes) [List(Utf8)]
+//   tx_id             → lengths(U32) + data(Bytes)           [Utf8]
+//   tx_amount         → lengths(U32) + data(Bytes)           [Binary]
+//   tx_currency       → lengths(U32) + data(Bytes)           [Utf8]
+//   tx_parent_id      → present(U8) + item.lengths(U32) + item.data(Bytes)  [Nullable(Utf8)]
+//   tx_metadata       → lengths(U32) + item.lengths(U32) + item.data(Bytes) [List(Utf8)]
 //
 // Recursive (same 12 leaf physical fields, different role-name prefixes):
-//   tx.id             → offsets + data
-//   tx.amount         → offsets + data
-//   tx.currency       → offsets + data
-//   tx.parent_id      → present + item.offsets + item.data   [Nullable(Utf8)]
-//   tx.metadata       → offsets + item.offsets + item.data   [List(Utf8)]
+//   tx.id             → lengths + data
+//   tx.amount         → lengths + data
+//   tx.currency       → lengths + data
+//   tx.parent_id      → present + item.lengths + item.data   [Nullable(Utf8)]
+//   tx.metadata       → lengths + item.lengths + item.data   [List(Utf8)]
 // ---------------------------------------------------------------------------
 
 struct TxData {
@@ -366,13 +366,13 @@ fn recursive_tx_schema() -> Schema {
                 vec![delta_leb_zstd(), zstd_only()],
             ),
             FieldSpec::utf8("currency", delta_leb_zstd(), zstd_only()),
-            // Nullable(Utf8) → encodings: [present, item.offsets, item.data]
+            // Nullable(Utf8) → encodings: [present, item.lengths, item.data]
             FieldSpec::nullable(
                 "parent_id",
                 LogicalType::Utf8,
                 vec![present_coders(), delta_leb_zstd(), zstd_only()],
             ),
-            // List(Utf8) → encodings: [offsets, item.offsets, item.data]
+            // List(Utf8) → encodings: [lengths, item.lengths, item.data]
             FieldSpec::list(
                 "metadata",
                 LogicalType::Utf8,
@@ -443,24 +443,24 @@ fn write_recursive_tx(d: &TxData) -> Vec<u8> {
 // Schema:  Struct { device_id: Utf8,
 //                   readings: List<Struct { key: Utf8, value: F64 }> }
 //
-// Key parity insight: Recursive List<Struct { k, v }> stores ONE shared outer-offsets
+// Key parity insight: Recursive List<Struct { k, v }> stores ONE shared outer-lengths
 // array covering both key and value fields.  The "flat" equivalent uses two
 // separate List columns (List(Utf8) + List(F64)), each of which carries its own
-// outer-offsets column — so the split form duplicates the outer offsets.  Expected
-// result: the shared-offsets form is strictly smaller (negative overhead), which
+// outer-lengths column — so the split form duplicates the outer lengths.  Expected
+// result: the shared-lengths form is strictly smaller (negative overhead), which
 // trivially passes the 5% gate.
 //
 // Split physical (7 leaf physical fields):
-//   sr_device_id      → offsets(U32) + data(Bytes)                 [Utf8]
-//   sr_reading_key    → offsets(U32) + item.offsets(U32) +
+//   sr_device_id      → lengths(U32) + data(Bytes)                 [Utf8]
+//   sr_reading_key    → lengths(U32) + item.lengths(U32) +
 //                        item.data(Bytes)                          [List(Utf8)]
-//   sr_reading_value  → offsets(U32) + item.values(F64)            [List(F64)]
-//                        ↑ duplicates the outer offsets above
+//   sr_reading_value  → lengths(U32) + item.values(F64)            [List(F64)]
+//                        ↑ duplicates the outer lengths above
 //
 // recursive physical (6 leaf physical fields):
-//   sensors.device_id.offsets / data
-//   sensors.readings.offsets               ← one shared outer-offsets
-//   sensors.readings.item.key.offsets / data
+//   sensors.device_id.lengths / data
+//   sensors.readings.lengths               ← one shared outer-lengths
+//   sensors.readings.item.key.lengths / data
 //   sensors.readings.item.value.values
 // ---------------------------------------------------------------------------
 
@@ -515,17 +515,17 @@ fn make_sensor_data(n_rows: usize, readings_per_row: usize) -> SensorData {
 }
 
 /// Split: two List columns (List(Utf8) + List(F64)) each carrying their
-/// own outer-offsets — the structural duplication that the shared-offsets form avoids.
+/// own outer-lengths — the structural duplication that the shared-lengths form avoids.
 fn flat_sensor_schema() -> Schema {
     Schema::new(vec![
         ColumnSpec::utf8("sr_device_id", delta_leb_zstd(), zstd_only()),
-        // List(Utf8): offsets + item.offsets + item.data
+        // List(Utf8): lengths + item.lengths + item.data
         ColumnSpec::list(
             "sr_reading_key",
             LogicalType::Utf8,
             vec![delta_leb_zstd(), delta_leb_zstd(), zstd_only()],
         ),
-        // List(F64): offsets + item.values  (offsets duplicated from above)
+        // List(F64): lengths + item.values  (lengths duplicated from above)
         ColumnSpec::list(
             "sr_reading_value",
             LogicalType::Primitive {
@@ -536,7 +536,7 @@ fn flat_sensor_schema() -> Schema {
     ])
 }
 
-/// Recursive: List<Struct> shares one outer-offsets across both inner fields.
+/// Recursive: List<Struct> shares one outer-lengths across both inner fields.
 fn recursive_sensor_schema() -> Schema {
     let inner_struct = LogicalType::Struct {
         fields: vec![
@@ -549,7 +549,7 @@ fn recursive_sensor_schema() -> Schema {
         "sensors",
         vec![
             FieldSpec::utf8("device_id", delta_leb_zstd(), zstd_only()),
-            // List<Struct> → 1 encoding (offsets); struct fields use FieldSpec
+            // List<Struct> → 1 encoding (lengths); struct fields use FieldSpec
             FieldSpec::list("readings", inner_struct, vec![delta_leb_zstd()]),
         ],
     )])
@@ -910,7 +910,7 @@ fn verify_sensor_roundtrip(flat: &[u8], rec: &[u8], n: usize) {
     };
     assert_eq!(devs.len(), n, "[sensor flat] device_id row count mismatch");
 
-    // Split: verify sr_reading_key row count = n (List(Utf8) uses outer offsets)
+    // Split: verify sr_reading_key row count = n (List(Utf8) uses outer lengths)
     let key_col = read_column(flat, "sr_reading_key");
     assert_eq!(
         key_col.row_count(),
@@ -918,7 +918,7 @@ fn verify_sensor_roundtrip(flat: &[u8], rec: &[u8], n: usize) {
         "[sensor flat] reading_key row count mismatch"
     );
 
-    // Split: verify sr_reading_value row count = n (List(F64) uses outer offsets)
+    // Split: verify sr_reading_value row count = n (List(F64) uses outer lengths)
     let val_col = read_column(flat, "sr_reading_value");
     assert_eq!(
         val_col.row_count(),

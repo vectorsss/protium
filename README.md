@@ -480,11 +480,11 @@ let schema = Schema::new(vec![
             CoderSpec::new("zstd").with_param("level", 5),
         ],
     ),
-    // UTF-8 string — two physical pipelines (offsets, data).
+    // UTF-8 string — two physical pipelines (lengths, data).
     ColumnSpec::utf8(
         "name",
-        vec![CoderSpec::new("delta"), CoderSpec::new("leb128"), CoderSpec::new("zstd")], // offsets
-        vec![CoderSpec::new("zstd")],                                                    // data
+        vec![CoderSpec::new("pcodec")], // lengths
+        vec![CoderSpec::new("zstd")],   // data
     ),
     // Nullable float — Nullable<Primitive>: pipelines [present, values].
     ColumnSpec::nullable(
@@ -495,21 +495,21 @@ let schema = Schema::new(vec![
             vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")],       // values
         ],
     ),
-    // List of i32 — List<Primitive>: pipelines [offsets, values].
+    // List of i32 — List<Primitive>: pipelines [lengths, values].
     ColumnSpec::list(
         "tags",
         LogicalType::Primitive { data_type: DataType::I32 },
         vec![
-            vec![CoderSpec::new("delta"), CoderSpec::new("leb128"), CoderSpec::new("zstd")], // offsets
-            vec![CoderSpec::new("pcodec")],                                                  // values
+            vec![CoderSpec::new("pcodec")], // lengths
+            vec![CoderSpec::new("pcodec")], // values
         ],
     ),
-    // Dictionary-encoded strings — Dictionary<Utf8>: [dict offsets, dict data, indices].
+    // Dictionary-encoded strings — Dictionary<Utf8>: [dict lengths, dict data, indices].
     ColumnSpec::new(
         "status",
         LogicalType::Dictionary { inner: Box::new(LogicalType::Utf8) },
         vec![
-            vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")],       // dict offsets
+            vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")],       // dict lengths
             vec![CoderSpec::new("zstd")],                                 // dict data
             vec![CoderSpec::new("bitpack_auto"), CoderSpec::new("zstd")], // indices
         ],
@@ -631,11 +631,11 @@ writer needs exactly one pipeline per physical column, in the listed order.
 | logical type | physical decomposition |
 |---|---|
 | `Primitive { data_type }` | `values: T` |
-| `Utf8` | `offsets: U32`, `data: Bytes` |
-| `Binary` | `offsets: U32`, `data: Bytes` |
+| `Utf8` | `lengths: U32`, `data: Bytes` |
+| `Binary` | `lengths: U32`, `data: Bytes` |
 | `Struct { fields }` | each field's leaves, in order (no leaf of its own) |
-| `List { inner }` | `offsets: U32`, then `inner`'s leaves |
-| `Map { key, value }` | `offsets: U32`, then `key`'s leaves, then `value`'s leaves |
+| `List { inner }` | `lengths: U32`, then `inner`'s leaves |
+| `Map { key, value }` | `lengths: U32`, then `key`'s leaves, then `value`'s leaves |
 | `Nullable { inner }` | `present: U8`, then `inner`'s leaves (values compacted to present rows) |
 | `Union { variants }` | `tag: U8`, then each variant's leaves |
 | `Dictionary { inner }` | `inner`'s leaves (the dictionary), then `indices: U32` |
@@ -735,7 +735,7 @@ ColumnSpec::new(
     "status",
     LogicalType::Dictionary { inner: Box::new(LogicalType::Utf8) },
     vec![
-        vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")],       // dict offsets
+        vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")],       // dict lengths
         vec![CoderSpec::new("zstd")],                                 // dict data
         vec![CoderSpec::new("bitpack_auto"), CoderSpec::new("zstd")], // indices
     ],
@@ -779,8 +779,8 @@ ColumnSpec::list(
     "event_codes",
     LogicalType::Primitive { data_type: DataType::U16 },
     vec![
-        vec![CoderSpec::new("delta"), CoderSpec::new("leb128"), CoderSpec::new("zstd")], // offsets
-        vec![CoderSpec::new("bitpack_auto"), CoderSpec::new("zstd")],                    // values
+        vec![CoderSpec::new("pcodec")],                               // lengths
+        vec![CoderSpec::new("bitpack_auto"), CoderSpec::new("zstd")], // values
     ],
 )
 ```
@@ -790,8 +790,8 @@ ColumnSpec::list(
 ```rust
 ColumnSpec::utf8(
     "log_message",
-    vec![CoderSpec::new("delta"), CoderSpec::new("leb128"), CoderSpec::new("zstd")], // offsets
-    vec![CoderSpec::new("zstd").with_param("level", 6)],                             // data
+    vec![CoderSpec::new("pcodec")],                      // lengths
+    vec![CoderSpec::new("zstd").with_param("level", 6)], // data
 )
 ```
 
@@ -903,7 +903,7 @@ the problem. Example: a single-byte corruption inside a column's data
 produces an error like:
 
 ```
-coder 'name': data appears corrupted (stripe 2 leaf 'offsets' CRC32C mismatch: stored 0xa1b2c3d4, computed 0xf00dfeed)
+coder 'name': data appears corrupted (stripe 2 leaf 'lengths' CRC32C mismatch: stored 0xa1b2c3d4, computed 0xf00dfeed)
 ```
 
 ---

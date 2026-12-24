@@ -141,12 +141,12 @@ fn delta_leb_zstd() -> Vec<CoderSpec> {
     ]
 }
 
-/// leb128 → zstd for offsets (U32 sequences).
+/// leb128 → zstd for lengths (U32 sequences).
 fn offset_pipe() -> Vec<CoderSpec> {
     int_pipe()
 }
 
-/// zstd directly on Bytes input (for data fields, offsets after leb128, etc.).
+/// zstd directly on Bytes input (for data fields, lengths after leb128, etc.).
 /// This is only valid as the **final** stage after a coder that emits Bytes.
 fn bytes_zstd() -> Vec<CoderSpec> {
     vec![CoderSpec::new("zstd")]
@@ -1068,7 +1068,7 @@ fn list_i32_roundtrip() {
         LogicalType::Primitive {
             data_type: protium::DataType::I32,
         },
-        vec![offset_pipe(), int_pipe()], // [offsets pipeline, values pipeline]
+        vec![offset_pipe(), int_pipe()], // [lengths pipeline, values pipeline]
     )]);
     let tmp = NamedTempFile::new().unwrap();
     let reg = CoderRegistry::default();
@@ -1127,7 +1127,7 @@ fn list_with_where_on_flat_column() {
         ColumnSpec::list(
             "tags",
             LogicalType::Utf8,
-            // List<Utf8>: offsets + (Utf8 offsets + Utf8 data) = 3 pipelines
+            // List<Utf8>: lengths + (Utf8 lengths + Utf8 data) = 3 pipelines
             vec![offset_pipe(), offset_pipe(), bytes_zstd()],
         ),
     ]);
@@ -1458,7 +1458,7 @@ fn dict_utf8_roundtrip_sql() {
             inner: Box::new(LogicalType::Utf8),
         },
         vec![
-            delta_leb_zstd(), // dict Utf8 offsets
+            delta_leb_zstd(), // dict Utf8 lengths
             bytes_zstd(),     // dict Utf8 data
             int_pipe(),       // indices
         ],
@@ -1583,7 +1583,7 @@ fn list_utf8_roundtrip() {
     let schema = Schema::new(vec![ColumnSpec::list(
         "tags",
         LogicalType::Utf8,
-        // List<Utf8>: 1 (outer offsets) + 2 (Utf8 = inner offsets + data) = 3 pipelines
+        // List<Utf8>: 1 (outer lengths) + 2 (Utf8 = inner lengths + data) = 3 pipelines
         vec![offset_pipe(), offset_pipe(), bytes_zstd()],
     )]);
     let tmp = NamedTempFile::new().unwrap();

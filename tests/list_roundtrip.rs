@@ -236,7 +236,7 @@ fn list_of_struct_roundtrip() {
         ],
     };
 
-    // List<Struct>: encodings = [offsets_coders]  (only 1 entry; struct inner's coders in FieldSpec)
+    // List<Struct>: encodings = [lengths_coders]  (only 1 entry; struct inner's coders in FieldSpec)
     let spec = ColumnSpec::list("items", inner_struct, vec![delta_leb_zstd()]);
 
     let outer_offsets: Vec<u32> = vec![0, 2, 3];
@@ -300,8 +300,8 @@ fn list_of_list_of_primitive_roundtrip() {
             }),
         },
         vec![
-            delta_leb_zstd(), // outer offsets
-            delta_leb_zstd(), // inner offsets
+            delta_leb_zstd(), // outer lengths
+            delta_leb_zstd(), // inner lengths
             delta_leb_zstd(), // flat values
         ],
     );
@@ -349,7 +349,7 @@ fn list_physical_fields_primitive_inner() {
     };
     let pf = lt.physical_fields();
     assert_eq!(pf.len(), 2);
-    assert_eq!(pf[0].role, "offsets");
+    assert_eq!(pf[0].role, "lengths");
     assert_eq!(pf[0].data_type, DataType::U32);
     assert_eq!(pf[1].role, "item.values");
     assert_eq!(pf[1].data_type, DataType::I32);
@@ -362,8 +362,8 @@ fn list_physical_fields_utf8_inner() {
     };
     let pf = lt.physical_fields();
     assert_eq!(pf.len(), 3);
-    assert_eq!(pf[0].role, "offsets");
-    assert_eq!(pf[1].role, "item.offsets");
+    assert_eq!(pf[0].role, "lengths");
+    assert_eq!(pf[1].role, "item.lengths");
     assert_eq!(pf[2].role, "item.data");
 }
 
@@ -380,11 +380,11 @@ fn list_physical_fields_struct_inner() {
         inner: Box::new(inner),
     };
     let pf = lt.physical_fields();
-    // offsets + inner struct leaves (a.values, b.offsets, b.data)
+    // lengths + inner struct leaves (a.values, b.lengths, b.data)
     assert_eq!(pf.len(), 4);
-    assert_eq!(pf[0].role, "offsets");
+    assert_eq!(pf[0].role, "lengths");
     assert_eq!(pf[1].role, "item.a.values");
-    assert_eq!(pf[2].role, "item.b.offsets");
+    assert_eq!(pf[2].role, "item.b.lengths");
     assert_eq!(pf[3].role, "item.b.data");
 }
 
@@ -400,10 +400,10 @@ fn list_physical_fields_list_inner() {
         inner: Box::new(inner),
     };
     let pf = lt.physical_fields();
-    // outer offsets, item.offsets, item.item.values
+    // outer lengths, item.lengths, item.item.values
     assert_eq!(pf.len(), 3);
-    assert_eq!(pf[0].role, "offsets");
-    assert_eq!(pf[1].role, "item.offsets");
+    assert_eq!(pf[0].role, "lengths");
+    assert_eq!(pf[1].role, "item.lengths");
     assert_eq!(pf[2].role, "item.item.values");
 }
 
@@ -413,7 +413,7 @@ fn list_physical_fields_list_inner() {
 
 #[test]
 fn expected_encodings_len_list_variants() {
-    // List<Primitive>: 1 (offsets) + 1 (values) = 2
+    // List<Primitive>: 1 (lengths) + 1 (values) = 2
     let l_prim = LogicalType::List {
         inner: Box::new(LogicalType::Primitive {
             data_type: DataType::I32,
@@ -421,13 +421,13 @@ fn expected_encodings_len_list_variants() {
     };
     assert_eq!(l_prim.expected_encodings_len(), 2);
 
-    // List<Utf8>: 1 (offsets) + 2 (inner_offsets + data) = 3
+    // List<Utf8>: 1 (lengths) + 2 (inner_lengths + data) = 3
     let l_utf8 = LogicalType::List {
         inner: Box::new(LogicalType::Utf8),
     };
     assert_eq!(l_utf8.expected_encodings_len(), 3);
 
-    // List<Struct>: 1 (offsets) + 0 (struct uses FieldSpec) = 1
+    // List<Struct>: 1 (lengths) + 0 (struct uses FieldSpec) = 1
     let l_struct = LogicalType::List {
         inner: Box::new(LogicalType::Struct { fields: vec![] }),
     };
@@ -597,7 +597,7 @@ fn list_validate_rejects_wrong_encoding_count() {
 
 #[test]
 fn list_validate_rejects_zero_encodings() {
-    // List requires at least 1 (offsets). 0 must fail.
+    // List requires at least 1 (lengths). 0 must fail.
     let spec = ColumnSpec::list(
         "bad",
         LogicalType::Primitive {
@@ -667,4 +667,31 @@ fn list_offsets_last_mismatch_rejected_in_decompose() {
         msg.contains("last offset") || msg.contains("5") || msg.contains("3"),
         "unexpected error: {msg}"
     );
+}
+
+/// Decoded leaves that do not fit together, for example of a damaged file.
+#[test]
+fn compose_checks_the_lengths() {
+    let bytes = || ColumnData::Bytes(b"abc".to_vec());
+    let check = |lt: &LogicalType, lengths: &[u32], values: ColumnData, reason: &str| {
+        let parts = vec![ColumnData::U32(lengths.to_vec()), values];
+        let error = LogicalColumn::compose(parts, lt, 2)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(reason), "{lt:?} {lengths:?}: {error}");
+    };
+    for lt in [LogicalType::Utf8, LogicalType::Binary] {
+        check(&lt, &[1, 1, 1], bytes(), "3 lengths for 2 rows");
+        check(&lt, &[1, 3], bytes(), "exceed");
+        check(&lt, &[1, u32::MAX], bytes(), "exceed");
+        check(&lt, &[1, 1], bytes(), "belong to no value");
+    }
+    let list = LogicalType::List {
+        inner: Box::new(LogicalType::Primitive {
+            data_type: DataType::I32,
+        }),
+    };
+    let numbers = || ColumnData::I32(vec![1, 2, 3]);
+    check(&list, &[3], numbers(), "1 lengths for 2 rows");
+    check(&list, &[1, u32::MAX], numbers(), "too large");
 }

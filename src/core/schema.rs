@@ -5,8 +5,8 @@
 //!
 //! - Leaf types: one per physical leaf.
 //! - `Struct`: **empty** — all leaf encodings live in [`FieldSpec::encodings`].
-//! - `List { inner }`: 1 (offsets) + `inner.expected_encodings_len()`.
-//! - `Map { key, value }`: 1 (offsets) + key + value.
+//! - `List { inner }`: 1 (lengths) + `inner.expected_encodings_len()`.
+//! - `Map { key, value }`: 1 (lengths) + key + value.
 //! - `Nullable { inner }`: 1 (present bitmap) + `inner.expected_encodings_len()`.
 //! - `Union { variants }`: 1 (tag) + sum of each variant's `expected_encodings_len()`.
 //! - `Dictionary { inner }`: `inner.expected_encodings_len()` + 1 (indices leaf).
@@ -184,11 +184,11 @@ pub enum LogicalType {
     },
     /// Variable-length UTF-8 strings.
     ///
-    /// Physical: `[offsets: U32, data: Bytes]`.
+    /// Physical: `[lengths: U32, data: Bytes]`.
     Utf8,
     /// Variable-length binary blobs.
     ///
-    /// Physical: `[offsets: U32, data: Bytes]`.
+    /// Physical: `[lengths: U32, data: Bytes]`.
     Binary,
     /// Composite type. `ColumnSpec::encodings` must be empty; leaf encodings
     /// live in child `FieldSpec::encodings`.
@@ -196,13 +196,13 @@ pub enum LogicalType {
         /// Ordered list of named fields in this struct.
         fields: Vec<FieldSpec>,
     },
-    /// Recursive list. Physical: `offsets: U32` + inner leaves (prefix `"item."`).
+    /// Recursive list. Physical: `lengths: U32` + inner leaves (prefix `"item."`).
     List {
         /// Element type of the list.
         inner: Box<LogicalType>,
     },
-    /// Key→value map with shared offsets. Key restricted to Primitive/Utf8/Binary.
-    /// Physical: `offsets: U32` + key leaves (`"key."`) + value leaves (`"value."`).
+    /// Key→value map with shared lengths. Key restricted to Primitive/Utf8/Binary.
+    /// Physical: `lengths: U32` + key leaves (`"key."`) + value leaves (`"value."`).
     Map {
         /// Key type (must be `Primitive`, `Utf8`, or `Binary`).
         key: Box<LogicalType>,
@@ -373,10 +373,10 @@ pub enum LogicalType {
 ///
 /// Each [`LogicalType`] decomposes into an ordered list of `PhysicalField`s via
 /// [`LogicalType::physical_fields`]. The `role` becomes the dotted column name
-/// in the footer index (e.g., `"offsets"`, `"data"`, `"present"`, `"item.values"`).
+/// in the footer index (e.g., `"lengths"`, `"data"`, `"present"`, `"item.values"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhysicalField {
-    /// Dotted role name (e.g. `"offsets"`, `"item.values"`, `"key.data"`).
+    /// Dotted role name (e.g. `"lengths"`, `"item.values"`, `"key.data"`).
     pub role: String,
     /// Physical [`DataType`] for this leaf.
     pub data_type: DataType,
@@ -413,7 +413,7 @@ impl LogicalType {
             }],
             Self::Utf8 | Self::Binary => vec![
                 PhysicalField {
-                    role: "offsets".to_string(),
+                    role: "lengths".to_string(),
                     data_type: DataType::U32,
                 },
                 PhysicalField {
@@ -435,7 +435,7 @@ impl LogicalType {
             }
             Self::List { inner } => {
                 let mut result = vec![PhysicalField {
-                    role: "offsets".to_string(),
+                    role: "lengths".to_string(),
                     data_type: DataType::U32,
                 }];
                 for pf in inner.physical_fields() {
@@ -448,7 +448,7 @@ impl LogicalType {
             }
             Self::Map { key, value } => {
                 let mut result = vec![PhysicalField {
-                    role: "offsets".to_string(),
+                    role: "lengths".to_string(),
                     data_type: DataType::U32,
                 }];
                 for pf in key.physical_fields() {
@@ -598,9 +598,9 @@ impl FieldSpec {
         Self::new(name, LogicalType::Primitive { data_type }, vec![coders])
     }
 
-    /// Construct a UTF-8 string field with separate `offsets` and `data` pipelines.
-    pub fn utf8(name: impl Into<String>, offsets: Vec<CoderSpec>, data: Vec<CoderSpec>) -> Self {
-        Self::new(name, LogicalType::Utf8, vec![offsets, data])
+    /// Construct a UTF-8 string field with separate `lengths` and `data` pipelines.
+    pub fn utf8(name: impl Into<String>, lengths: Vec<CoderSpec>, data: Vec<CoderSpec>) -> Self {
+        Self::new(name, LogicalType::Utf8, vec![lengths, data])
     }
 
     /// Construct a nested struct field.
@@ -680,13 +680,13 @@ impl ColumnSpec {
     }
 
     /// Construct a UTF-8 string column.
-    pub fn utf8(name: impl Into<String>, offsets: Vec<CoderSpec>, data: Vec<CoderSpec>) -> Self {
-        Self::new(name, LogicalType::Utf8, vec![offsets, data])
+    pub fn utf8(name: impl Into<String>, lengths: Vec<CoderSpec>, data: Vec<CoderSpec>) -> Self {
+        Self::new(name, LogicalType::Utf8, vec![lengths, data])
     }
 
     /// Construct a binary column.
-    pub fn binary(name: impl Into<String>, offsets: Vec<CoderSpec>, data: Vec<CoderSpec>) -> Self {
-        Self::new(name, LogicalType::Binary, vec![offsets, data])
+    pub fn binary(name: impl Into<String>, lengths: Vec<CoderSpec>, data: Vec<CoderSpec>) -> Self {
+        Self::new(name, LogicalType::Binary, vec![lengths, data])
     }
 
     /// Construct a struct column (leaf encodings live in child `FieldSpec`s).
@@ -1231,7 +1231,7 @@ fn build_pipelines_for_type(
             if encodings.is_empty() {
                 return Err(ProtiumError::Schema {
                     column: column_name.into(),
-                    reason: "List requires at least one encoding vector (for offsets)".into(),
+                    reason: "List requires at least one encoding vector (for lengths)".into(),
                 });
             }
             let mut result = vec![build_single_pipeline(
@@ -1252,7 +1252,7 @@ fn build_pipelines_for_type(
             if encodings.is_empty() {
                 return Err(ProtiumError::Schema {
                     column: column_name.into(),
-                    reason: "Map requires at least one encoding vector (for offsets)".into(),
+                    reason: "Map requires at least one encoding vector (for lengths)".into(),
                 });
             }
             let key_enc_len = key.expected_encodings_len();
@@ -1674,12 +1674,12 @@ impl LogicalColumn {
                 Ok(vec![d])
             }
             (Self::Utf8(strings), LogicalType::Utf8) => {
-                let (off, data) = flatten_strings(&strings)?;
-                Ok(vec![ColumnData::U32(off), ColumnData::Bytes(data)])
+                let (lengths, data) = flatten(&strings)?;
+                Ok(vec![ColumnData::U32(lengths), ColumnData::Bytes(data)])
             }
             (Self::Binary(blobs), LogicalType::Binary) => {
-                let (off, data) = flatten_binary(&blobs)?;
-                Ok(vec![ColumnData::U32(off), ColumnData::Bytes(data)])
+                let (lengths, data) = flatten(&blobs)?;
+                Ok(vec![ColumnData::U32(lengths), ColumnData::Bytes(data)])
             }
             (
                 Self::Struct { fields: col_fields },
@@ -1711,7 +1711,7 @@ impl LogicalColumn {
             }
             (Self::List { offsets, values }, LogicalType::List { inner }) => {
                 validate_offsets(&offsets, values.row_count())?;
-                let mut result = vec![ColumnData::U32(offsets)];
+                let mut result = vec![ColumnData::U32(lengths(&offsets))];
                 result.extend(values.decompose(inner).map_err(|e| match e {
                     ProtiumError::Schema { reason, .. } => {
                         schema_error(&format!("in List inner: {reason}"))
@@ -1736,7 +1736,7 @@ impl LogicalColumn {
                     )));
                 }
                 validate_offsets(&offsets, entry_count)?;
-                let mut result = vec![ColumnData::U32(offsets)];
+                let mut result = vec![ColumnData::U32(lengths(&offsets))];
                 result.extend(keys.decompose(key).map_err(|e| match e {
                     ProtiumError::Schema { reason, .. } => {
                         schema_error(&format!("in Map key: {reason}"))
@@ -1918,15 +1918,20 @@ impl LogicalColumn {
             }
             LogicalType::Utf8 => {
                 let mut it = parts.into_iter();
-                let off = expect_u32(take_part(&mut it)?)?;
+                let lengths = expect_u32(take_part(&mut it)?)?;
                 let data = expect_bytes(take_part(&mut it)?)?;
-                Ok(Self::Utf8(unflatten_strings(&off, &data, row_count, true)?))
+                let strings = unflatten(&lengths, &data, row_count, |bytes| {
+                    let text = std::str::from_utf8(bytes);
+                    Ok(text.map_err(|e| schema_error(&e.to_string()))?.to_owned())
+                });
+                Ok(Self::Utf8(strings?))
             }
             LogicalType::Binary => {
                 let mut it = parts.into_iter();
-                let off = expect_u32(take_part(&mut it)?)?;
+                let lengths = expect_u32(take_part(&mut it)?)?;
                 let data = expect_bytes(take_part(&mut it)?)?;
-                Ok(Self::Binary(unflatten_binary(&off, &data, row_count)?))
+                let blobs = unflatten(&lengths, &data, row_count, |bytes| Ok(bytes.to_vec()));
+                Ok(Self::Binary(blobs?))
             }
             LogicalType::Struct {
                 fields: spec_fields,
@@ -1961,13 +1966,11 @@ impl LogicalColumn {
                 let mut it = parts.into_iter();
                 // ok_or_else instead of unwrap since parts.len() was only checked against
                 // physical_fields().len(), and we need to be safe if inner is empty.
-                let offsets = expect_u32(
+                let lengths = expect_u32(
                     it.next()
-                        .ok_or_else(|| schema_error("List offsets missing"))?,
+                        .ok_or_else(|| schema_error("List lengths missing"))?,
                 )?;
-                if offsets.len() != row_count + 1 {
-                    return Err(schema_error("List offsets length mismatch"));
-                }
+                let offsets = offsets(&lengths, row_count)?;
                 let inner_count = offsets.last().copied().unwrap_or(0) as usize;
                 let inner_parts: Vec<ColumnData> = it.collect();
                 let values = LogicalColumn::compose(inner_parts, inner, inner_count).map_err(
@@ -1985,13 +1988,11 @@ impl LogicalColumn {
             }
             LogicalType::Map { key, value } => {
                 let mut it = parts.into_iter();
-                let offsets = expect_u32(
+                let lengths = expect_u32(
                     it.next()
-                        .ok_or_else(|| schema_error("Map offsets missing"))?,
+                        .ok_or_else(|| schema_error("Map lengths missing"))?,
                 )?;
-                if offsets.len() != row_count + 1 {
-                    return Err(schema_error("Map offsets length mismatch"));
-                }
+                let offsets = offsets(&lengths, row_count)?;
                 let entry_count = offsets.last().copied().unwrap_or(0) as usize;
                 let key_leaf_count = key.physical_fields().len();
                 let key_parts: Vec<ColumnData> = it.by_ref().take(key_leaf_count).collect();
@@ -2236,18 +2237,13 @@ fn parts_logical_row_count(parts: &[ColumnData], lt: &LogicalType) -> Result<usi
         LogicalType::Decimal128 { .. } | LogicalType::Decimal256 { .. } => Ok(parts[0].len()),
         // 16 bytes per row.
         LogicalType::Uuid => Ok(parts[0].len() / 16),
-        // Utf8 / Binary: first leaf is offsets; n rows → n+1 offsets.
-        LogicalType::Utf8 | LogicalType::Binary => {
-            let off = expect_u32(parts[0].clone())?;
-            Ok(off.len().saturating_sub(1))
-        }
+        // Utf8 / Binary / List / Map: first leaf is the lengths; one entry per row.
+        LogicalType::Utf8
+        | LogicalType::Binary
+        | LogicalType::List { .. }
+        | LogicalType::Map { .. } => Ok(parts[0].len()),
         // Nullable: first leaf is the U8 present bitmap; one entry per row.
         LogicalType::Nullable { .. } => Ok(parts[0].len()),
-        // List / Map: first leaf is offsets; n rows → n+1 offsets.
-        LogicalType::List { .. } | LogicalType::Map { .. } => {
-            let off = expect_u32(parts[0].clone())?;
-            Ok(off.len().saturating_sub(1))
-        }
         // Struct: recurse on the first field's first leaf (all fields share row count).
         LogicalType::Struct { fields } => {
             if fields.is_empty() {
@@ -2288,80 +2284,69 @@ fn schema_error(msg: &str) -> ProtiumError {
     }
 }
 
-fn flatten_strings(strings: &[String]) -> Result<(Vec<u32>, Vec<u8>)> {
-    let mut offsets = Vec::with_capacity(strings.len() + 1);
-    offsets.push(0u32);
-    let mut data = Vec::new();
-    for s in strings {
-        data.extend_from_slice(s.as_bytes());
-        let off =
-            u32::try_from(data.len()).map_err(|_| schema_error("string data exceeds u32::MAX"))?;
-        offsets.push(off);
+/// The lengths of `values`, and their bytes one after the other.
+pub(crate) fn flatten(values: &[impl AsRef<[u8]>]) -> Result<(Vec<u32>, Vec<u8>)> {
+    let mut data = Vec::with_capacity(values.iter().map(|v| v.as_ref().len()).sum());
+    let mut lengths = Vec::with_capacity(values.len());
+    for value in values {
+        let value = value.as_ref();
+        data.extend_from_slice(value);
+        lengths.push(value.len() as u32);
     }
-    Ok((offsets, data))
+    // The offsets in memory are `u32`.
+    if data.len() > u32::MAX as usize {
+        return Err(schema_error("more than 4 GiB of text or binary data"));
+    }
+    Ok((lengths, data))
 }
 
-fn flatten_binary(blobs: &[Vec<u8>]) -> Result<(Vec<u32>, Vec<u8>)> {
-    let mut offsets = Vec::with_capacity(blobs.len() + 1);
-    offsets.push(0u32);
-    let mut data = Vec::new();
-    for b in blobs {
-        data.extend_from_slice(b);
-        let off =
-            u32::try_from(data.len()).map_err(|_| schema_error("binary data exceeds u32::MAX"))?;
-        offsets.push(off);
-    }
-    Ok((offsets, data))
-}
-
-fn unflatten_strings(
-    offsets: &[u32],
-    data: &[u8],
+/// The inverse of [`flatten`]. `value` makes a value from its bytes.
+fn unflatten<T>(
+    lengths: &[u32],
+    mut data: &[u8],
     row_count: usize,
-    validate_utf8: bool,
-) -> Result<Vec<String>> {
-    if offsets.len() != row_count + 1 {
-        return Err(schema_error(&format!(
-            "string offsets must have {} entries, got {}",
-            row_count + 1,
-            offsets.len()
-        )));
+    value: impl Fn(&[u8]) -> Result<T>,
+) -> Result<Vec<T>> {
+    if lengths.len() != row_count {
+        return Err(wrong_number_of_lengths(lengths.len(), row_count));
     }
-    let mut out = Vec::with_capacity(row_count);
-    for i in 0..row_count {
-        let start = offsets[i] as usize;
-        let end = offsets[i + 1] as usize;
-        if end < start || end > data.len() {
-            return Err(schema_error("string offsets out of range"));
-        }
-        let slice = &data[start..end];
-        if validate_utf8 {
-            out.push(
-                std::str::from_utf8(slice)
-                    .map_err(|e| schema_error(&e.to_string()))?
-                    .to_string(),
-            );
-        } else {
-            out.push(String::from_utf8_lossy(slice).into_owned());
-        }
+    let mut values = Vec::with_capacity(row_count);
+    for &length in lengths {
+        let (bytes, rest) = data
+            .split_at_checked(length as usize)
+            .ok_or_else(|| schema_error("the lengths of the values exceed their bytes"))?;
+        values.push(value(bytes)?);
+        data = rest;
     }
-    Ok(out)
+    if !data.is_empty() {
+        return Err(schema_error("there are bytes that belong to no value"));
+    }
+    Ok(values)
 }
 
-fn unflatten_binary(offsets: &[u32], data: &[u8], row_count: usize) -> Result<Vec<Vec<u8>>> {
-    if offsets.len() != row_count + 1 {
-        return Err(schema_error("binary offsets length mismatch"));
+fn wrong_number_of_lengths(lengths: usize, row_count: usize) -> ProtiumError {
+    schema_error(&format!("{lengths} lengths for {row_count} rows"))
+}
+
+/// How many items every row has. `offsets` are valid.
+pub(crate) fn lengths(offsets: &[u32]) -> Vec<u32> {
+    offsets.windows(2).map(|w| w[1] - w[0]).collect()
+}
+
+/// The inverse of [`lengths`].
+fn offsets(lengths: &[u32], row_count: usize) -> Result<Vec<u32>> {
+    if lengths.len() != row_count {
+        return Err(wrong_number_of_lengths(lengths.len(), row_count));
     }
-    let mut out = Vec::with_capacity(row_count);
-    for i in 0..row_count {
-        let start = offsets[i] as usize;
-        let end = offsets[i + 1] as usize;
-        if end < start || end > data.len() {
-            return Err(schema_error("binary offsets out of range"));
-        }
-        out.push(data[start..end].to_vec());
+    let mut offsets = Vec::with_capacity(row_count + 1);
+    let mut end = 0u32;
+    offsets.push(end);
+    for &length in lengths {
+        let next = end.checked_add(length);
+        end = next.ok_or_else(|| schema_error("the lengths of the rows are too large"))?;
+        offsets.push(end);
     }
-    Ok(out)
+    Ok(offsets)
 }
 
 fn validate_offsets(offsets: &[u32], values_len: usize) -> Result<()> {

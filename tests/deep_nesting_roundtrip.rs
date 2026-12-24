@@ -56,9 +56,9 @@ fn deep_schema() -> Schema {
     // Wrapped in: Struct { outer_field: List<...> }   ← top-level
 
     // FieldSpec for the innermost Map<Utf8, List<Nullable<Primitive(F64)>>>
-    // expected_encodings_len = 1 (map offsets)
-    //                       + 2 (utf8 key: offsets + data)
-    //                       + 1 (list offsets)
+    // expected_encodings_len = 1 (map lengths)
+    //                       + 2 (utf8 key: lengths + data)
+    //                       + 1 (list lengths)
     //                       + 1 (nullable present)
     //                       + 1 (primitive values)
     //                       = 6
@@ -73,16 +73,16 @@ fn deep_schema() -> Schema {
             }),
         },
         vec![
-            delta_leb_zstd(), // map offsets         (U32)
-            delta_leb_zstd(), // key.offsets         (U32)
+            delta_leb_zstd(), // map lengths         (U32)
+            delta_leb_zstd(), // key.lengths         (U32)
             zstd_only(),      // key.data            (Bytes)
-            delta_leb_zstd(), // value.offsets       (U32) — outer list
+            delta_leb_zstd(), // value.lengths       (U32) — outer list
             present_coders(), // value.item.present  (U8)
             f64_coders(),     // value.item.item.values (F64)
         ],
     );
 
-    // List<Struct<Map<...>>> — encodings has length 1 (just outer list offsets;
+    // List<Struct<Map<...>>> — encodings has length 1 (just outer list lengths;
     // Struct contributes 0 because its leaf encodings live in FieldSpecs).
     let outer_field = FieldSpec::list(
         "outer_field",
@@ -172,11 +172,11 @@ fn deep_5_level_roundtrip() {
     assert_eq!(
         names,
         vec![
-            "outer_field.offsets",
-            "outer_field.item.mid_field.offsets",
-            "outer_field.item.mid_field.key.offsets",
+            "outer_field.lengths",
+            "outer_field.item.mid_field.lengths",
+            "outer_field.item.mid_field.key.lengths",
             "outer_field.item.mid_field.key.data",
-            "outer_field.item.mid_field.value.offsets",
+            "outer_field.item.mid_field.value.lengths",
             "outer_field.item.mid_field.value.item.present",
             "outer_field.item.mid_field.value.item.item.values",
         ],
@@ -411,11 +411,11 @@ fn crc_flip_in_deep_leaf_surfaces_corrupted_with_leaf_path() {
             // Reason must include a recognizable dotted leaf path from the
             // physical_fields() output.
             let recognised_leaves = [
-                "outer_field.offsets",
-                "outer_field.item.mid_field.offsets",
-                "outer_field.item.mid_field.key.offsets",
+                "outer_field.lengths",
+                "outer_field.item.mid_field.lengths",
+                "outer_field.item.mid_field.key.lengths",
                 "outer_field.item.mid_field.key.data",
-                "outer_field.item.mid_field.value.offsets",
+                "outer_field.item.mid_field.value.lengths",
                 "outer_field.item.mid_field.value.item.present",
                 "outer_field.item.mid_field.value.item.item.values",
             ];
@@ -454,11 +454,11 @@ fn crc_flip_at_each_leaf_offset_pinpoints_that_leaf() {
     let (body_start, body_end) = body_region(&original);
 
     let recognised_leaves = [
-        "outer_field.offsets",
-        "outer_field.item.mid_field.offsets",
-        "outer_field.item.mid_field.key.offsets",
+        "outer_field.lengths",
+        "outer_field.item.mid_field.lengths",
+        "outer_field.item.mid_field.key.lengths",
         "outer_field.item.mid_field.key.data",
-        "outer_field.item.mid_field.value.offsets",
+        "outer_field.item.mid_field.value.lengths",
         "outer_field.item.mid_field.value.item.present",
         "outer_field.item.mid_field.value.item.item.values",
     ];
