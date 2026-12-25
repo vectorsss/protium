@@ -62,6 +62,7 @@ the data, and which command makes which table.
 
 ```bash
 # 1. Install the CLI. In a clone of the repository: cargo install --path . …
+#    Without datafusion there is no `protium sql`, and the program is 8 instead of 58 MB.
 cargo install protium --features cli,datafusion
 
 # 2. Convert a CSV / Parquet / JSON / Avro file to .protium.
@@ -153,6 +154,29 @@ That's the end-to-end path. A few things worth knowing:
 - **Performance numbers** (compression ratios, query latency, memory) are
   in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md), with a [guide](docs/BENCHMARKS.md) to reproduce them
   for each.
+
+---
+
+## Faster builds for x86-64
+
+By default, Rust compiles for every x86-64 CPU, so the program cannot use the newer
+instructions that make reading about 20 % faster. If all your CPUs have AVX2, like most since
+2015, turn them on. The files stay the same. A program that is built like this stops with
+"illegal instruction" on a CPU without AVX2.
+
+```bash
+# The CLI
+RUSTFLAGS="-C target-feature=+avx2,+bmi1,+bmi2,+lzcnt" cargo install protium --features cli,datafusion
+```
+
+```toml
+# Your own program that uses the crate: .cargo/config.toml
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-feature=+avx2,+bmi1,+bmi2,+lzcnt"]
+```
+
+ARM CPUs, such as Apple's, need no options. Wheels of the Python package contain both versions
+and choose by themselves.
 
 ---
 

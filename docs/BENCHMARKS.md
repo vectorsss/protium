@@ -103,6 +103,10 @@ export PROTIUM_PARQUET_PATH="$PWD/hits_1.parquet"   # adds ClickBench to the com
 
 Without `PROTIUM_PARQUET_PATH`, the scripts measure DoNext alone.
 
+On x86-64, put `RUSTFLAGS="-C target-feature=+avx2,+bmi1,+bmi2,+lzcnt"` before both builds, or
+the times will be those for CPUs without AVX2. The packages of pyarrow and Vortex contain code
+for newer CPUs, too, and choose it when they run.
+
 ## 4. Compression ratio
 
 ```bash
