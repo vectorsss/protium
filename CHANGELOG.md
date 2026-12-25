@@ -3,7 +3,8 @@
 All notable changes to this project are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/); the project follows
 [Semantic Versioning](https://semver.org/) with the usual pre-1.0 caveat —
-**0.x minor releases may include breaking API or on-disk format changes.**
+**0.x minor releases may include breaking API changes.** Every release reads the files of all
+releases before it.
 
 ## [Unreleased]
 
@@ -31,7 +32,8 @@ This will be 0.1.0, the first release.
 - Stripes of 131,072 rows unless asked for others, so that large inputs need little memory,
   with minimum, maximum, null count and small sets of distinct values, so that
   queries can skip them. Bloom filters for the columns that ask for them.
-- Checksums over the schema, the footer and every column.
+- Checksums over the schema, the footer and every page.
+- A description of every byte in `docs/FORMAT.md`.
 - Reading and copying single columns without touching the others, and reading any range of
   rows without decoding whole stripes.
 

@@ -16,7 +16,7 @@
 //! - `Date { Millis }`: 1 — `[values: I64]`.
 //! - `Datetime`, `Time`, `Duration`: 1 — `[values: I64]`.
 //! - `Decimal256`: 4 — `[high, mid_high, mid_low, low]`, all `I64`.
-//! - `Uuid`: 1 — `[values: Bytes]`, 16 bytes per row.
+//! - `Uuid`: 1 — `[uuid: Bytes]`, 16 bytes per row.
 
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -367,8 +367,7 @@ pub enum LogicalType {
     ///
     /// **Wire-format-frozen**: on-disk JSON `{"kind":"uuid"}`.
     ///
-    /// Physical leaves: `[high: U64, low: U64]`. `low` is the last 8 bytes, and
-    /// `high` the first 8 bytes with the 4 bits of the version moved to the top.
+    /// Physical leaf: `[uuid: Bytes]`, 16 bytes per row in the order of the text form.
     Uuid,
 }
 

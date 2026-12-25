@@ -167,7 +167,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
         if version == 0 || version > MAX_FORMAT_VERSION {
             return Err(ProtiumError::Format(format!(
                 "unsupported .protium format generation {version}: this build reads up to \
-                 {MAX_FORMAT_VERSION} — regenerate the file from source"
+                 {MAX_FORMAT_VERSION}, a newer one is needed"
             )));
         }
         let flags = header[FLAGS_AT];
@@ -176,8 +176,8 @@ impl<R: Read + Seek> ProtiumReader<R> {
         let unknown_incompat = flags & FLAGS_INCOMPAT_MASK & !KNOWN_INCOMPAT_FLAGS;
         if unknown_incompat != 0 {
             return Err(ProtiumError::Format(format!(
-                "unsupported .protium format features (incompatible flags {unknown_incompat:#010b}) \
-                 — regenerate the file from source"
+                "unsupported .protium format features (incompatible flags \
+                 {unknown_incompat:#010b}): a newer build is needed"
             )));
         }
         let external_schema = flags & FLAG_EXTERNAL_SCHEMA != 0;

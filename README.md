@@ -37,9 +37,9 @@ numbers and how to reproduce them.
 
 > **Name:** protium is hydrogen-1, the lightest atom.
 >
-> **Status:** pre-1.0, not on crates.io yet. The API and the `.protium` format may change
-> between 0.x minor versions; keep the source data, and write `.protium` files again when
-> upgrading.
+> **Status:** pre-1.0, not on crates.io yet. The API may change between 0.x minor versions.
+> Files stay readable: from 0.1.0 on, every version reads the files of all versions before it,
+> and [`docs/FORMAT.md`](docs/FORMAT.md) describes every byte of them.
 
 ---
 
@@ -1098,60 +1098,37 @@ matters for coder selection.
 
 ## File format on disk
 
-Every file begins with a 9-byte header: a stable 7-byte magic `b"PROTIUM"`,
-a 1-byte format generation (`version`), and a 1-byte `flags`. The two
-**storage modes** are selected by a flag bit, not by separate format
-versions:
-
-- **Self-contained** (`flags = 0x00`, the default) — the schema JSON is
-  embedded in the header. Emitted by `ProtiumWriter::new`; read by
-  `ProtiumReader::new`.
-- **Catalog mode** (`flags` bit 0 set → `0x01`, opt-in) — the header carries
-  a 36-byte schema-hash reference instead of the embedded schema. Emitted by
-  `ProtiumWriter::with_catalog_ref` (see the `catalog` module); read by
-  `ProtiumReader::new_with_resolver`.
-
-In both modes, bit 1 (`0x02`) is set if a stripe has a column group.
-
-The reader rejects any unknown or unsupported magic/version with
-`ProtiumError::Format` — never silent corruption. (See the status note above:
-the `.protium` format may change between 0.x minor versions; regenerate from
-source when upgrading.)
-
-### Self-contained layout (default)
-
-The schema JSON in the header is compressed with zstd. What a reader needs to know
-about the columns is at the end of the file, in binary form: metadata blocks, and a
-short footer that says where they are.
+[`docs/FORMAT.md`](docs/FORMAT.md) describes every byte of a file, down to the layout of each
+coder. In short:
 
 ```
-[0..7]          magic = b"PROTIUM"
-[7]             version: u8
-[8]             flags: u8  (0x00 = self-contained, 0x02 = with column groups)
-[9..13]         schema_len: u32 LE          (length of the COMPRESSED schema bytes)
-[13..13+S]      zstd-compressed schema JSON
-
-body_start = 13 + S
-
-[body_start..]  the columns, stripe after stripe and cut into pages; equal physical
-                columns are stored once and have the same places in the metadata
-
-[..blocks]      Bloom filters of the columns that asked for them, if any: one bit
-                array per stripe, those of one column next to each other
-
-[..footer]      metadata blocks: the places of the data, statistics, distinct values,
-                the places of the Bloom filters, column groups
-
-[..tail-21]     footer
-[tail-21..-13]  footer_len: u64 LE
-[tail-13..-9]   footer_crc32c: u32 LE
-[tail-9..]      the 9-byte header, echoed as a completeness sentinel
+header            magic "PROTIUM", format version and flags: 9 bytes
+schema            JSON, compressed with zstd, or its hash in catalog mode
+body              stripe after stripe the pages of the columns, and Bloom filters
+metadata blocks   places of the data, statistics, distinct values, column groups
+footer            row counts, and places of the metadata blocks
+trailer           length and CRC32C of the footer, and a copy of the header
 ```
 
-The footer holds the CRC32C of the compressed schema, the number of rows per page, the row
-count of every stripe, and for every metadata block its kind, the number of columns, its length on disk and in
-memory, and its CRC32C. A block has one kind of information about columns that follow
-each other in the schema, for all stripes:
+**From version 0.1.0 on, every version reads the files of all versions before it.**
+`tests/files/` has files with every type and coder, which every later version has to read.
+Files that need something newer than the reader are refused with `ProtiumError::Format`.
+
+### Storage modes
+
+- **Self-contained**, the default: the schema is in the file. Written by
+  `ProtiumWriter::new`, and read by `ProtiumReader::new`.
+- **Catalog mode**: the file has the 32-byte hash of its schema, and the reader gets the
+  schema from a function that the caller provides, usually one that looks it up in a
+  directory. Written by `ProtiumWriter::with_catalog_ref`, and read by
+  `ProtiumReader::new_with_resolver`; see the `catalog` module.
+
+### Metadata
+
+A metadata block has one kind of information about columns that follow each other in the
+schema, for all stripes. It ends at the first column after 32 KB. So opening a file with
+thousands of columns or stripes reads little more than the footer, and reading a column
+needs only the blocks with that column.
 
 | Kind | For every physical column of every stripe |
 |---|---|
@@ -1161,23 +1138,11 @@ each other in the schema, for all stripes:
 | Bloom filters | offset, length, CRC32C and number of hash functions of its filter |
 | column groups | (per stripe) see below |
 
-A block ends at the first column after 32 KB and is compressed with zstd where that makes
-it smaller. So opening a file with thousands of columns or stripes reads little more than
-the footer, and reading a column needs only the blocks with that column. Readers ignore
-kinds of blocks that they do not know. The exact bytes are described in
-`src/core/file/footer.rs`.
-
 ### Pages
 
 A column of a stripe is cut into pages of 16,384 rows, or as many as
 `ProtiumWriter::with_page_rows` says. `ProtiumReader::read_rows` reads and decodes only the
-pages with the rows that are asked for:
-
-```
-[what the pages of physical column 0 share] [... of 1] ...
-[page 0 of physical column 0] [... of 1] ...
-[page 1 of physical column 0] [... of 1] ...
-```
+pages with the rows that are asked for.
 
 Pages are compressed together: what they have in common, such as the statistics that
 pcodec uses, or a first page that is the dictionary of the others for zstd, is stored
@@ -1185,79 +1150,21 @@ once. That makes pages cost less than 1 % of the size of a file. The values of a
 `Dictionary` are not cut, because every page can need any of them.
 
 A column that hardly changes in a stripe has only one page. If all its rows are equal,
-only the first one is stored. The `lengths` and null flags of nested columns are cut at
-the same rows as everything else, and their elements where the elements of these rows end.
+only the first one is stored. Physical columns with equal bytes are stored once.
 
-The `null_values` of the schema, if any, are the texts that mean null in the CSV files
-that it is for. The data in the `.protium` file has real nulls.
+### Column groups
 
-The `column_groups` of the schema name columns that repeat together. A stripe where
-storing them as one table saves space has an entry in the block of the column groups: the
-columns, the number of distinct rows, and the place and encoding of the row numbers. The
-physical columns of the group then hold only its distinct rows, while their statistics and
-filters describe all rows. The row numbers are a `u32` per row of the stripe: which of the
-distinct rows it is.
+The `column_groups` of the schema name columns that repeat together, such as the name, the
+frequency and the position of a radio cell. In a stripe where that saves space, they are
+stored as a table of their distinct rows, and a row number for every row of the stripe.
+Their statistics and filters still describe all rows.
 
-### Catalog-mode layout (opt-in)
+### Integrity
 
-Same as self-contained except `flags` has bit 0 set and the header carries a
-36-byte schema-hash slot instead of the embedded schema.
-
-```
-[0..7]          magic = b"PROTIUM"
-[7]             version: u8
-[8]             flags: u8  (bit 0 set = catalog mode)
-[9..41]         BLAKE3 hash of canonicalized schema JSON (32 bytes raw)
-[41..45]        CRC32C of the 32-byte hash (u32 LE)
-
-body_start = 45
-
-[body_start..]  per-stripe runs of physical-column encoded bytes
-                (identical to self-contained)
-
-[..tail-9]      Bloom filters, metadata blocks, footer, footer length and CRC32C
-                (identical to self-contained)
-[tail-9..]      the 9-byte header, echoed as a completeness sentinel
-```
-
-Catalog-mode files do not embed the schema JSON — readers resolve the
-32-byte hash via a caller-provided closure (typically a filesystem lookup
-in `<catalog-dir>/<hash-hex>.json`). See the `catalog` module. The
-schema-slot CRC32C catches single-bit hash corruption with a clearer
-schema-slot CRC mismatch error than the per-column body CRC would.
-
-> Any unrecognized magic or unsupported version is rejected with
-> `ProtiumError::Format`.
-
-### Why compress the schema?
-
-For files with few rows, the schema JSON is a meaningful fraction of the
-total file size. For deeply-nested types (Struct/List/Map), the schema
-JSON contains lots of repeated tokens (`"kind"`, `"encodings"`, `"id"`,
-coder IDs, etc.) — a workload zstd handles very well. Compressing the
-schema header trims 70-80% off the schema overhead on representative
-shapes.
-
-### Integrity on read
-
-On read the reader:
-
-1. Verifies start magic + end magic.
-2. Verifies `CRC32C(footer) == footer_crc32c` before it looks at the footer.
-3. Verifies the CRC32C of the schema in the header, or of the schema hash in
-   catalog mode.
-4. Verifies the CRC32C of every metadata block and Bloom filter that it needs.
-5. For every physical column it reads, verifies `CRC32C(bytes) ==
-   stored_crc32c` before handing bytes to the decode pipeline — detects
-   single-byte flips in the body.
-
-CRC failures surface as `ProtiumError::Corrupted { coder, reason }` where
-`coder` is the affected top-level column name and `reason` includes the
-dotted leaf path (e.g. `"outer.item.values"`) so operators can pinpoint
-the failing leaf even in a deeply nested type.
-
-For a damaged schema, `coder` is `<schema>`; for a damaged footer or metadata block, it is
-`<footer>`.
+Every page, the schema, the footer and every metadata block have a CRC32C, which is
+compared before the bytes are used. A mismatch is a `ProtiumError::Corrupted { coder,
+reason }`. `coder` is the name of the column, `<schema>` or `<footer>`, and `reason` has the
+stripe and the physical column, such as `outer.item.values`.
 
 ---
 

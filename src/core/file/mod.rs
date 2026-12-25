@@ -1,4 +1,4 @@
-//! `.protium` file format — writer and reader.
+//! `.protium` file format — writer and reader. `docs/FORMAT.md` describes every byte.
 //!
 //! # Header, version and flags
 //!
