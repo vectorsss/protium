@@ -1918,6 +1918,12 @@ impl LogicalColumn {
                 let mut it = parts.into_iter();
                 let v = take_part(&mut it)?;
                 check_type(&v, *data_type)?;
+                if v.len() != row_count {
+                    return Err(schema_error(&format!(
+                        "{} values for {row_count} rows",
+                        v.len()
+                    )));
+                }
                 Ok(Self::Primitive(v))
             }
             LogicalType::Utf8 => {
@@ -2936,5 +2942,65 @@ mod slice_tests {
             values: vec![1000i64, 2000, 3000],
         };
         assert_eq!(col.slice(0, 3).unwrap(), col);
+    }
+
+    /// A page with too few or too many values must not move the rows behind it.
+    #[test]
+    fn a_wrong_number_of_values_is_an_error() {
+        let millis = TimeUnit::Millis;
+        let i64s = || ColumnData::I64(vec![7; 3]);
+        let cases: Vec<(LogicalType, Vec<ColumnData>)> = vec![
+            (
+                LogicalType::Primitive {
+                    data_type: DataType::I64,
+                },
+                vec![i64s()],
+            ),
+            (LogicalType::Bool, vec![ColumnData::U8(vec![1; 3])]),
+            (
+                LogicalType::Utf8,
+                vec![
+                    ColumnData::U32(vec![1; 3]),
+                    ColumnData::Bytes(b"abc".to_vec()),
+                ],
+            ),
+            (
+                LogicalType::Decimal128 {
+                    precision: 5,
+                    scale: 2,
+                },
+                vec![i64s(), i64s()],
+            ),
+            (
+                LogicalType::Decimal256 {
+                    precision: 50,
+                    scale: 2,
+                },
+                vec![i64s(), i64s(), i64s(), i64s()],
+            ),
+            (
+                LogicalType::Date {
+                    unit: DateUnit::Days,
+                },
+                vec![ColumnData::I32(vec![7; 3])],
+            ),
+            (
+                LogicalType::Date {
+                    unit: DateUnit::Millis,
+                },
+                vec![i64s()],
+            ),
+            (LogicalType::Time { unit: millis }, vec![i64s()]),
+            (LogicalType::Duration { unit: millis }, vec![i64s()]),
+            (LogicalType::Uuid, vec![ColumnData::Bytes(vec![7; 48])]),
+        ];
+        for (lt, leaves) in cases {
+            for rows in [2, 4] {
+                let result = LogicalColumn::compose(leaves.clone(), &lt, rows);
+                assert!(result.is_err(), "{lt:?} with {rows} rows");
+            }
+            let column = LogicalColumn::compose(leaves, &lt, 3).unwrap();
+            assert_eq!(column.row_count(), 3, "{lt:?}");
+        }
     }
 }
