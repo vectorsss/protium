@@ -346,22 +346,61 @@ fn unpack<T: Packed>(
         });
     }
     let bytes = &bytes[..needed as usize];
-    let mask = u64::MAX >> (u64::BITS - width);
-    let width = width as usize;
-    // Eight values fill `width` bytes. One value is in up to nine bytes.
     let mut out = Vec::with_capacity(count.next_multiple_of(8));
+    // With a constant width the compiler makes much faster code. These are the widths of
+    // flags, lengths and row numbers in dictionaries.
+    let all_bits = match width {
+        1 => unpack_flags(bytes, &mut out),
+        2 => unpack_eights(bytes, 2, &mut out),
+        3 => unpack_eights(bytes, 3, &mut out),
+        4 => unpack_eights(bytes, 4, &mut out),
+        5 => unpack_eights(bytes, 5, &mut out),
+        6 => unpack_eights(bytes, 6, &mut out),
+        7 => unpack_eights(bytes, 7, &mut out),
+        8 => unpack_eights(bytes, 8, &mut out),
+        9 => unpack_eights(bytes, 9, &mut out),
+        10 => unpack_eights(bytes, 10, &mut out),
+        11 => unpack_eights(bytes, 11, &mut out),
+        12 => unpack_eights(bytes, 12, &mut out),
+        13 => unpack_eights(bytes, 13, &mut out),
+        14 => unpack_eights(bytes, 14, &mut out),
+        15 => unpack_eights(bytes, 15, &mut out),
+        16 => unpack_eights(bytes, 16, &mut out),
+        width => unpack_eights(bytes, width as usize, &mut out),
+    };
+    // `MAX` has all the bits that a value can have.
+    if all_bits > T::MAX {
+        return Err(ProtiumError::Corrupted {
+            coder: coder.into(),
+            reason: format!("a value of {width} bits is above {}", T::MAX),
+        });
+    }
+    out.truncate(count);
+    Ok(out)
+}
+
+/// Append the bits of `bytes` as values, the lowest one of every byte first. Returns all
+/// bits that a value has.
+fn unpack_flags<T: Packed>(bytes: &[u8], out: &mut Vec<T>) -> u64 {
+    out.extend(bytes.iter().flat_map(|&byte| {
+        // Byte `i` keeps bit `i`, and the addition moves it to the highest one.
+        let spread = (u64::from(byte) * 0x0101_0101_0101_0101) & 0x8040_2010_0804_0201;
+        let flags = (spread + 0x7F7F_7F7F_7F7F_7F7F) >> 7 & 0x0101_0101_0101_0101;
+        flags
+            .to_le_bytes()
+            .map(|flag| T::from_bits(u64::from(flag)))
+    }));
+    1
+}
+
+/// Append values of `width` bits. Eight of them fill `width` bytes. Returns all bits that a
+/// value has.
+#[inline(always)]
+fn unpack_eights<T: Packed>(bytes: &[u8], width: usize, out: &mut Vec<T>) -> u64 {
+    let mask = u64::MAX >> (64 - width);
     let mut all_bits = 0;
-    for start in (0..bytes.len()).step_by(width) {
-        const WINDOW: usize = 72;
-        let mut padded = [0; WINDOW];
-        let window: &[u8; WINDOW] = match bytes[start..].first_chunk() {
-            Some(window) => window,
-            None => {
-                let rest = &bytes[start..];
-                padded[..rest.len()].copy_from_slice(rest);
-                &padded
-            }
-        };
+    // One value is in up to nine bytes.
+    let mut unpack = |window: &[u8; 72]| {
         let values: [u64; 8] = std::array::from_fn(|i| {
             let (byte, bit) = (i * width / 8, i * width % 8);
             let mut word = [0; 8];
@@ -373,17 +412,20 @@ fn unpack<T: Packed>(
             value & mask
         });
         all_bits = values.iter().fold(all_bits, |all, value| all | value);
-        out.extend(values.map(T::from_bits));
+        out.extend_from_slice(&values.map(T::from_bits));
+    };
+    let mut rest = bytes;
+    while let Some(window) = rest.first_chunk() {
+        unpack(window);
+        rest = &rest[width..];
     }
-    // `MAX` has all the bits that a value can have.
-    if all_bits > T::MAX {
-        return Err(ProtiumError::Corrupted {
-            coder: coder.into(),
-            reason: format!("a value of {width} bits is above {}", T::MAX),
-        });
+    while !rest.is_empty() {
+        let mut window = [0; 72];
+        window[..rest.len()].copy_from_slice(rest);
+        unpack(&window);
+        rest = rest.get(width..).unwrap_or_default();
     }
-    out.truncate(count);
-    Ok(out)
+    all_bits
 }
 
 #[cfg(test)]
