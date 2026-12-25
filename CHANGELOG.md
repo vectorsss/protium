@@ -6,9 +6,9 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 **0.x minor releases may include breaking changes of the API and of the file format.** Files
 of stable releases, from 1.0 on, will stay readable for the long term.
 
-## [Unreleased]
+## [0.1.0] - 2026-12-25
 
-This will be 0.1.0, the first release.
+The first release.
 
 ### Compression
 - Typed pipelines of coders: `delta`, `delta_of_delta`, `leb128`, `rle`, `deltamin`,
@@ -53,4 +53,4 @@ This will be 0.1.0, the first release.
   read the columns of their filters first, and the others only where rows match.
 - The `protium` command: `convert`, `infer-schema`, `optimize-schema`, `compare`, `slice`,
   `verify`, `stats`, `catalog` and `sql`.
-- In the repository, but not published yet: Python bindings and a DuckDB extension.
+- In the repository, but not in this crate: Python bindings and a DuckDB extension.

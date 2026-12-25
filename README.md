@@ -1,6 +1,8 @@
 # Protium
 
 [![CI](https://github.com/vectorsss/protium/actions/workflows/ci.yml/badge.svg)](https://github.com/vectorsss/protium/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/protium.svg)](https://crates.io/crates/protium)
+[![docs.rs](https://img.shields.io/docsrs/protium)](https://docs.rs/protium)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-DEA584.svg?logo=rust)](Cargo.toml)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB.svg)](python/README.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -45,9 +47,9 @@ time of Parquet with zstd, and 0.9 to 1.4 times with lz4.
 
 > **Name:** protium is hydrogen-1, the lightest atom.
 >
-> **Status:** pre-1.0, not on crates.io yet. The API and the file format may change
-> between 0.x minor versions, so keep the originals of your data for now. Files of stable
-> versions, from 1.0 on, will stay readable for the long term. [`docs/FORMAT.md`](docs/FORMAT.md) describes every byte.
+> **Status:** pre-1.0. The API and the file format may change between 0.x minor versions,
+> so keep the originals of your data for now. Files of stable versions, from 1.0 on, will
+> stay readable for the long term. [`docs/FORMAT.md`](docs/FORMAT.md) describes every byte.
 
 ---
 
@@ -55,7 +57,7 @@ time of Parquet with zstd, and 0.9 to 1.4 times with lz4.
 
 ```bash
 # 1. Install the CLI. In a clone of the repository: cargo install --path . …
-cargo install --git https://github.com/vectorsss/protium --features cli,datafusion
+cargo install protium --features cli,datafusion
 
 # 2. Convert a CSV / Parquet / JSON / Avro file to .protium.
 #    The rows are read and written in stripes of 131,072. --stripe-rows changes that:
@@ -255,7 +257,7 @@ decomposition and the matching `LogicalColumn` constructor.
 ```toml
 # Cargo.toml
 [dependencies]
-protium = { git = "https://github.com/vectorsss/protium" }
+protium = "0.1"
 ```
 
 ### 30-second example — pipeline only
