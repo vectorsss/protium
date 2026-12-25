@@ -6,6 +6,16 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 **0.x minor releases may include breaking changes of the API and of the file format.** Files
 of stable releases, from 1.0 on, will stay readable for the long term.
 
+## [Unreleased]
+
+### Changed
+- Reading takes 8 to 14 % less CPU time with default encodings. Bits are unpacked faster, and
+  the pages of a column are decoded into one buffer. The files stay the same.
+
+### Added
+- `BlockCoder::decode_joined`, which a coder can implement to save a copy.
+- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
+
 ## [0.1.0] - 2026-12-25
 
 The first release.

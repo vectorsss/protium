@@ -200,10 +200,11 @@ target/release/protium convert data.csv -o optimized.protium --schema schema.jso
 [`scripts/without-pcodec.patch`](../scripts/without-pcodec.patch) replaces pcodec by what
 Parquet has too: deltas, bytes split by their place, and zstd-3. It shows how much of the
 difference to Parquet is due to pcodec. Use it in a second clone, with its own environment:
-its files are not Protium files. The patch belongs to the code of version 0.1.0.
+its files are not Protium files.
 
 ```bash
 git clone . ../protium-without-pcodec && cd ../protium-without-pcodec
+git checkout v0.1.0 -- src                      # the patch belongs to this version
 git apply scripts/without-pcodec.patch
 cargo build --release --features cli
 python3 -m venv .venv && source .venv/bin/activate
