@@ -131,9 +131,12 @@ jobs:
           pip install maturin pytest numpy pyarrow pandas
           # For the second reader of the format, tests/format_reader.py.
           pip install blake3 crc32c lz4 "pcodec>=1.1" python-snappy zstandard
+          python python/build_avx2.py
           maturin build --manifest-path python/Cargo.toml --out python/dist
           pip install --no-index --find-links python/dist pyprotium
+          # With the library for CPUs with AVX2, and with the one for every CPU.
           python -m pytest python/tests -q
+          PYPROTIUM_DISABLE_AVX2=1 python -m pytest python/tests -q
 
   format-comparison-report:
     name: Cross-format comparison report

@@ -14,10 +14,23 @@ loads on every CPython >= 3.9 — no per-minor-version wheel needed.
   maturin build --release      # → target/wheels/pyprotium-<v>-cp39-abi3-<platform>.whl
   ```
 
-- **Wheel matrix.** `[tool.cibuildwheel]` in `pyproject.toml` configures the
-  build (Linux x86_64 + aarch64, macOS x86_64 + arm64, Windows AMD64), installs
-  a Rust toolchain inside the Linux containers, and runs the test suite against
-  each wheel.
+- **A faster library for CPUs with AVX2.** The library in every wheel runs on all
+  CPUs of its platform. Wheels for x86-64 also contain `_pyprotium_avx2`, which
+  reads about 20 % faster. `import pyprotium` uses it if the CPU supports it.
+  `build_avx2.py` compiles it and puts it into the package before the wheel is
+  built. To build such a wheel yourself:
+
+  ```bash
+  python build_avx2.py --release && maturin build --release
+  ```
+
+  An x86-64 wheel is 7 MB with both libraries, and there is one package on PyPI.
+
+- **Wheel matrix.** `.github/workflows/pyprotium-wheels.yml` has one runner per
+  platform: Linux and macOS, each on x86-64 and ARM, and Windows on x86-64.
+  `[tool.cibuildwheel]` in `pyproject.toml` configures the build, installs a Rust
+  toolchain inside the Linux containers, and runs the test suite against each
+  wheel. The wheels for Linux need glibc 2.28 (2018) or musl 1.2.
 
 - **CI workflow.** `.github/workflows/pyprotium-wheels.yml` runs the matrix on
   demand (`workflow_dispatch`) and on a `pyprotium-v*` tag. It builds wheels +

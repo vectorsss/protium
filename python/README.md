@@ -21,6 +21,16 @@ pip install pyarrow pandas        # for the Arrow / pandas API
 maturin develop
 ```
 
+On x86-64, this library runs on every CPU. If yours has AVX2, like most since 2015, the library
+reads about 20 % faster when it is built for it:
+
+```bash
+RUSTFLAGS="-C target-feature=+avx2,+bmi1,+bmi2,+lzcnt" maturin develop --release
+```
+
+Wheels for x86-64 contain both libraries, and `import pyprotium` chooses the right one. The
+environment variable `PYPROTIUM_DISABLE_AVX2=1` turns the faster one off.
+
 ## Quick start
 
 ### Compress / decompress a numeric array
