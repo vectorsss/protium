@@ -45,7 +45,8 @@ use lz4. With encodings chosen for each column in both formats it is 32 to 57 %,
 44 % compared with Vortex `compact`. On eight 4G/5G tables from four other sources, Protium is
 28 to 63 % smaller than Parquet with zstd. On an Apple M1 Max, reading a whole DoNext or
 ClickBench table takes 0.8 to 1.1 times the CPU time of Parquet with zstd, and 0.9 to 1.5 times
-with lz4 (pyarrow 27). On the one x86 server that was measured, Parquet is mostly faster.
+with lz4 (pyarrow 27). On the one x86 server that was measured, with AVX2, it is 1.0 and 1.3
+times (median of eight tables).
 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) has all numbers, and
 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) is the guide to reproduce them: where to download
 the data, and which command makes which table.

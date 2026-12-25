@@ -263,8 +263,11 @@ The scripts follow these rules. Please keep to them if you publish other numbers
 - **Times** vary by about 10 % between runs, and much more on a computer that is busy, hot or
   on battery.
 - **On Linux**, reading a large table includes the time to get new memory from the system.
-  To measure without it, let the C library keep its memory:
+  To measure with less of it, let the C library keep its memory:
   `MALLOC_MMAP_THRESHOLD_=4294967296 MALLOC_TRIM_THRESHOLD_=17179869184 python3 …`
+  It makes a difference for Vortex, and for texts in Protium.
+- **CPU time in the first 100 ms of a Python process** can include threads of numpy that only
+  wait. Set `OPENBLAS_NUM_THREADS=1` if you measure the first read.
 - **`protium binary not found`**: build it (section 3), or name it with `PROTIUM_BIN`.
 - **`No module named pyprotium`**: run `maturin develop --release` with `.venv` active.
 - **An old build**: repeat both builds of section 3 after `git pull`.
