@@ -319,7 +319,20 @@ and row group, sizes in MB:
 | DTU 4G | 22,877 × 28 | 0.76 | 0.40 | **47 %** | 0.91 | 0.40 | **56 %** | 0.64 | 0.32 | **49 %** |
 | UCC, simulated 4G | 196,000 × 15 | 1.98 | 1.21 | **39 %** | 2.25 | 1.21 | **46 %** | 1.82 | 1.16 | **36 %** |
 
-The medians are 48 % with zstd, 61 % with lz4, and 46 % with chosen encodings.
+**Without pcodec.** All three comparisons above have pcodec in the Protium files, for numbers;
+zstd or lz4 only follow for texts and dictionaries. Protium is smaller than Parquet by, median
+and range, if pcodec is replaced as in §1.4, and if floats are also stored as they are instead
+of their decimal digits:
+
+| compared with Parquet | Protium | without pcodec | also without `decimal_float` |
+|---|---:|---:|---:|
+| zstd-3, default encodings | 48 % (28 to 63 %) | 47 % (17 to 59 %) | 29 % (-18 to 40 %) |
+| lz4, default encodings | 61 % (38 to 72 %) | 59 % (30 to 71 %) | 45 % (-4 to 60 %) |
+| zstd-3, encodings chosen by size | 46 % (31 to 61 %) | 42 % (25 to 56 %) | 38 % (22 to 50 %) |
+
+With chosen encodings, the files are 3 to 14 % larger without pcodec (median 9 %). With default
+encodings it is not always the better choice: the two tables of phones in Vienna are 16 and 3 %
+smaller without it.
 
 Against Vortex `compact`, sizes in MB, and CPU time in milliseconds for reading a whole table
 into Arrow with one thread:
@@ -339,6 +352,12 @@ into Arrow with one thread:
   than Vortex `compact` on the two tables of phones in Vienna, by 6 and 21 %.
 - **Reading** takes Protium 0.6 to 1.2 times as long as Parquet with zstd, and 0.8 to 1.6
   times with lz4. Optimized files take 0.8 to 1.5 times as long as Vortex `compact`.
+- **These times are from the Apple M1 Max.** On a Linux server with an AMD EPYC 7642, Protium
+  takes 0.8 to 2.0 times as long as Parquet with zstd (median 1.6), and 1.0 to 2.7 times with
+  lz4 (median 2.2). There are two reasons. The C library of Linux returns large buffers to the
+  system, so every read of a large table gets new memory, which is 30 to 40 % of its CPU time.
+  Vortex has the same cost, while pyarrow keeps its memory. And Protium is compiled for any
+  x86-64 CPU: with AVX2 and BMI2 (`-C target-cpu=x86-64-v3`), decoding takes about 20 % less.
 - Protium was developed with some of these tables too: it knows the times of UCC, such as
   `2017.12.14_17.49.58`, and Vienna's columns that describe a cell were an example for storing
   columns that repeat together as one table.

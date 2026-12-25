@@ -234,6 +234,8 @@ pip install -r scripts/requirements.txt
 python3 scripts/vortex_comparison.py parquet "$DONEXT"
 # Floats as they are, too, instead of their decimal digits:
 WITHOUT_DECIMALS=1 python3 scripts/vortex_comparison.py parquet "$DONEXT"
+# The same for §1.7:
+python3 scripts/drive_tests.py "$DRIVE_TESTS"
 ```
 
 ## 9. Rules for a fair comparison
@@ -256,6 +258,9 @@ The scripts follow these rules. Please keep to them if you publish other numbers
   `pip freeze` with `scripts/requirements.txt`.
 - **Times** vary by about 10 % between runs, and much more on a computer that is busy, hot or
   on battery.
+- **On Linux**, reading a large table includes the time to get new memory from the system.
+  To measure without it, let the C library keep its memory:
+  `MALLOC_MMAP_THRESHOLD_=4294967296 MALLOC_TRIM_THRESHOLD_=17179869184 python3 …`
 - **`protium binary not found`**: build it (section 3), or name it with `PROTIUM_BIN`.
 - **`No module named pyprotium`**: run `maturin develop --release` with `.venv` active.
 - **An old build**: repeat both builds of section 3 after `git pull`.
