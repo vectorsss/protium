@@ -27,8 +27,13 @@ dev = ["pytest>=7.0", "pyarrow>=14", "pandas>=1.5"]
 format = ["blake3", "crc32c", "lz4", "pcodec>=1.1", "python-snappy", "zstandard"]
 
 [tool.maturin]
-# The Python module name is `pyprotium` (matches the #[pymodule] fn name).
-module-name = "pyprotium"
+# The compiled library, named after the #[pymodule] function. `python/pyprotium/__init__.py`
+# exports its functions.
+module-name = "pyprotium._pyprotium"
+python-source = "python"
+# The library for CPUs with AVX2, if `build_avx2.py` has built it. Git ignores it.
+include = [{ path = "python/pyprotium/_pyprotium_avx2.*", format = "wheel" }]
+strip = true
 # Build from this directory's Cargo.toml.
 manifest-path = "Cargo.toml"
 # Build a single stable-ABI (abi3) wheel that works on CPython >= 3.9. The
@@ -42,9 +47,11 @@ features = []
 # ---------------------------------------------------------------------------
 [tool.cibuildwheel]
 build = "cp39-*"
-# musllinux/manylinux x86_64 + aarch64 are selected per-platform in CI.
-skip = ["*-win32", "*_i686"]
+# Every runner in CI builds for its own CPU.
+archs = ["native"]
 build-frontend = "build"
+# Adds the library for CPUs with AVX2 to the wheels for x86-64.
+before-build = "pip install maturin && python {package}/build_avx2.py --release"
 test-requires = ["pytest", "pyarrow>=14", "pandas>=1.5"]
 test-command = "pytest {project}/python/tests -q"
 
@@ -52,10 +59,3 @@ test-command = "pytest {project}/python/tests -q"
 # A Rust toolchain must exist inside the manylinux/musllinux container.
 before-all = "curl -sSf https://sh.rustup.rs | sh -s -- -y"
 environment = { PATH = "$HOME/.cargo/bin:$PATH" }
-archs = ["x86_64", "aarch64"]
-
-[tool.cibuildwheel.macos]
-archs = ["x86_64", "arm64"]
-
-[tool.cibuildwheel.windows]
-archs = ["AMD64"]

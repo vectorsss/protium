@@ -1221,8 +1221,32 @@ fn arrow_schema_to_py<'py>(py: Python<'py>, schema: &ArrowSchema) -> PyResult<Bo
 // ---------------------------------------------------------------------------
 
 /// `pyprotium` — Python bindings for the Protium columnar compression library.
+/// Whether the CPU can run `_pyprotium_avx2`, which `build_avx2.py` compiles with these features.
+#[pyfunction]
+fn cpu_supports_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("bmi1")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("lzcnt")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// The library under its second name. Python finds a library by the name of its file.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[pymodule]
-fn pyprotium(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _pyprotium_avx2(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    _pyprotium(m)
+}
+
+#[pymodule]
+fn _pyprotium(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(cpu_supports_avx2, m)?)?;
     m.add_function(wrap_pyfunction!(compress, m)?)?;
     m.add_function(wrap_pyfunction!(decompress, m)?)?;
     m.add_function(wrap_pyfunction!(write_protium, m)?)?;
