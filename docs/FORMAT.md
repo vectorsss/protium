@@ -27,7 +27,8 @@ with a patch, such as from 0.1.0 to 0.1.1. If a change makes older files unreada
 version in the header goes up. So these files are refused, and never read wrongly, and the
 version of the library that wrote them can still convert them. The changelog says when this
 happens. `tests/files/` has files with every type and every coder. They only change together
-with the version in the header, and `tests/archive.rs` reads them.
+with the version in the header, and `tests/archive.rs` reads them. So does
+`python/tests/format_reader.py`, a second reader that was written from this description alone.
 
 Older versions read newer files as far as they can, which is not a promise either. A file says
 itself how much of it a reader can use that does not know everything in it:
@@ -437,9 +438,8 @@ in `gorilla`.
 ### `pcodec`
 
 The numbers compressed with [pco](https://github.com/pcodec/pcodec), in the wrapped form of
-its format version 4.1. pco's own description is
-[`docs/format.md`](https://github.com/pcodec/pcodec/blob/027bdb4dda4c291c4b4042636458c9932b432971/docs/format.md)
-of its version 1.1.0. pco's header with the version is left out.
+its format version 4.1, which [`pco/format.md`](pco/format.md) describes. pco's header with
+the version is left out.
 
 ```text
 one piece:     ([number of values: varint] [chunk metadata] [page with these values])*

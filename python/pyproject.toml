@@ -22,6 +22,9 @@ classifiers = [
 arrow = ["pyarrow>=14"]
 pandas = ["pyarrow>=14", "pandas>=1.5"]
 dev = ["pytest>=7.0", "pyarrow>=14", "pandas>=1.5"]
+# What the second reader in tests/format_reader.py and its tests need. Without these packages
+# the tests are skipped.
+format = ["blake3", "crc32c", "lz4", "pcodec>=1.1", "python-snappy", "zstandard"]
 
 [tool.maturin]
 # The Python module name is `pyprotium` (matches the #[pymodule] fn name).

@@ -117,6 +117,8 @@ jobs:
           # pyarrow + pandas are needed for the Arrow / pandas interop tests
           # (write_table / read_table). numpy covers the codec + flat-dict API.
           pip install maturin pytest numpy pyarrow pandas
+          # For the second reader of the format, tests/format_reader.py.
+          pip install blake3 crc32c lz4 "pcodec>=1.1" python-snappy zstandard
           maturin build --manifest-path python/Cargo.toml --out python/dist
           pip install --no-index --find-links python/dist pyprotium
           python -m pytest python/tests -q
