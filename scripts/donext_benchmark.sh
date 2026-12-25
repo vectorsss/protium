@@ -49,23 +49,11 @@ if [[ $# -lt 1 ]]; then
     exit 2
 fi
 
-# --- optional: auto-download the one file the benchmark needs (~100 MB) ---
-# DoNext H-Bahn/cell_data.csv = Dataverse datafile id 81633 on data.tu-dortmund.de
-# (full dataset is ~4.6 GB; we fetch just this serving-cell MR file). CC BY 4.0.
+# --- optional: download the one file the benchmark needs (100 MB) ---
 if [[ "$1" == "--fetch" ]]; then
     shift
-    DATA_DIR="$ROOT/target/donext"
-    FETCHED="$DATA_DIR/H-Bahn_cell_data.csv"
-    URL="https://data.tu-dortmund.de/api/access/datafile/81633"
-    mkdir -p "$DATA_DIR"
-    if [[ -f "$FETCHED" ]]; then
-        echo "✓ using cached $FETCHED"
-    else
-        echo "Downloading DoNext H-Bahn/cell_data.csv (~100 MB, CC BY 4.0)…"
-        echo "  $URL"
-        curl -fL --progress-bar -o "$FETCHED" "$URL"
-        echo "✓ wrote $FETCHED"
-    fi
+    "$ROOT/scripts/fetch-fixtures.sh" --donext "$ROOT/target/donext/full" H-Bahn/cell_data.csv
+    FETCHED="$ROOT/target/donext/full/H-Bahn/cell_data.csv"
     # Rebuild args: <fetched-csv> <max_rows (default 100000)> <delimiter ';'>
     set -- "$FETCHED" "${1:-100000}" ";"
 fi

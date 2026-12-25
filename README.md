@@ -14,6 +14,7 @@ compression framework in Rust with its own file format, `.protium`.
 [Quickstart](#5-minute-quickstart--csv--protium--sql) ·
 [Use as a library](#quick-start) ·
 [Performance](docs/PERFORMANCE.md) ·
+[Benchmark guide](docs/BENCHMARKS.md) ·
 [Python](python/README.md) ·
 [DuckDB](duckdb/README.md) ·
 [Changelog](CHANGELOG.md)
@@ -41,9 +42,11 @@ zstd level 3, and both formats have their default encodings:
 
 On all 11 DoNext tables Protium is 39 to 83 % smaller than Parquet, and 47 to 91 % if both
 use lz4. With encodings chosen for each column in both formats it is 32 to 57 %, and 7 to
-44 % compared with Vortex `compact`. Reading a whole table takes 0.8 to 1.1 times the CPU
-time of Parquet with zstd, and 0.9 to 1.4 times with lz4.
-[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) has all numbers and how to reproduce them.
+44 % compared with Vortex `compact`. Reading a whole table takes 0.9 to 1.3 times the CPU
+time of Parquet with zstd, and 1.0 to 1.7 times with lz4.
+[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) has all numbers, and
+[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) is the guide to reproduce them: where to download
+the data, and which command makes which table.
 
 > **Name:** protium is hydrogen-1, the lightest atom.
 >
@@ -146,7 +149,7 @@ That's the end-to-end path. A few things worth knowing:
   `protium::decompress(&bytes)?`. Self-describing — `decompress` reads the
   embedded type tag + pipeline. See the `codec` module.
 - **Performance numbers** (compression ratios, query latency, memory) are
-  in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md), with reproduction commands
+  in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md), with a [guide](docs/BENCHMARKS.md) to reproduce them
   for each.
 
 ---
@@ -1185,8 +1188,9 @@ stripe and the physical column, such as `outer.item.values`.
 
 - **[`CHANGELOG.md`](./CHANGELOG.md)** — release notes.
 - **[`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md)** — compression ratios,
-  query latency, memory profile, file-format overheads, and reproduction
-  commands.
+  query latency, memory profile and file-format overheads.
+- **[`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md)** — how to reproduce them: data,
+  setup, commands, and rules for a fair comparison.
 
 Tests worth browsing for more examples:
 

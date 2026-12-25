@@ -1,0 +1,6 @@
+# The versions that docs/PERFORMANCE.md was measured with.
+fastavro==1.14.0
+maturin==1.17.1
+numpy==2.5.5
+pyarrow==27.0.0
+vortex-data==0.99.0

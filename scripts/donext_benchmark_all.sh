@@ -28,37 +28,12 @@ if [[ $# -lt 1 ]]; then
     exit 2
 fi
 
-# category/type -> Dataverse datafile id on data.tu-dortmund.de (for --fetch-all)
-FETCH_LIST="
-H-Bahn/cell_data.csv 81633
-H-Bahn/datarate_data.csv 81635
-H-Bahn/iperf_data.csv 81634
-H-Bahn/latency_data.csv 81631
-H-Bahn/neighboring_data.csv 81632
-Mobile/cell_data.csv 81638
-Mobile/iperf_data.csv 81639
-Mobile/latency_data.csv 81637
-Mobile/neighboring_data.csv 81636
-static/cell_data.csv 121033
-static/latency_data.csv 121031
-"
-
 # --- resolve the dataset directory ---
 if [[ "$1" == "--fetch-all" ]]; then
     shift
     MAX_ROWS="${1:-100000}"
     DIR="$ROOT/target/donext/full"
-    echo "$FETCH_LIST" | while read -r rel id; do
-        [[ -z "$rel" ]] && continue
-        out="$DIR/$rel"
-        mkdir -p "$(dirname "$out")"
-        if [[ -f "$out" ]]; then
-            echo "✓ cached $rel" >&2
-        else
-            echo "downloading $rel (id $id)…" >&2
-            curl -fL --progress-bar -o "$out" "https://data.tu-dortmund.de/api/access/datafile/$id"
-        fi
-    done
+    "$ROOT/scripts/fetch-fixtures.sh" --donext "$DIR"
 else
     DIR="$1"
     MAX_ROWS="${2:-100000}"

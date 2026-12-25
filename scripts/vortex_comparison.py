@@ -6,7 +6,7 @@ numbers, zstd for text), so it is the closest competitor on file size.
 
 Seven parts, each run on its own:
 
-  flat     every DoNext CSV as one flat table
+  flat     every DoNext CSV, and ClickBench, as one flat table
   nested   serving-cell rows, each with the list of neighbour cells measured in
            the same scan: the shape of a Measurement Report
   small    the nested table cut into many small files, with the schema stored in
@@ -35,9 +35,10 @@ Usage:
   scripts/vortex_comparison.py parquet       <DoNext-dir> [rows_per_file=100000]
   scripts/vortex_comparison.py parquet-speed <DoNext-dir> [rows_per_file=1000000]
 
-The last two also use the ClickBench file that PROTIUM_PARQUET_PATH names, if it is set.
+`flat`, `parquet` and `parquet-speed` also use the ClickBench file that
+PROTIUM_PARQUET_PATH names, if it is set.
 
-Requires: pip install pyarrow numpy fastavro vortex-data, plus pyprotium built
+Requires: pip install -r scripts/requirements.txt, plus pyprotium built
 from python/ in this repository. `small`, `parquet` and `parquet-speed` also need the
 protium CLI (cargo build --release --features cli, or PROTIUM_BIN).
 """
@@ -69,6 +70,7 @@ PROTIUM = os.environ.get(
 )
 STRIPE_ROWS = 100_000  # Protium stripe and Parquet row group
 ZSTD = pa.Codec("zstd", compression_level=3)
+CLICKBENCH = "ClickBench hits"
 SCAN_KEYS = ["device", "week_of_year", "day_of_week", "timestamp_day", "latitude", "longitude"]
 
 
@@ -185,7 +187,9 @@ PARQUET_CODECS = {"zstd": {"compression": "zstd", "compression_level": 3},
 
 
 def write_parquet(table, path, codec="zstd", **options):
-    pq.write_table(table, path, row_group_size=STRIPE_ROWS, **PARQUET_CODECS[codec], **options)
+    # Data pages 1.0 make the smaller files. pyarrow 27 has 2.0 as its default, up to 4 % larger.
+    pq.write_table(table, path, row_group_size=STRIPE_ROWS, data_page_version="1.0",
+                   **PARQUET_CODECS[codec], **options)
 
 
 def write_vortex(profile):
@@ -240,15 +244,16 @@ def vortex_schema_bytes(path):
 
 def flat_file(job):
     root, path, rows = job
-    table = read_csv(path, rows)
+    table = read_csv(path, rows) if path else clickbench(rows)
+    name = os.path.relpath(path, root).removesuffix(".csv") if path else CLICKBENCH
     sizes = {}
     with tempfile.TemporaryDirectory(prefix="vortex_cmp_") as work:
-        for name, (write, read) in FORMATS.items():
+        for form, (write, read) in FORMATS.items():
             out = os.path.join(work, "file")
             write(table, out)
-            check(f"{path}: {name}", table, read(out))
-            sizes[name] = os.path.getsize(out)
-    return os.path.relpath(path, root).removesuffix(".csv"), table.num_rows, sizes
+            check(f"{name}: {form}", table, read(out))
+            sizes[form] = os.path.getsize(out)
+    return name, sizes
 
 
 def percent_smaller(size, other):
@@ -257,17 +262,20 @@ def percent_smaller(size, other):
 
 def flat(root, rows):
     paths = sorted(glob.glob(os.path.join(root, "*", "*_data.csv")))
+    if os.environ.get("PROTIUM_PARQUET_PATH"):
+        paths.append(None)
     print(f"### Flat tables: first {rows:,} rows of each file, sizes in MB\n")
     print("| file | " + " | ".join(FORMATS) + " | optimized vs compact |")
     print("|---|" + "---:|" * (len(FORMATS) + 1))
     gains = []
     with concurrent.futures.ProcessPoolExecutor(4) as pool:
-        for name, _, sizes in pool.map(flat_file, [(root, p, rows) for p in paths]):
+        for name, sizes in pool.map(flat_file, [(root, p, rows) for p in paths]):
             gain = percent_smaller(sizes["protium optimized"], sizes["vortex compact"])
-            gains.append(gain)
+            if name != CLICKBENCH:
+                gains.append(gain)
             cells = " | ".join(f"{s / 1e6:.3f}" for s in sizes.values())
             print(f"| {name} | {cells} | {gain:+.1f}% |", flush=True)
-    print(f"\nProtium optimized against Vortex compact: median {np.median(gains):+.1f}%, "
+    print(f"\nProtium optimized against Vortex compact, DoNext files: median {np.median(gains):+.1f}%, "
           f"range {min(gains):+.1f}% to {max(gains):+.1f}% (positive = Protium is smaller)")
 
 
@@ -523,9 +531,6 @@ def parquet_file(job):
                 check(f"{name}: {pair}", table, read(out))
                 sizes[pair].append(os.path.getsize(out))
     return name, sizes
-
-
-CLICKBENCH = "ClickBench hits"
 
 
 def parquet_sizes(root, rows):

@@ -3,3 +3,4 @@
 /tests/data/** -text
 *.protium binary
 *.parquet binary
+*.patch -text
