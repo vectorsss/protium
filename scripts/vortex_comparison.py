@@ -4,14 +4,15 @@
 Vortex's `compact` profile uses the same building blocks as Protium (pcodec for
 numbers, zstd for text), so it is the closest competitor on file size.
 
-Four parts, each run on its own:
+Five parts, each run on its own:
 
   flat     every DoNext CSV as one flat table
   nested   serving-cell rows, each with the list of neighbour cells measured in
            the same scan: the shape of a Measurement Report
   small    the nested table cut into many small files, with the schema stored in
            each file and with the schema kept outside
-  speed    write times with the same number of threads for both formats
+  write    write times with the same number of threads for both formats
+  read     times for reading whole tables and single rows
 
 Every format gets the same Arrow table (`small` hands it to the protium CLI as
 NDJSON, because only the CLI writes files with an external schema). Every
@@ -22,7 +23,8 @@ Usage:
   scripts/vortex_comparison.py flat   <DoNext-dir> [rows_per_file=100000]
   scripts/vortex_comparison.py nested <DoNext-dir> [rows=500000]
   scripts/vortex_comparison.py small  <DoNext-dir>
-  scripts/vortex_comparison.py speed  <DoNext-dir> [rows_per_file=1000000]
+  scripts/vortex_comparison.py write  <DoNext-dir> [rows_per_file=1000000]
+  scripts/vortex_comparison.py read   <DoNext-dir> [rows_per_file=1000000]
 
 Requires: pip install pyarrow numpy fastavro vortex-data, plus pyprotium built
 from python/ in this repository. `small` also needs the protium CLI (cargo build
@@ -266,24 +268,19 @@ def nested(root, rows):
     neighbours = pc.sum(pc.list_value_length(table["neighbors"])).as_py()
     print(f"### Measurement reports: {table.num_rows:,} rows, {with_near:,} with neighbours, "
           f"{neighbours:,} neighbours\n")
-    print("| format | MB | vs vortex compact | write CPU s | read CPU s | read wall s |")
-    print("|---|---:|---:|---:|---:|---:|")
+    print("| format | MB | vs vortex compact |")
+    print("|---|---:|---:|")
     results = []
     with tempfile.TemporaryDirectory(prefix="vortex_cmp_") as work:
         for name, (write, read) in FORMATS.items():
             out = os.path.join(work, "file")
-            _, _, write_cpu = timed(lambda: write(table, out))
-            reads = []
-            for _ in range(3):
-                back, wall, cpu = timed(lambda: read(out))
-                reads.append((cpu, wall))
-            check(name, table, back)
-            results.append((name, os.path.getsize(out), write_cpu, *min(reads)))
-    results.insert(0, ("avro + zstd-3", avro_file(table, avro_schema(table)), None, None, None))
-    compact = next(r[1] for r in results if r[0] == "vortex compact")
-    for name, size, *times in results:
-        cells = " | ".join("" if t is None else f"{t:.2f}" for t in times)
-        print(f"| {name} | {size / 1e6:.2f} | {(size - compact) / compact * 100:+.1f}% | {cells} |")
+            write(table, out)
+            check(name, table, read(out))
+            results.append((name, os.path.getsize(out)))
+    results.insert(0, ("avro + zstd-3", avro_file(table, avro_schema(table))))
+    compact = dict(results)["vortex compact"]
+    for name, size in results:
+        print(f"| {name} | {size / 1e6:.2f} | {(size - compact) / compact * 100:+.1f}% |")
 
 
 def cli(*args):
@@ -352,7 +349,25 @@ def small(root):
                   flush=True)
 
 
-def speed(root, rows):
+def for_each_table(measure, root, rows):
+    """Run `measure` in a new process for each table: memory left over from others changes
+    the times."""
+    context = multiprocessing.get_context("spawn")
+    for name in ["H-Bahn/cell", "Mobile/cell", "Mobile/iperf", "Mobile/latency", REPORTS]:
+        process = context.Process(target=measure, args=(root, rows, name))
+        process.start()
+        process.join()
+        if process.exitcode != 0:
+            sys.exit(f"{name}: failed")
+
+
+def load_table(root, rows, name):
+    if name == REPORTS:
+        return measurement_reports(root, rows // 2).combine_chunks()
+    return read_csv(os.path.join(root, f"{name}_data.csv"), rows).combine_chunks()
+
+
+def write_speed(root, rows):
     """Wall and CPU time of writing, best of three. Both formats may use one thread, or
     eight. `protium, schema given` uses encodings chosen beforehand."""
     print("### Writing: seconds of wall time / CPU time\n")
@@ -360,24 +375,14 @@ def speed(root, rows):
              "protium optimized"]
     print("| table | MB in memory | threads | " + " | ".join(names) + " |")
     print("|---|---:|---:|" + "---:|" * len(names), flush=True)
-    # A new process for each table: memory left over from others changes the times.
-    context = multiprocessing.get_context("spawn")
-    for name in ["H-Bahn/cell", "Mobile/cell", "Mobile/iperf", "Mobile/latency", REPORTS]:
-        process = context.Process(target=speed_of_table, args=(root, rows, name))
-        process.start()
-        process.join()
-        if process.exitcode != 0:
-            sys.exit(f"{name}: failed")
+    for_each_table(write_speed_of, root, rows)
 
 
 REPORTS = "measurement reports"
 
 
-def speed_of_table(root, rows, name):
-    if name == REPORTS:
-        table = measurement_reports(root, rows // 2)
-    else:
-        table = read_csv(os.path.join(root, f"{name}_data.csv"), rows).combine_chunks()
+def write_speed_of(root, rows, name):
+    table = load_table(root, rows, name)
     schema = pyprotium.optimize_schema(table)
     with tempfile.TemporaryDirectory(prefix="vortex_cmp_") as work:
         out = os.path.join(work, "file")
@@ -399,9 +404,52 @@ def speed_of_table(root, rows, name):
                   flush=True)
 
 
+def read_speed(root, rows):
+    """Wall and CPU time of reading a table into Arrow, best of five, and the wall time for
+    a single row with all its columns, on average for 20 random ones."""
+    print("### Reading: milliseconds of wall time / CPU time\n")
+    print("| table | format | MB | 1 thread | 8 threads | one row |")
+    print("|---|---|---:|---:|---:|---:|", flush=True)
+    for_each_table(read_speed_of, root, rows)
+
+
+def read_speed_of(root, rows, name):
+    table = load_table(root, rows, name)
+
+    def parquet_row(path, row):
+        # pyarrow reads whole row groups.
+        return pq.ParquetFile(path).read_row_group(row // STRIPE_ROWS).slice(row % STRIPE_ROWS, 1)
+
+    def vortex_row(path, row):
+        return vortex.open(path).scan(indices=vortex.array(pa.array([row], pa.uint64()))).read_all()
+
+    formats = {
+        "parquet zstd-3": (lambda path, n: pq.read_table(path, use_threads=n > 1), parquet_row),
+        "vortex compact": (lambda path, _: read_vortex(path), vortex_row),
+    }
+    for protium in ["protium default", "protium optimized"]:
+        formats[protium] = (lambda path, n: pyprotium.read_table(path, threads=n),
+                            lambda path, row: pyprotium.read_table(path, row_range=(row, row + 1)))
+    picks = np.random.default_rng(1).integers(0, table.num_rows, 20).tolist()
+    with tempfile.TemporaryDirectory(prefix="vortex_cmp_") as work:
+        out = os.path.join(work, "file")
+        for label, (read, read_row) in formats.items():
+            FORMATS[label][0](table, out)
+            cells = [f"{os.path.getsize(out) / 1e6:.2f}"]
+            for threads in [1, 8]:
+                pa.set_cpu_count(threads)
+                # Vortex's workers come on top of the calling thread.
+                set_worker_threads(threads - 1)
+                times = [timed(lambda: read(out, threads))[1:] for _ in range(5)]
+                cells.append("{:.0f} / {:.0f}".format(*(min(t) * 1e3 for t in zip(*times))))
+            _, wall, _ = timed(lambda: [read_row(out, row) for row in picks])
+            cells.append(f"{wall / len(picks) * 1e3:.1f}")
+            print(f"| {name} | {label} | " + " | ".join(cells) + " |", flush=True)
+
+
 def main():
     parts = {"flat": (flat, 100_000), "nested": (nested, 500_000), "small": (small, None),
-             "speed": (speed, 1_000_000)}
+             "write": (write_speed, 1_000_000), "read": (read_speed, 1_000_000)}
     if len(sys.argv) < 3 or sys.argv[1] not in parts:
         sys.exit(__doc__)
     part, rows = parts[sys.argv[1]]

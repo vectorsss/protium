@@ -117,18 +117,18 @@ pip install pyarrow            # ORC writing needs pyarrow (no Rust ORC writer)
 python3 scripts/donext_format_comparison.py /path/to/DoNext 100000
 ```
 
-Args: `<dataset_dir> [n_rows=100000]`. Both Parquet and Protium are pinned to
-zstd level 3; pyarrow's ORC writer does not expose a zstd level, so the ORC
-column uses Apache ORC's default level (the Parquet comparison is the exact one).
+Args: `<dataset_dir> [n_rows=100000]`. Parquet and Protium use zstd level 3,
+except that Protium's optimizer takes level 7 where that saves enough. pyarrow's ORC
+writer does not expose a zstd level, so the ORC column uses Apache ORC's default level.
 Results are in [`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.5.
 
 ## `vortex_comparison.py` — protium vs Vortex, Parquet and Avro
 
 Compares sizes on the DoNext files as flat tables (`flat`), on nested
-Measurement Reports built from the serving-cell and neighbour tables (`nested`,
-also read and write time), and on many small files with the schema inside and
-outside the file (`small`). `speed` compares write times with the same number of
-threads for both formats. Results are in
+Measurement Reports built from the serving-cell and neighbour tables (`nested`),
+and on many small files with the schema inside and outside the file (`small`).
+`write` and `read` compare times with the same number of threads for all formats.
+Results are in
 [`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.6.
 
 ```bash

@@ -18,22 +18,28 @@ compression framework in Rust with its own file format, `.protium`.
 
 - 🗜️ **Small.** An encoding for every column, chosen by measuring if you like.
 - 🔎 **Queryable.** SQL through DataFusion. `count(*)`, `min` and `max` come from the
-  footer, and filters skip the parts of a file that cannot match.
+  footer, filters skip the parts of a file that cannot match, and single rows are read
+  without decoding the rest.
 - 🔄 **Connected.** Reads and writes CSV, JSON, Avro, Parquet and Arrow, nested data
-  included. The schema comes from the source file.
-- 🛡️ **Checked.** Checksums over the schema, the footer and every column.
+  included. Reads records in BER and DER too, such as the charging records of mobile
+  networks, with the ASN.1 modules that describe them.
+- 📐 **One schema for all files of a kind.** It comes from the source and says how every
+  column is typed and encoded. Values that do not fit are reported, never changed.
+- 🗄️ **Made to be kept.** [A description of every byte](docs/FORMAT.md), and checksums over
+  the schema, the footer and every page.
 
 Sizes in MB, for the first 100,000 rows of real tables:
 
 | Table | csv.zst | Parquet + zstd | Protium | smaller than Parquet |
 |---|---:|---:|---:|---:|
-| 5G measurements (DoNext `H-Bahn/cell_data`) | 4.18 | 3.34 | **1.61** | 52 % |
-| 5G measurements (DoNext `Mobile/cell_data`) | 3.31 | 3.42 | **1.05** | 69 % |
-| Web analytics (ClickBench, 105 columns) | 13.09 | 9.69 | **7.49** | 23 % |
+| 5G measurements (DoNext `H-Bahn/cell_data`) | 4.18 | 3.34 | **1.60** | 52 % |
+| 5G measurements (DoNext `Mobile/cell_data`) | 3.31 | 3.42 | **1.06** | 69 % |
+| Web analytics (ClickBench, 105 columns) | 13.09 | 9.69 | **6.32** | 35 % |
 
-On all 11 DoNext tables Protium is 34 to 85 % smaller than Parquet, and 6 to 38 %
-smaller than Vortex `compact`. [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) has all
-numbers and how to reproduce them.
+These files were written with `--optimize`. On all 11 DoNext tables Protium is 47 to 86 %
+smaller than Parquet, and 7 to 45 % smaller than Vortex `compact`. Reading a whole table
+takes about as much CPU time as with either of them.
+[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) has all numbers and how to reproduce them.
 
 > **Name:** protium is hydrogen-1, the lightest atom.
 >
@@ -106,7 +112,7 @@ That's the end-to-end path. A few things worth knowing:
 - **Columns that repeat together can be stored as one table**: every combination of
   their values, such as operator, frequency and cell ID, is stored once per stripe, with
   a number per row. `--optimize` finds such columns, which made two tables of a public
-  4G/5G scanner dataset 26 to 28 % smaller. `--group operator,frequency,cell_id` names
+  4G/5G scanner dataset 22 and 28 % smaller. `--group operator,frequency,cell_id` names
   them by hand. It is used only in stripes where it saves space; `protium stats` shows
   where.
 - **Choose once, use often**: for many files of the same kind, run `protium
@@ -1056,17 +1062,17 @@ marked with `*`):
 
 ```
 Dataset            Raw      gzip   lz4    zstd    pcodec   protium(zstd)  protium(pco)
-ts_uniform_i64     781 KB   4.9x   1.9x   6.4x    14286x   28571*        7921x
+ts_uniform_i64     781 KB   4.9x   1.9x   6.4x    14286x   25807x*       9091x
 ts_jittered_i64    781 KB   2.5x   1.5x   2.9x    18.4*    11.9x         18.4*
 rsrp_i32           391 KB   3.3x   2.3x   3.5x    5.0*     4.4x          4.5x
 ids_sorted_u32     391 KB   2.9x   1.0x   1.5x    11.4*    8.0x          —
 random_u64         781 KB   1.0x   1.0x   1.0*    1.0x     0.9x          —
-temp_gauge_f64     781 KB   42.7x  19.5x  67.0x   79.1x    139.7*        —
+temp_gauge_f64     781 KB   42.7x  19.5x  67.0x   79.1x    139.5*        —
 stock_prices_f64   781 KB   1.9x   1.4x   2.0*    1.6x     1.9x          —
 random_f64         781 KB   1.1x   1.0x   1.1x    1.2*     1.0x          —
 log_levels_utf8    498 KB   18.8x  4.8x   12.6x   —        29.9x         39.0*
-user_agents_utf8   4.9 MB   23.1x  11.2x  21.3x   —        58.9x         61.6*
-log_messages_utf8  4.7 MB   5.7*   3.6x   5.3x    —        5.4x          —
+user_agents_utf8   4.9 MB   23.1x  11.2x  21.3x   —        59.0x         61.7*
+log_messages_utf8  4.7 MB   5.7*   3.6x   5.3x    —        5.3x          —
 uuids_utf8         3.5 MB   1.7x   1.0x   1.9x    —        1.9*          —
 
 (Multi-tool ties go to the leftmost entry.)
