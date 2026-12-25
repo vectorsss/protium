@@ -2459,7 +2459,7 @@ fn bools_to_bytes(values: &[bool]) -> Vec<u8> {
     values.iter().map(|&b| b as u8).collect()
 }
 
-fn bytes_to_bools(bytes: &[u8], row_count: usize, what: &str) -> Result<Vec<bool>> {
+pub(crate) fn bytes_to_bools(bytes: &[u8], row_count: usize, what: &str) -> Result<Vec<bool>> {
     if bytes.len() != row_count {
         return Err(schema_error(&format!(
             "{what} column length {} != row_count {row_count}",

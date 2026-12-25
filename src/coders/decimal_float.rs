@@ -1,8 +1,10 @@
 use pco::data_types::Number;
 
-use super::pco_chunks::{self, PageReader};
+use super::pco_chunks::{self, Output, PageReader};
 use super::pcodec::Pcodec;
-use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType, EncodedPages};
+use crate::core::coder::{
+    BlockCoder, Coder, CoderKind, ColumnData, DataType, EncodedPages, NumbersMut,
+};
 use crate::core::error::{ProtiumError, Result};
 use crate::core::sections::{
     Paged, push_last_paged, push_paged, push_section, take_paged, take_section,
@@ -143,7 +145,7 @@ fn integer_for<F: Float>(x: F, exponent: i32) -> Option<i64> {
 }
 
 /// `f32` or `f64`. Arithmetic is always done in double precision.
-trait Float: Copy {
+trait Float: Copy + Default {
     fn to_f64(self) -> f64;
     fn from_f64(x: f64) -> Self;
     fn to_bits64(self) -> u64;
@@ -400,22 +402,26 @@ fn split<F: Float>(xs: &[F], layout: Layout) -> Result<Decimals> {
     })
 }
 
-/// The inverse of [`split`], which appends to `out`. `places` is the biased exponent of all
-/// values if they do not have their own.
-fn join<F: Float>(decimals: &Decimals, places: Option<u8>, out: &mut Vec<F>) -> Result<()> {
+/// The inverse of [`split`]. `places` is the biased exponent of all values if they do not have
+/// their own.
+fn join<F: Float>(decimals: &Decimals, places: Option<u8>, out: &mut impl Output<F>) -> Result<()> {
     let Decimals {
         integers,
         exponents,
         positions,
         bits,
     } = decimals;
-    let start = out.len();
+    let out = out
+        .places(integers.len())
+        .ok_or_else(|| corrupt("too many values"))?;
     match places {
         Some(places) => {
             let divisor = *DIVISOR
                 .get(usize::from(places))
                 .ok_or_else(|| corrupt("exponent out of range"))?;
-            out.extend(integers.iter().map(|&m| F::from_f64(m as f64 / divisor)));
+            for (out, &m) in out.iter_mut().zip(integers) {
+                *out = F::from_f64(m as f64 / divisor);
+            }
         }
         None => {
             if exponents.len() != integers.len()
@@ -423,16 +429,16 @@ fn join<F: Float>(decimals: &Decimals, places: Option<u8>, out: &mut Vec<F>) -> 
             {
                 return Err(corrupt("exponents do not match the values"));
             }
-            let values = integers.iter().zip(exponents);
-            out.extend(values.map(|(&m, &e)| F::from_f64(decode_one(m, e as usize))));
+            for ((out, &m), &e) in out.iter_mut().zip(integers).zip(exponents) {
+                *out = F::from_f64(decode_one(m, e as usize));
+            }
         }
     }
     if bits.len() != positions.len() {
         return Err(corrupt("exceptions do not match their positions"));
     }
-    let values = &mut out[start..];
     for (&position, &bits) in positions.iter().zip(bits) {
-        let slot = values
+        let slot = out
             .get_mut(position as usize)
             .ok_or_else(|| corrupt("exception out of range"))?;
         *slot = F::from_bits64(bits).ok_or_else(|| corrupt("exception is not an f32"))?;
@@ -460,7 +466,7 @@ fn encode_decimals<F: Float>(xs: &[F], layout: Layout) -> Result<(Vec<u8>, usize
     Ok((out, decimals.positions.len()))
 }
 
-fn decode_decimals<F: Float>(layout: u8, mut src: &[u8]) -> Result<Vec<F>> {
+fn decode_decimals<F: Float>(layout: u8, mut src: &[u8], out: &mut impl Output<F>) -> Result<()> {
     // Either one exponent for all values, or one for each.
     let places = take_places(layout, &mut src)?;
     let exponents = match places {
@@ -478,9 +484,7 @@ fn decode_decimals<F: Float>(layout: u8, mut src: &[u8]) -> Result<Vec<F>> {
         positions,
         bits,
     };
-    let mut out = Vec::with_capacity(decimals.integers.len());
-    join(&decimals, places, &mut out)?;
-    Ok(out)
+    join(&decimals, places, out)
 }
 
 /// The biased exponent of all values, or `None` for a layout where each has its own.
@@ -517,13 +521,14 @@ fn encode_decimal_pages(pages: &[Decimals], layout: Layout) -> Result<Paged> {
     Ok(out)
 }
 
-/// The values of some pages, or all of them joined.
-fn decode_decimal_pages<'a, F: Float>(
+/// Decode some pages, and pass each to `join` with the biased exponent of all values if they
+/// do not have their own.
+fn decode_decimal_pages<'a>(
     layout: u8,
     mut shared: &'a [u8],
-    mut pages: Vec<&'a [u8]>,
-    joined: bool,
-) -> Result<Vec<Vec<F>>> {
+    pages: &'a [ColumnData],
+    mut join: impl FnMut(&Decimals, Option<u8>) -> Result<()>,
+) -> Result<()> {
     fn paged<'a, T: Number>(
         shared: &mut &'a [u8],
         pages: &mut [&'a [u8]],
@@ -531,6 +536,8 @@ fn decode_decimal_pages<'a, F: Float>(
         let (shared, pages) = take_paged(ID, shared, pages)?;
         Ok(pco_chunks::decompress_pages(ID, shared, &pages)?.into_iter())
     }
+    let pages = pages.iter().map(|page| page.as_bytes(ID));
+    let mut pages: Vec<&[u8]> = pages.collect::<Result<_>>()?;
     let places = take_places(layout, &mut shared)?;
     let mut exponents = match places {
         Some(_) => None,
@@ -540,7 +547,6 @@ fn decode_decimal_pages<'a, F: Float>(
     let mut bits = paged(&mut shared, &mut pages)?;
     let mut integers = PageReader::new(ID, shared)?;
 
-    let mut out: Vec<Vec<F>> = Vec::new();
     let mut decimals = Decimals::default();
     for page in &pages {
         decimals.integers.clear();
@@ -551,39 +557,56 @@ fn decode_decimal_pages<'a, F: Float>(
             .unwrap_or_default();
         decimals.positions = positions.next().unwrap_or_default();
         decimals.bits = bits.next().unwrap_or_default();
-        if out.is_empty() || !joined {
-            // The other pages have as many values, or fewer.
-            let pages = if joined { pages.len() } else { 1 };
-            out.push(Vec::with_capacity(decimals.integers.len() * pages));
-        }
-        if let Some(out) = out.last_mut() {
-            join(&decimals, places, out)?;
-        }
+        join(&decimals, places)?;
     }
+    Ok(())
+}
+
+/// The values of every page.
+fn decode_each<F: Float>(layout: u8, shared: &[u8], pages: &[ColumnData]) -> Result<Vec<Vec<F>>> {
+    let mut out = Vec::with_capacity(pages.len());
+    decode_decimal_pages(layout, shared, pages, |decimals, places| {
+        let mut page = Vec::new();
+        join(decimals, places, &mut page)?;
+        out.push(page);
+        Ok(())
+    })?;
     Ok(out)
 }
 
-impl DecimalFloat {
-    fn decode_decimals(
-        &self,
-        layout: u8,
-        shared: &[u8],
-        pages: &[ColumnData],
-        joined: bool,
-    ) -> Result<Vec<ColumnData>> {
-        let pages = pages.iter().map(|page| page.as_bytes(ID));
-        let pages = pages.collect::<Result<_>>()?;
-        Ok(match self.data_type {
-            DataType::F32 => {
-                let pages = decode_decimal_pages(layout, shared, pages, joined)?;
-                pages.into_iter().map(ColumnData::F32).collect()
-            }
-            _ => {
-                let pages = decode_decimal_pages(layout, shared, pages, joined)?;
-                pages.into_iter().map(ColumnData::F64).collect()
-            }
-        })
+/// The values of all pages, one after the other.
+fn decode_all<F: Float>(layout: u8, shared: &[u8], pages: &[ColumnData]) -> Result<Vec<F>> {
+    let mut out = Vec::new();
+    decode_decimal_pages(layout, shared, pages, |decimals, places| {
+        if out.is_empty() {
+            // The other pages have as many values, or fewer.
+            out.reserve_exact(decimals.integers.len() * pages.len());
+        }
+        join(decimals, places, &mut out)
+    })?;
+    Ok(out)
+}
+
+/// Fill `out` with the values of all pages. If they share nothing, every page is a block.
+fn decode_into<F: Float>(shared: &[u8], pages: &[ColumnData], mut out: &mut [F]) -> Result<()> {
+    if let Some((&layout, shared)) = shared.split_first() {
+        decode_decimal_pages(layout, shared, pages, |decimals, places| {
+            join(decimals, places, &mut out)
+        })?;
+    } else {
+        for page in pages {
+            let (&layout, body) = split_layout(page.as_bytes(ID)?)?;
+            decode_decimals(layout, body, &mut out)?;
+        }
     }
+    match out {
+        [] => Ok(()),
+        _ => Err(corrupt("too few values")),
+    }
+}
+
+fn split_layout(src: &[u8]) -> Result<(&u8, &[u8])> {
+    src.split_first().ok_or_else(|| corrupt("empty input"))
 }
 
 fn compress<T: Number>(values: &[T]) -> Result<Vec<u8>> {
@@ -628,13 +651,18 @@ impl BlockCoder for DecimalFloat {
 
     fn decode_block(&self, input: &ColumnData) -> Result<ColumnData> {
         let src = input.as_bytes(ID)?;
-        let (&layout, body) = src.split_first().ok_or_else(|| corrupt("empty input"))?;
+        let (&layout, body) = split_layout(src)?;
         if layout == PLAIN {
             return self.plain.decode_block(&ColumnData::Bytes(body.to_vec()));
         }
+        fn decoded<F: Float>(layout: u8, body: &[u8]) -> Result<Vec<F>> {
+            let mut out = Vec::new();
+            decode_decimals(layout, body, &mut out)?;
+            Ok(out)
+        }
         Ok(match self.data_type {
-            DataType::F32 => ColumnData::F32(decode_decimals(layout, body)?),
-            _ => ColumnData::F64(decode_decimals(layout, body)?),
+            DataType::F32 => ColumnData::F32(decoded(layout, body)?),
+            _ => ColumnData::F64(decoded(layout, body)?),
         })
     }
 
@@ -658,7 +686,16 @@ impl BlockCoder for DecimalFloat {
         if layout == PLAIN {
             return self.plain.decode_pages(body, pages);
         }
-        self.decode_decimals(layout, body, pages, false)
+        Ok(match self.data_type {
+            DataType::F32 => {
+                let pages = decode_each(layout, body, pages)?;
+                pages.into_iter().map(ColumnData::F32).collect()
+            }
+            _ => {
+                let pages = decode_each(layout, body, pages)?;
+                pages.into_iter().map(ColumnData::F64).collect()
+            }
+        })
     }
 
     fn decode_joined(&self, shared: &[u8], pages: &[ColumnData]) -> Result<ColumnData> {
@@ -670,7 +707,26 @@ impl BlockCoder for DecimalFloat {
         if layout == PLAIN {
             return self.plain.decode_joined(body, pages);
         }
-        let mut all = self.decode_decimals(layout, body, pages, true)?;
-        all.pop().ok_or_else(|| corrupt("no pages"))
+        Ok(match self.data_type {
+            DataType::F32 => ColumnData::F32(decode_all(layout, body, pages)?),
+            _ => ColumnData::F64(decode_all(layout, body, pages)?),
+        })
+    }
+
+    fn decode_into(&self, shared: &[u8], pages: &[ColumnData], out: NumbersMut<'_>) -> Result<()> {
+        if shared.first() == Some(&PLAIN) {
+            return self.plain.decode_into(&shared[1..], pages, out);
+        }
+        // Without anything shared, a page can be plain.
+        let mut plain = false;
+        for page in pages.iter().filter(|_| shared.is_empty()) {
+            plain |= page.as_bytes(ID)?.first() == Some(&PLAIN);
+        }
+        match out {
+            _ if plain => out.copy_from(&self.decode_joined(shared, pages)?),
+            NumbersMut::F32(out) => decode_into(shared, pages, out),
+            NumbersMut::F64(out) => decode_into(shared, pages, out),
+            _ => Err(self.wrong_type()),
+        }
     }
 }

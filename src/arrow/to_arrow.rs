@@ -297,6 +297,35 @@ fn spread<T: Copy + Default>(values: Vec<T>, rows: Option<Rows>) -> Result<Vec<T
     Ok(out)
 }
 
+/// Like [`spread`], but writes to `out`, which must have only defaults.
+pub(super) fn spread_into<T: Copy + Default>(
+    present: &[bool],
+    values: &[T],
+    out: &mut [T],
+) -> Result<()> {
+    if out.len() != present.len() {
+        return Err(format_error("the rows do not fill their room"));
+    }
+    let mut rest = out;
+    for (present, values) in blocks(present, values)? {
+        let Some(out) = rest.split_off_mut(..present.len()) else {
+            break;
+        };
+        if values.len() == present.len() {
+            out.copy_from_slice(values);
+        } else if !values.is_empty() {
+            let mut next = 0;
+            // Without branches, as in `spread`.
+            for (out, &present) in out.iter_mut().zip(present) {
+                let value = values.get(next).copied().unwrap_or_default();
+                next += usize::from(present);
+                *out = if present { value } else { T::default() };
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Cut `present` into blocks, with the `values` of each. Values and nulls often come in long
 /// runs, so that many blocks have only one of the two.
 fn blocks<'a, T>(
@@ -326,7 +355,7 @@ fn nulls(rows: Option<Rows>) -> Option<NullBuffer> {
 }
 
 /// Eight values per byte, the first one in the lowest bit.
-fn bits(values: &[bool]) -> BooleanBuffer {
+pub(super) fn bits(values: &[bool]) -> BooleanBuffer {
     let byte = |values: &[bool; 8]| {
         // The product has the lowest bit of byte `i` at bit `56 + i`.
         let lowest_bits = u64::from_le_bytes(values.map(u8::from));

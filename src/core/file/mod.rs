@@ -73,6 +73,8 @@ pub use super::footer_stats::{
     bloom_might_contain, filter_might_contain_mmv, min_max_value_to_hash_bytes,
 };
 pub use reader::{FileMetadata, ProtiumReader};
+#[cfg(feature = "arrow")]
+pub(crate) use reader::{Numbers, number_type};
 pub use writer::ProtiumWriter;
 
 /// How many rows per stripe suit most data: what the `protium` command uses by default.

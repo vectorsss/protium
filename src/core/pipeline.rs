@@ -1,5 +1,7 @@
 use std::fmt;
 
+#[cfg(feature = "arrow")]
+use super::coder::NumbersMut;
 use super::coder::{AccessPattern, CoderKind, ColumnData, DataType, StageCoder};
 use super::error::{ProtiumError, Result};
 use super::sections::{push_section, take_section};
@@ -185,6 +187,24 @@ impl Pipeline {
         };
         let pages = decode_stages(stages, &mut shared, pages)?;
         first.decode_joined(shared.pop().unwrap_or_default(), &pages)
+    }
+
+    /// Like [`decode_joined`](Pipeline::decode_joined), but writes the values to `out`, which
+    /// they must fill.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn decode_into(
+        &self,
+        shared: &[u8],
+        pages: Vec<Vec<u8>>,
+        out: NumbersMut<'_>,
+    ) -> Result<()> {
+        let Some((StageCoder::Block(first), stages)) = self.stages.split_first() else {
+            return out.copy_from(&self.decode_joined(shared, pages)?);
+        };
+        let mut shared = split_shared(shared, self.block_stages())?;
+        let pages = pages.into_iter().map(ColumnData::Bytes).collect();
+        let pages = decode_stages(stages, &mut shared, pages)?;
+        first.decode_into(shared.pop().unwrap_or_default(), &pages, out)
     }
 
     fn block_stages(&self) -> usize {

@@ -1,9 +1,12 @@
 use pco::ChunkConfig;
 
 use super::pco_chunks::{
-    self, compress, compress_pages, decompress, decompress_joined, decompress_pages,
+    self, compress, compress_pages, decompress, decompress_into, decompress_joined,
+    decompress_pages,
 };
-use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType, EncodedPages};
+use crate::core::coder::{
+    BlockCoder, Coder, CoderKind, ColumnData, DataType, EncodedPages, NumbersMut, for_numbers,
+};
 use crate::core::error::{ProtiumError, Result};
 
 const ID: &str = "pcodec";
@@ -137,5 +140,13 @@ impl BlockCoder for Pcodec {
         Ok(with_variant!(self.data_type, Numbers => {
             Numbers(decompress_joined(ID, shared, &pages)?)
         }))
+    }
+
+    fn decode_into(&self, shared: &[u8], pages: &[ColumnData], out: NumbersMut<'_>) -> Result<()> {
+        if out.data_type() != self.data_type {
+            return Err(self.wrong_type());
+        }
+        let pages = all_bytes(pages)?;
+        for_numbers!(out, values => decompress_into(ID, shared, &pages, values))
     }
 }

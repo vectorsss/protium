@@ -37,7 +37,7 @@ schema-csv = ["dep:csv"]
 schema-json = []
 schema-asn1 = []
 schema-parquet = ["dep:parquet"]
-arrow = ["dep:arrow"]
+arrow = ["dep:arrow", "dep:bytes", "dep:memmap2", "dep:zerocopy"]
 # DataFusion SQL query support. Enables `protium::sql::ProtiumTableProvider`.
 # Requires arrow (transitively). Uses datafusion 47.x which pins arrow ^55.
 # Only core features enabled: no parquet, no jit, no compression extras.
@@ -68,6 +68,10 @@ csv = { version = "1", optional = true }
 parquet = { version = "58", default-features = false, features = ["snap", "zstd", "lz4"], optional = true }
 apache-avro = { version = "0.21", default-features = false, optional = true }
 arrow = { version = "55", default-features = false, optional = true }
+# Memory for large tables, see `src/arrow/memory.rs`.
+bytes = { version = "1.9", optional = true }
+memmap2 = { version = "0.9.5", optional = true }
+zerocopy = { version = "0.8", default-features = false, optional = true }
 async-trait = { version = "0.1", optional = true }
 futures-core = { version = "0.3", default-features = false, optional = true }
 # Runs the queries of `protium sql`.

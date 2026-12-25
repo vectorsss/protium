@@ -60,6 +60,7 @@
 //! variants (`Nullable`, `List`, etc.).
 
 pub mod from_arrow;
+mod memory;
 mod read;
 pub mod schema;
 pub mod to_arrow;
