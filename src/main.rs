@@ -21,7 +21,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 mod cli;
 
@@ -91,101 +91,7 @@ enum Commands {
     ///   protium convert data.csv -o data.protium --catalog /path/to/catalog
     ///   protium convert cdr.ber -o cdr.protium --asn1 GPRSChargingDataTypes.asn --asn1 modules/
     #[command(arg_required_else_help = true)]
-    Convert {
-        /// Input file
-        input: PathBuf,
-        /// JSON schema file to use for encoding (inferred if omitted; only applies when converting TO .protium)
-        ///
-        /// If a value does not fit its type in the schema, the column gets a type that
-        /// all values fit, and a warning says so. Columns that the schema does not have
-        /// are left out, also with a warning.
-        #[arg(long, value_name = "SCHEMA.json")]
-        schema: Option<PathBuf>,
-        /// Treat the schema as a contract: fail if a value does not fit its type, or if
-        /// the input has columns that the schema does not have. No output is written then.
-        #[arg(long, requires = "schema")]
-        strict_schema: bool,
-        /// Choose the encodings by measuring them on the first rows of the input,
-        /// for smaller files. Same as `optimize-schema` followed by `--schema`,
-        /// but measures on one stripe (10,000 to 131,072 rows). To convert many
-        /// files of the same kind, run `optimize-schema` once instead.
-        /// Also finds columns that repeat together, as if given with `--group`, if that
-        /// makes the sample at least 0.5 % smaller.
-        /// Has no effect when exporting from .protium.
-        #[arg(long, conflicts_with = "schema")]
-        optimize: bool,
-        /// Output file path
-        #[arg(short = 'o', long, value_name = "OUTPUT")]
-        output: PathBuf,
-        /// Override the source format (csv, json, parquet, avro, avsc, ber, protium)
-        #[arg(long, value_name = "FMT")]
-        from: Option<String>,
-        /// Override the destination format (csv, json, parquet, avro, protium)
-        #[arg(long, value_name = "FMT")]
-        to: Option<String>,
-        /// Catalog directory for catalog-mode output or resolving a catalog-mode input
-        #[arg(long, value_name = "DIR")]
-        catalog: Option<PathBuf>,
-        /// CSV-only: error on List/Map/Union types instead of JSON-stringifying them.
-        /// Struct types always flatten to dotted columns regardless of this flag.
-        #[arg(long)]
-        csv_strict: bool,
-        /// Split the output into stripes of at most N rows each. The default is 131072.
-        /// With 0 all rows are in one stripe, which needs memory for all of them. Has no
-        /// effect when exporting from .protium.
-        #[arg(long, value_name = "N")]
-        stripe_rows: Option<usize>,
-        /// Columns to write Bloom filters for, comma-separated. SQL queries of the
-        /// form `WHERE col = x` then skip stripes without the value. Worth it for
-        /// columns with many distinct values that are looked up by value, such as
-        /// subscriber IDs; costs about 1.2 bytes per distinct value per stripe.
-        /// Only when converting TO .protium.
-        #[arg(long, value_name = "COLUMNS", value_delimiter = ',')]
-        bloom: Vec<String>,
-        /// Columns that repeat together, comma-separated, such as
-        /// `operator,frequency,cell_id`. Their distinct combinations are stored once,
-        /// with a number per row, in the stripes where that is smaller. Can be given
-        /// several times, for other columns. Replaces the groups that `--optimize`
-        /// or `--schema` has. Reading one of the columns alone gets a
-        /// little slower. Only for converting TO .protium.
-        #[arg(long, value_name = "COLUMNS")]
-        group: Vec<String>,
-        /// CSV field delimiter (single ASCII character). Default: ','.
-        /// Use ';' for European-style CSV. Ignored for non-CSV inputs.
-        #[arg(long, value_name = "CHAR", default_value = ",")]
-        delimiter: String,
-        /// A text in CSV inputs that means null, such as `-` or `-999`, so that a column
-        /// of numbers stays one. Can be given several times. Replaces the default, which
-        /// is NULL, null and NA, or the texts that `--schema` has. The empty text always
-        /// means null. Nulls are exported as the empty text.
-        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
-        null_value: Vec<String>,
-        /// ASN.1 modules that describe a BER input: a file, or a directory of .asn /
-        /// .asn1 files. Can be given several times; start with the module that defines
-        /// the records.
-        #[arg(long, value_name = "PATH")]
-        asn1: Vec<PathBuf>,
-        /// The ASN.1 type of the records in a BER input. A CHOICE, such as GPRSRecord,
-        /// reads files with several kinds of records, into one column. Not needed if
-        /// the first module has only one type that no other type uses.
-        #[arg(long = "type", value_name = "NAME")]
-        type_name: Option<String>,
-        /// Leave out records and components of a BER input that the ASN.1 modules do
-        /// not define, and print how many. Without this flag they are an error.
-        #[arg(long)]
-        skip_unknown: bool,
-        /// ASN.1 types to keep as bytes, comma-separated. By default the times and
-        /// numbers of 3GPP in a BER input, such as TimeStamp, IMSI and MSISDN, become
-        /// datetimes and text, and a value that is not valid is an error.
-        #[arg(long, value_name = "TYPES", value_delimiter = ',')]
-        raw: Vec<String>,
-        /// Write a file for every kind of record in a BER input: `-o cdr.protium` gives
-        /// `cdr.sGWRecord.protium`, `cdr.pGWRecord.protium` and so on, with a column per component.
-        /// Without this flag, all records are in one file with one column. Needs a type
-        /// that is a CHOICE.
-        #[arg(long, conflicts_with = "schema")]
-        split: bool,
-    },
+    Convert(Box<ConvertArgs>),
 
     /// Infer a Tier-1 default schema from an input file and emit it as JSON.
     ///
@@ -366,6 +272,104 @@ enum Commands {
     },
 }
 
+// The arguments of `Commands::Convert`. clap shows doc comments, so this is not one.
+#[derive(Args)]
+struct ConvertArgs {
+    /// Input file
+    input: PathBuf,
+    /// JSON schema file to use for encoding (inferred if omitted; only applies when converting TO .protium)
+    ///
+    /// If a value does not fit its type in the schema, the column gets a type that
+    /// all values fit, and a warning says so. Columns that the schema does not have
+    /// are left out, also with a warning.
+    #[arg(long, value_name = "SCHEMA.json")]
+    schema: Option<PathBuf>,
+    /// Treat the schema as a contract: fail if a value does not fit its type, or if
+    /// the input has columns that the schema does not have. No output is written then.
+    #[arg(long, requires = "schema")]
+    strict_schema: bool,
+    /// Choose the encodings by measuring them on the first rows of the input,
+    /// for smaller files. Same as `optimize-schema` followed by `--schema`,
+    /// but measures on one stripe (10,000 to 131,072 rows). To convert many
+    /// files of the same kind, run `optimize-schema` once instead.
+    /// Also finds columns that repeat together, as if given with `--group`, if that
+    /// makes the sample at least 0.5 % smaller.
+    /// Has no effect when exporting from .protium.
+    #[arg(long, conflicts_with = "schema")]
+    optimize: bool,
+    /// Output file path
+    #[arg(short = 'o', long, value_name = "OUTPUT")]
+    output: PathBuf,
+    /// Override the source format (csv, json, parquet, avro, avsc, ber, protium)
+    #[arg(long, value_name = "FMT")]
+    from: Option<String>,
+    /// Override the destination format (csv, json, parquet, avro, protium)
+    #[arg(long, value_name = "FMT")]
+    to: Option<String>,
+    /// Catalog directory for catalog-mode output or resolving a catalog-mode input
+    #[arg(long, value_name = "DIR")]
+    catalog: Option<PathBuf>,
+    /// CSV-only: error on List/Map/Union types instead of JSON-stringifying them.
+    /// Struct types always flatten to dotted columns regardless of this flag.
+    #[arg(long)]
+    csv_strict: bool,
+    /// Split the output into stripes of at most N rows each. The default is 131072.
+    /// With 0 all rows are in one stripe, which needs memory for all of them. Has no
+    /// effect when exporting from .protium.
+    #[arg(long, value_name = "N")]
+    stripe_rows: Option<usize>,
+    /// Columns to write Bloom filters for, comma-separated. SQL queries of the
+    /// form `WHERE col = x` then skip stripes without the value. Worth it for
+    /// columns with many distinct values that are looked up by value, such as
+    /// subscriber IDs; costs about 1.2 bytes per distinct value per stripe.
+    /// Only when converting TO .protium.
+    #[arg(long, value_name = "COLUMNS", value_delimiter = ',')]
+    bloom: Vec<String>,
+    /// Columns that repeat together, comma-separated, such as
+    /// `operator,frequency,cell_id`. Their distinct combinations are stored once,
+    /// with a number per row, in the stripes where that is smaller. Can be given
+    /// several times, for other columns. Replaces the groups that `--optimize`
+    /// or `--schema` has. Reading one of the columns alone gets a
+    /// little slower. Only for converting TO .protium.
+    #[arg(long, value_name = "COLUMNS")]
+    group: Vec<String>,
+    /// CSV field delimiter (single ASCII character). Default: ','.
+    /// Use ';' for European-style CSV. Ignored for non-CSV inputs.
+    #[arg(long, value_name = "CHAR", default_value = ",")]
+    delimiter: String,
+    /// A text in CSV inputs that means null, such as `-` or `-999`, so that a column
+    /// of numbers stays one. Can be given several times. Replaces the default, which
+    /// is NULL, null and NA, or the texts that `--schema` has. The empty text always
+    /// means null. Nulls are exported as the empty text.
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    null_value: Vec<String>,
+    /// ASN.1 modules that describe a BER input: a file, or a directory of .asn /
+    /// .asn1 files. Can be given several times; start with the module that defines
+    /// the records.
+    #[arg(long, value_name = "PATH")]
+    asn1: Vec<PathBuf>,
+    /// The ASN.1 type of the records in a BER input. A CHOICE, such as GPRSRecord,
+    /// reads files with several kinds of records, into one column. Not needed if
+    /// the first module has only one type that no other type uses.
+    #[arg(long = "type", value_name = "NAME")]
+    type_name: Option<String>,
+    /// Leave out records and components of a BER input that the ASN.1 modules do
+    /// not define, and print how many. Without this flag they are an error.
+    #[arg(long)]
+    skip_unknown: bool,
+    /// ASN.1 types to keep as bytes, comma-separated. By default the times and
+    /// numbers of 3GPP in a BER input, such as TimeStamp, IMSI and MSISDN, become
+    /// datetimes and text, and a value that is not valid is an error.
+    #[arg(long, value_name = "TYPES", value_delimiter = ',')]
+    raw: Vec<String>,
+    /// Write a file for every kind of record in a BER input: `-o cdr.protium` gives
+    /// `cdr.sGWRecord.protium`, `cdr.pGWRecord.protium` and so on, with a column per component.
+    /// Without this flag, all records are in one file with one column. Needs a type
+    /// that is a CHOICE.
+    #[arg(long, conflicts_with = "schema")]
+    split: bool,
+}
+
 /// Operations on a schema catalog directory.
 #[derive(Subcommand)]
 enum CatalogOp {
@@ -395,50 +399,31 @@ enum CatalogOp {
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
-        Commands::Convert {
-            input,
-            schema,
-            strict_schema,
-            optimize,
-            output,
-            from,
-            to,
-            catalog,
-            csv_strict,
-            stripe_rows,
-            bloom,
-            group,
-            delimiter,
-            null_value,
-            asn1,
-            type_name,
-            skip_unknown,
-            raw,
-            split,
-        } => parse_delimiter(&delimiter).and_then(|delim| {
+        Commands::Convert(args) => parse_delimiter(&args.delimiter).and_then(|delim| {
             cli::convert::run(cli::convert::ConvertOptions {
-                input: &input,
-                schema_path: schema.as_deref(),
-                strict_schema,
-                optimize,
-                output: &output,
-                from_flag: from.as_deref(),
-                to_flag: to.as_deref(),
-                catalog_dir: catalog.as_deref(),
-                csv_strict,
-                stripe_rows,
-                bloom: &bloom,
-                groups: &group
+                input: &args.input,
+                schema_path: args.schema.as_deref(),
+                strict_schema: args.strict_schema,
+                optimize: args.optimize,
+                output: &args.output,
+                from_flag: args.from.as_deref(),
+                to_flag: args.to.as_deref(),
+                catalog_dir: args.catalog.as_deref(),
+                csv_strict: args.csv_strict,
+                stripe_rows: args.stripe_rows,
+                bloom: &args.bloom,
+                groups: &args
+                    .group
                     .iter()
                     .map(|names| names.split(',').map(str::to_owned).collect())
                     .collect::<Vec<_>>(),
                 delimiter: delim,
-                null_values: &null_value,
-                asn1: &asn1,
-                type_name: type_name.as_deref(),
-                skip_unknown,
-                raw: &raw,
-                split,
+                null_values: &args.null_value,
+                asn1: &args.asn1,
+                type_name: args.type_name.as_deref(),
+                skip_unknown: args.skip_unknown,
+                raw: &args.raw,
+                split: args.split,
             })
         }),
         Commands::InferSchema {
