@@ -33,7 +33,7 @@
 //! reads only the requested columns from disk — Protium's existing
 //! column-pruning machinery handles the byte-level work.
 //!
-//! # Filter pushdown (stripe-level)
+//! # Filter pushdown
 //!
 //! All filters are reported as `TableProviderFilterPushDown::Inexact`.
 //! DataFusion applies every filter in memory after the scan to guarantee
@@ -45,9 +45,10 @@
 //! proven to contain no matching rows are skipped without reading their body
 //! bytes, yielding a near-instant result when all stripes are prunable.
 //!
-//! This is stripe-level (coarse) pruning — within a kept stripe, rows are
-//! still filtered in memory by DataFusion.  This is why `Inexact` is returned
-//! rather than `Exact`.
+//! In the other stripes, the columns that the filters need are read first, the
+//! smallest before the others.  Pages where no row matches are left out when further
+//! columns are read, so a query for a few rows decodes little more than its filter
+//! columns.  `EXPLAIN ANALYZE` shows how many stripes and pages were left out.
 //!
 //! # Async I/O
 //!
@@ -60,6 +61,7 @@
 //! [`PruningPredicate`]: ::datafusion::physical_optimizer::pruning::PruningPredicate
 
 pub mod exec;
+mod filter;
 pub mod pruning;
 
 pub use exec::ProtiumExec;
@@ -85,6 +87,7 @@ use crate::arrow::{decode_dictionaries, schema_to_arrow};
 use crate::core::file::FileMetadata;
 use crate::core::registry::CoderRegistry;
 use crate::core::schema::Schema as ProtiumSchema;
+use crate::sql::filter::Condition;
 use crate::sql::pruning::{ColumnCache, min_max_to_scalar};
 
 /// DataFusion [`TableProvider`] for a `.protium` file.
@@ -251,6 +254,25 @@ impl ProtiumTableProvider {
         }
     }
 
+    /// Conditions on small columns first: if they rule out pages, less of the large ones
+    /// needs to be read.
+    fn in_best_order(&self, mut conditions: Vec<Condition>) -> Vec<Condition> {
+        // Without columns, there is nothing to read before the condition is checked.
+        conditions.retain(|condition| !condition.columns().is_empty());
+        if conditions.len() > 1
+            && let Ok(file) = std::fs::File::open(&self.path)
+            && let Ok(mut reader) = crate::ProtiumReader::from_metadata(file, self.metadata.clone())
+        {
+            conditions.sort_by_cached_key(|condition| {
+                let names = condition.columns().iter();
+                let names = names.map(|&column| &self.metadata.schema().columns[column].name);
+                let sizes = names.map(|name| reader.column_bytes(name).unwrap_or(u64::MAX));
+                sizes.fold(0, u64::saturating_add)
+            });
+        }
+        conditions
+    }
+
     /// The Protium schema as read from the `.protium` file header.
     pub fn protium_schema(&self) -> &ProtiumSchema {
         self.metadata.schema()
@@ -337,6 +359,7 @@ impl TableProvider for ProtiumTableProvider {
         // If PruningPredicate construction or evaluation fails for any filter
         // we conservatively keep all stripes (never drops rows incorrectly).
         let mut keep: Vec<bool> = vec![true; self.stripe_count.max(1)];
+        let mut conditions = Vec::new();
 
         if self.stripe_count > 0 && !filters.is_empty() {
             // Build a DFSchema from the Arrow schema (unqualified, no table alias).
@@ -349,6 +372,7 @@ impl TableProvider for ProtiumTableProvider {
                         Ok(e) => e,
                         Err(_) => continue, // unsupported expr — keep all
                     };
+                    conditions.extend(Condition::new(Arc::clone(&phys_expr), &self.arrow_schema));
                     // Build and evaluate the PruningPredicate.
                     let pp = match PruningPredicate::try_new(
                         phys_expr,
@@ -395,7 +419,8 @@ impl TableProvider for ProtiumTableProvider {
             Some(keep_stripes),
             self.metadata.clone(),
             statistics,
-        );
+        )
+        .with_conditions(self.in_best_order(conditions));
 
         Ok(Arc::new(exec))
     }

@@ -78,6 +78,12 @@ impl FileMetadata {
     pub fn row_count(&self) -> u64 {
         self.0.footer.row_counts.iter().sum()
     }
+
+    /// The number of rows in every page of a stripe but the last.
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn page_rows(&self) -> usize {
+        self.0.footer.page_rows
+    }
 }
 
 impl fmt::Debug for FileMetadata {
@@ -668,13 +674,14 @@ impl<R: Read + Seek> ProtiumReader<R> {
             let to = rows.end.clamp(start, start + count) - start;
             start += count;
             if from < to {
-                pieces.push(self.read_stripe_rows(column, stripe, from as usize..to as usize)?);
+                let rows = from as usize..to as usize;
+                pieces.push(self.read_ranges(column, stripe, std::slice::from_ref(&rows))?);
             }
         }
         if pieces.is_empty() {
-            return self.read_stripe_rows(column, 0, 0..0);
+            return self.read_ranges(column, 0, &[]);
         }
-        self.join_stripes(column, pieces)
+        self.join_pieces(column, pieces)
     }
 
     /// Read a logical column across *all* stripes, concatenating results.
@@ -699,10 +706,10 @@ impl<R: Read + Seek> ProtiumReader<R> {
         for s_idx in 0..stripe_count {
             pieces.push(self.read_column_piece(idx, s_idx)?);
         }
-        self.join_stripes(idx, pieces)
+        self.join_pieces(idx, pieces)
     }
 
-    fn join_stripes(&self, column: usize, mut pieces: Vec<LogicalColumn>) -> Result<LogicalColumn> {
+    fn join_pieces(&self, column: usize, mut pieces: Vec<LogicalColumn>) -> Result<LogicalColumn> {
         if pieces.len() == 1
             && let Some(piece) = pieces.pop()
         {
@@ -915,16 +922,19 @@ impl<R: Read + Seek> ProtiumReader<R> {
 
     fn read_column_piece(&mut self, col_idx: usize, stripe_idx: usize) -> Result<LogicalColumn> {
         let rows = self.meta.footer.row_counts[stripe_idx] as usize;
-        self.read_stripe_rows(col_idx, stripe_idx, 0..rows)
+        self.read_ranges(col_idx, stripe_idx, std::slice::from_ref(&(0..rows)))
     }
 
-    /// Read some rows of a column in one stripe, which must have them.
-    fn read_stripe_rows(
+    /// Read some rows of a column in one stripe, which must have them. The ranges must be
+    /// in order and must not overlap.
+    pub(crate) fn read_ranges(
         &mut self,
         col_idx: usize,
         stripe_idx: usize,
-        rows: Range<usize>,
+        ranges: &[Range<usize>],
     ) -> Result<LogicalColumn> {
+        let ranges = || ranges.iter().filter(|rows| !rows.is_empty());
+        let count: usize = ranges().map(|rows| rows.len()).sum();
         let meta = Arc::clone(&self.meta);
         let location = &meta.footer.locations(&mut self.inner, col_idx)?[stripe_idx];
         let groups = &meta.groups[stripe_idx];
@@ -949,10 +959,11 @@ impl<R: Read + Seek> ProtiumReader<R> {
                 return Err(invalid("cannot have a single row"));
             }
             // The footer alone does not prove that a group has so many rows.
-            let count = match group {
-                Some(group) => self.row_numbers(stripe_idx, group, rows)?.len(),
-                None => rows.len(),
-            };
+            if let Some(group) = group {
+                for rows in ranges() {
+                    self.row_numbers(stripe_idx, group, rows)?;
+                }
+            }
             let first = self.read_pages(col_idx, stripe_idx, location, 1, 1, &[0])?;
             return take_rows(&first, &vec![0; count]);
         }
@@ -963,10 +974,20 @@ impl<R: Read + Seek> ProtiumReader<R> {
         };
 
         let Some(group) = group else {
-            let first = rows.start / page_rows;
-            let pages: Vec<usize> = (first..rows.end.div_ceil(page_rows).max(first + 1)).collect();
-            // No rows at the end of the stripe would be in a page that does not exist.
-            let pages = if rows.is_empty() { vec![0] } else { pages };
+            let mut pages = Vec::new();
+            // Where the pages with a range start, counted in pages that are read.
+            let mut starts = Vec::new();
+            for rows in ranges() {
+                let first = rows.start / page_rows;
+                // The range before can end in the same page.
+                let known = pages.last() == Some(&first);
+                starts.push(pages.len() - usize::from(known));
+                pages.extend(first + usize::from(known)..rows.end.div_ceil(page_rows));
+            }
+            // Without any row, a page tells the type.
+            if pages.is_empty() {
+                pages.push(0);
+            }
             let column = self.read_pages(
                 col_idx,
                 stripe_idx,
@@ -975,18 +996,27 @@ impl<R: Read + Seek> ProtiumReader<R> {
                 page_rows,
                 &pages,
             )?;
-            if rows.len() == column.row_count() {
+            if count == column.row_count() {
                 return Ok(column);
             }
-            let start = if rows.is_empty() {
-                0
-            } else {
-                rows.start - first * page_rows
-            };
-            return column.slice(start, rows.len());
+            if count == 0 {
+                return column.slice(0, 0);
+            }
+            let pieces = ranges().zip(starts).map(|(rows, start)| {
+                column.slice(start * page_rows + rows.start % page_rows, rows.len())
+            });
+            return self.join_pieces(col_idx, pieces.collect::<Result<_>>()?);
         };
 
-        let mut ids = self.row_numbers(stripe_idx, group, rows)?;
+        let mut ids = Arc::new(Vec::new());
+        for rows in ranges() {
+            let more = self.row_numbers(stripe_idx, group, rows)?;
+            if more.len() == count {
+                ids = more;
+            } else {
+                Arc::make_mut(&mut ids).extend_from_slice(&more);
+            }
+        }
         let page_count = stored_rows.div_ceil(page_rows).max(1);
         let mut needed = vec![page_count == 1; page_count];
         if page_count > 1 {
@@ -1091,12 +1121,12 @@ impl<R: Read + Seek> ProtiumReader<R> {
             .map_err(|e| in_column(&spec.name, e))
     }
 
-    /// The row numbers of a column group for some rows of a stripe.
+    /// The row numbers of a column group for some rows of a stripe, at least one.
     fn row_numbers(
         &mut self,
         stripe_idx: usize,
         group_idx: usize,
-        rows: Range<usize>,
+        rows: &Range<usize>,
     ) -> Result<Arc<Vec<u32>>> {
         let location = &self.meta.groups[stripe_idx][group_idx].row_numbers;
         let stripe_rows = self.meta.footer.row_counts[stripe_idx] as usize;
@@ -1111,27 +1141,27 @@ impl<R: Read + Seek> ProtiumReader<R> {
             }
             _ => return Err(invalid("the right number of pages")),
         };
-        let pages = if rows.is_empty() {
-            0..1
-        } else {
-            rows.start / page_rows..rows.end.div_ceil(page_rows)
-        };
-        let from = pages.start * page_rows;
-        let wanted = (pages.end * page_rows).min(stripe_rows) - from;
-        let exactly = |ids: &Arc<Vec<u32>>| {
+        let pages = rows.start / page_rows..rows.end.div_ceil(page_rows);
+        let wanted = (pages.end * page_rows).min(stripe_rows) - pages.start * page_rows;
+        // From the row numbers of these pages, or of more.
+        let exactly = |ids: &Arc<Vec<u32>>, pages: &Range<usize>| {
             if rows.len() == ids.len() {
                 return Arc::clone(ids);
             }
-            let start = rows.start.saturating_sub(from).min(ids.len() - rows.len());
+            let start = rows.start - pages.start * page_rows;
             Arc::new(ids[start..start + rows.len()].to_vec())
         };
 
-        let key = (stripe_idx, group_idx, pages.clone());
-        if let Some(ids) = self.row_numbers.get(&key) {
-            return Ok(exactly(ids));
+        let known = self.row_numbers.iter().find(|((stripe, group, known), _)| {
+            (*stripe, *group) == (stripe_idx, group_idx)
+                && known.start <= pages.start
+                && pages.end <= known.end
+        });
+        if let Some(((_, _, pages), ids)) = known {
+            return Ok(exactly(ids, pages));
         }
         let mut parts = vec![location.shared];
-        parts.extend(&location.pages[pages]);
+        parts.extend(&location.pages[pages.clone()]);
         let bytes = read_parts(&mut self.inner, self.meta.body_start, &parts)?;
         for (bytes, part) in bytes.iter().zip(&parts) {
             if part.length > 0 {
@@ -1143,12 +1173,12 @@ impl<R: Read + Seek> ProtiumReader<R> {
             ColumnData::U32(ids) if ids.len() == wanted => Arc::new(ids),
             _ => return Err(invalid(&format!("{stripe_rows} row numbers"))),
         };
-        let exact = exactly(&ids);
+        let exact = exactly(&ids, &pages);
         let kept: usize = self.row_numbers.values().map(|ids| ids.len()).sum();
         if kept + wanted > MAX_ROW_NUMBERS {
             self.row_numbers.clear();
         }
-        self.row_numbers.insert(key, ids);
+        self.row_numbers.insert((stripe_idx, group_idx, pages), ids);
         Ok(exact)
     }
 }

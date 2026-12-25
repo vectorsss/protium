@@ -30,13 +30,15 @@ use ::datafusion::execution::TaskContext;
 use ::datafusion::physical_expr::{EquivalenceProperties, Partitioning};
 use ::datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use ::datafusion::physical_plan::memory::MemoryStream;
+use ::datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use ::datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
 use arrow::datatypes::SchemaRef;
 
+use super::filter::{Condition, read_matches};
 use crate::arrow::read_batches;
-use crate::core::file::FileMetadata;
+use crate::core::file::{FileMetadata, ProtiumReader};
 
 /// Custom [`ExecutionPlan`] that reads one Protium stripe per partition.
 ///
@@ -86,6 +88,11 @@ pub struct ProtiumExec {
     /// Projected via `Statistics::project` when a projection is active so
     /// DataFusion receives per-column stats in the projected order.
     pub(crate) protium_statistics: Statistics,
+    /// Arrow schema of all columns in the file.
+    full_schema: SchemaRef,
+    /// Pages where no row meets these are left out.
+    conditions: Vec<Condition>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl ProtiumExec {
@@ -150,7 +157,21 @@ impl ProtiumExec {
             metadata,
             properties: plan_props,
             protium_statistics: projected_statistics,
+            full_schema,
+            conditions: Vec::new(),
+            metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    /// Leave out pages where no row meets all of these conditions, which are checked in this
+    /// order. The rows of other pages can be left out too.
+    pub(super) fn with_conditions(mut self, conditions: Vec<Condition>) -> Self {
+        if !conditions.is_empty() {
+            // The statistics also describe the rows that are left out.
+            self.protium_statistics = self.protium_statistics.to_inexact();
+        }
+        self.conditions = conditions;
+        self
     }
 
     /// The stripe-level pruning mask set at scan time.
@@ -219,6 +240,11 @@ impl ExecutionPlan for ProtiumExec {
         Ok(self.protium_statistics.clone())
     }
 
+    /// `output_rows`, and how many stripes and pages were left out because of a filter.
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
     /// Execute a single partition (= one Protium stripe).
     ///
     /// Protium I/O is synchronous. We use `tokio::task::block_in_place` to
@@ -259,6 +285,9 @@ impl ExecutionPlan for ProtiumExec {
                     "ProtiumExec: empty batch for pruned partition {partition}: {e}"
                 ))
             })?;
+            MetricBuilder::new(&self.metrics)
+                .counter("stripes_skipped", partition)
+                .add(1);
             let stream =
                 MemoryStream::try_new(vec![empty_batch], Arc::clone(&projected_schema), None)?;
             return Ok(Box::pin(stream));
@@ -279,9 +308,28 @@ impl ExecutionPlan for ProtiumExec {
             File::open(&self.path)
                 .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.path.display())))
         };
+        let external = |e| ::datafusion::error::DataFusionError::External(Box::new(e));
         // Run the synchronous Protium I/O on a blocking thread to avoid
         // starving the async executor.
         let batches = tokio::task::block_in_place(|| {
+            // The limit does not count rows that a filter removes later.
+            if !self.conditions.is_empty() && partition < self.stripe_count {
+                let file = open().map_err(|e| external(e.into()))?;
+                let mut reader =
+                    ProtiumReader::from_metadata(file, self.metadata.clone()).map_err(external)?;
+                let (batch, skipped) = read_matches(
+                    &mut reader,
+                    partition,
+                    &self.conditions,
+                    &self.full_schema,
+                    &columns,
+                    &projected_schema,
+                )?;
+                MetricBuilder::new(&self.metrics)
+                    .counter("pages_skipped", partition)
+                    .add(skipped);
+                return Ok(vec![batch]);
+            }
             read_batches(
                 &self.metadata,
                 open,
@@ -290,8 +338,11 @@ impl ExecutionPlan for ProtiumExec {
                 &projected_schema,
                 1,
             )
-            .map_err(|e| ::datafusion::error::DataFusionError::External(Box::new(e)))
+            .map_err(external)
         })?;
+        MetricBuilder::new(&self.metrics)
+            .output_rows(partition)
+            .add(batches.iter().map(|batch| batch.num_rows()).sum());
 
         let stream = MemoryStream::try_new(batches, Arc::clone(&projected_schema), None)?;
         Ok(Box::pin(stream))

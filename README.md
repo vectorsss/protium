@@ -101,7 +101,8 @@ That's the end-to-end path. A few things worth knowing:
   `WHERE col = 'foo'` also skips stripes where the column has at most 256
   distinct values and `'foo'` is not among them. For columns with more values
   that you look up by value, such as subscriber IDs, ask for Bloom filters when
-  writing: `protium convert … --bloom imsi,cell_id`.
+  writing: `protium convert … --bloom imsi,cell_id`. In the stripes that are left, the
+  columns of the `WHERE` clause are read first, and the others only where rows match.
 - **Columns that repeat together can be stored as one table**: every combination of
   their values, such as operator, frequency and cell ID, is stored once per stripe, with
   a number per row. `--optimize` finds such columns, which made two tables of a public

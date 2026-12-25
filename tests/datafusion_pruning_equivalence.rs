@@ -1,18 +1,24 @@
 //! Pruning must never change a query's answer.
 //!
-//! Every query here runs against two files with the same rows and stripes: one
-//! with statistics and filters, one without either (so every stripe is read).
-//! The results must match.
+//! Every query here runs against three tables with the same rows: a file with
+//! statistics and filters, a file without either (so no stripe is left out, only
+//! pages), and a table in memory. The results must match.
 
 #![cfg(feature = "datafusion")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod samples;
+
 use std::path::Path;
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType as ArrowType;
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::datasource::MemTable;
+use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::SessionContext;
-use protium::sql::ProtiumTableProvider;
+use protium::sql::{ProtiumExec, ProtiumTableProvider};
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, DateUnit, I256, LogicalColumn,
     LogicalType, ProtiumWriter, Schema, TimeUnit, f16,
@@ -352,7 +358,9 @@ fn stripe_columns(rng: &mut Rng, stripe: i64, rows: usize) -> Vec<(&'static str,
 fn write(path: &Path, seed: u64, pruning: bool) {
     let registry = CoderRegistry::default();
     let file = std::fs::File::create(path).unwrap();
-    let mut w = ProtiumWriter::new(file, schema(), &registry).unwrap();
+    let mut w = ProtiumWriter::new(file, schema(), &registry)
+        .unwrap()
+        .with_page_rows(40);
     w = if pruning {
         w.with_bloom_filters(&["h"]).unwrap()
     } else {
@@ -435,9 +443,12 @@ fn predicate(rng: &mut Rng) -> String {
 }
 
 async fn rows(ctx: &SessionContext, sql: &str) -> Vec<String> {
-    let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+    texts(&ctx.sql(sql).await.unwrap().collect().await.unwrap())
+}
+
+fn texts(batches: &[RecordBatch]) -> Vec<String> {
     let mut out = Vec::new();
-    for b in &batches {
+    for b in batches {
         for row in 0..b.num_rows() {
             let cells: Vec<String> = b
                 .columns()
@@ -451,13 +462,96 @@ async fn rows(ctx: &SessionContext, sql: &str) -> Vec<String> {
     out
 }
 
-#[test]
-fn pruned_and_unpruned_queries_agree() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
-        .unwrap();
+        .unwrap()
+}
+
+/// Read a whole table and register it as `in_memory`.
+async fn copy_into_memory(ctx: &SessionContext, table: &str) -> Vec<RecordBatch> {
+    let all = ctx.sql(&format!("SELECT * FROM {table}")).await.unwrap();
+    let batches = all.collect().await.unwrap();
+    let table = MemTable::try_new(batches[0].schema(), vec![batches.clone()]).unwrap();
+    ctx.register_table("in_memory", Arc::new(table)).unwrap();
+    batches
+}
+
+/// How many pages the scan of a plan left out after it was executed.
+fn pages_skipped(plan: &Arc<dyn ExecutionPlan>) -> usize {
+    match plan.as_any().downcast_ref::<ProtiumExec>() {
+        Some(scan) => {
+            let metrics = scan.metrics().unwrap();
+            let skipped = metrics.sum_by_name("pages_skipped");
+            skipped.map_or(0, |count| count.as_usize())
+        }
+        None => plan.children().into_iter().map(pages_skipped).sum(),
+    }
+}
+
+/// Every type, every coder, groups of columns and columns with a single value: reading only
+/// the pages with a match returns the same rows.
+#[test]
+fn pages_without_a_match_are_left_out() {
+    let runtime = runtime();
+    let dir = TempDir::new().unwrap();
+    for sample in samples::samples() {
+        let total: u64 = sample.stripes.iter().sum();
+        if sample.catalog || total == 0 {
+            continue;
+        }
+        let path = dir.path().join(sample.name);
+        std::fs::write(&path, samples::write(&sample)).unwrap();
+        let ctx = SessionContext::new();
+        let table = ProtiumTableProvider::try_new(&path).unwrap();
+        ctx.register_table("t", Arc::new(table)).unwrap();
+        let mut batches = runtime.block_on(copy_into_memory(&ctx, "t"));
+        batches.retain(|batch| batch.num_rows() > 0);
+
+        let mut skipped = 0;
+        let mut rng = Rng(7);
+        for _ in 0..if total > 10_000 { 3 } else { 40 } {
+            // A condition on one or two columns that at least one row meets.
+            let batch = &batches[rng.range(0, batches.len() as i64) as usize];
+            let row = rng.range(0, batch.num_rows() as i64) as usize;
+            let fields = batch.schema().fields().clone();
+            let of_row = |rng: &mut Rng| loop {
+                let column = rng.range(0, fields.len() as i64) as usize;
+                let name = fields[column].name();
+                let value = array_value_to_string(batch.column(column), row).unwrap();
+                break match fields[column].data_type() {
+                    _ if batch.column(column).is_null(row) => format!("\"{name}\" IS NULL"),
+                    ArrowType::Int64 | ArrowType::Int32 | ArrowType::UInt32 => {
+                        format!("\"{name}\" = {value}")
+                    }
+                    ArrowType::Utf8 | ArrowType::Dictionary(..) => {
+                        format!("\"{name}\" = '{value}'")
+                    }
+                    _ => continue,
+                };
+            };
+            let conditions = [of_row(&mut rng), of_row(&mut rng)].join(" AND ");
+            let query = format!("SELECT * FROM t WHERE {conditions}");
+            let (found, expected) = runtime.block_on(async {
+                let plan = ctx.sql(&query).await.unwrap();
+                let plan = plan.create_physical_plan().await.unwrap();
+                let found = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
+                skipped += pages_skipped(&plan);
+                let expected = rows(&ctx, &query.replace("FROM t", "FROM in_memory")).await;
+                (texts(&found), expected)
+            });
+            assert!(!expected.is_empty(), "{}: {query}", sample.name);
+            assert_eq!(found, expected, "{}: {query}", sample.name);
+        }
+        assert!(skipped > 0, "{}", sample.name);
+    }
+}
+
+#[test]
+fn pruned_and_unpruned_queries_agree() {
+    let runtime = runtime();
     let dir = TempDir::new().unwrap();
     for seed in 0..8 {
         let (pruned, full) = (
@@ -471,17 +565,20 @@ fn pruned_and_unpruned_queries_agree() {
             let table = ProtiumTableProvider::try_new(path).unwrap();
             ctx.register_table(name, Arc::new(table)).unwrap();
         }
+        runtime.block_on(copy_into_memory(&ctx, "full_scan"));
 
         let mut rng = Rng(1000 + seed);
         let mut queries: Vec<String> = (0..60)
             .map(|_| {
                 let (a, b) = (predicate(&mut rng), predicate(&mut rng));
-                let filter = match rng.range(0, 4) {
+                let filter = match rng.range(0, 5) {
                     0 => format!("{a} AND {b}"),
                     1 => format!("{a} OR {b}"),
+                    2 => format!("{a} AND {b} AND h < {}", rng.range(0, 40)),
                     _ => a,
                 };
-                format!("SELECT * FROM t WHERE {filter}")
+                let columns = rng.pick(&["*", "h, s, d", "f, n, e, b", "k", "count(*)"]);
+                format!("SELECT {columns} FROM t WHERE {filter}")
             })
             .collect();
         queries.push(
@@ -497,13 +594,15 @@ fn pruned_and_unpruned_queries_agree() {
 
         for query in &queries {
             let on = |table: &str| query.replace("FROM t", &format!("FROM {table}"));
-            let (with, without) = runtime.block_on(async {
+            let (with, without, expected) = runtime.block_on(async {
                 (
                     rows(&ctx, &on("pruned")).await,
                     rows(&ctx, &on("full_scan")).await,
+                    rows(&ctx, &on("in_memory")).await,
                 )
             });
-            assert_eq!(with, without, "seed {seed}: {query}");
+            assert_eq!(with, expected, "seed {seed}: {query}");
+            assert_eq!(without, expected, "seed {seed}: {query}");
         }
     }
 }
