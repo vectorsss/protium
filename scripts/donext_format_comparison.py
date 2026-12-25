@@ -108,8 +108,9 @@ def protium_opt_size(csv, delim, work):
 
 def parquet_size(table, n, work):
     p = os.path.join(work, "out.parquet")
+    # Data pages 1.0 make the smaller files. pyarrow 27 has 2.0 as its default.
     pq.write_table(table, p, compression="zstd", compression_level=3,
-                   row_group_size=max(n, 1))
+                   row_group_size=max(n, 1), data_page_version="1.0")
     return size(p)
 
 

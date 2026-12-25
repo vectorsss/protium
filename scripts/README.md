@@ -3,25 +3,35 @@
 Reproducible benchmark tooling. Not part of the published crate (excluded
 from `cargo publish`).
 
-## `fetch-fixtures.sh` — download the optional test fixtures
+The guide to all measurements is [`../docs/BENCHMARKS.md`](../docs/BENCHMARKS.md). This page
+describes the single scripts. `pip install -r scripts/requirements.txt` installs the Python
+packages in the versions that were measured.
 
-None of the large fixtures are committed (they're gitignored). This script
-fetches the **ClickBench** `hits_1.parquet` partition (public, ~1 M rows ×
-105 cols) and converts it to `hits_1.protium`, so you can run the Arrow examples
-and the `PROTIUM_PARQUET_PATH`-gated tests/reports against real data.
+## `fetch-fixtures.sh` — download the data
 
 ```bash
-cargo build --release --features cli   # needed for the .protium conversion
-scripts/fetch-fixtures.sh
-# → hits_1.parquet + hits_1.protium at the crate root
-PROTIUM_PARQUET_PATH=hits_1.parquet cargo test --release -- --nocapture
+scripts/fetch-fixtures.sh                              # ClickBench, 175 MB → hits_1.parquet
+scripts/fetch-fixtures.sh --donext <dir>               # all of DoNext, 4.8 GB → <dir>
+scripts/fetch-fixtures.sh --donext <dir> H-Bahn/cell_data.csv      # single tables
 ```
 
-Source URL (public):
-`https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_1.parquet`
+With `hits_1.parquet`, `PROTIUM_PARQUET_PATH=hits_1.parquet cargo test --release` also runs
+the tests on real data. If there is a release build of the CLI, the script converts the file
+to `hits_1.protium` for the Arrow examples.
 
-The **DoNext** 5G/4G real-data set is *not* fetched by this script (~4.5 GB,
-CC BY 4.0) — see `donext_benchmark.sh` below and the DOI.
+## `clickbench.py` — memory, sizes and SQL queries
+
+Prints the tables of `docs/PERFORMANCE.md` §2 and §3. Needs no Python packages:
+
+```bash
+cargo build --release --features cli,datafusion
+python3 scripts/clickbench.py hits_1.parquet
+```
+
+## `without-pcodec.patch` — what pcodec contributes
+
+Replaces pcodec by deltas, split bytes and zstd, for measuring only. See the
+[guide](../docs/BENCHMARKS.md#8-without-pcodec).
 
 ## `donext_benchmark.sh` — real-data compression benchmark
 
@@ -34,7 +44,7 @@ Runs an apples-to-apples compression comparison on a real telecom CSV:
 The full DoNext set is ~4.6 GB, but the benchmark only needs one file —
 `H-Bahn/cell_data.csv` (~100 MB, the serving-cell Measurement-Report
 workload). `--fetch` downloads exactly that file from TU Dortmund's
-Dataverse (cached under `target/donext/`, gitignored) and runs the
+Dataverse (kept in `target/donext/full/`, gitignored) and runs the
 benchmark on it:
 
 ```bash
@@ -113,7 +123,7 @@ compression ratios and Protium's size advantage vs Parquet/ORC.
 
 ```bash
 cargo build --release --features cli
-pip install pyarrow            # ORC writing needs pyarrow (no Rust ORC writer)
+pip install -r scripts/requirements.txt     # there is no ORC writer in Rust
 python3 scripts/donext_format_comparison.py /path/to/DoNext 100000
 ```
 
@@ -134,7 +144,7 @@ Results are in
 
 ```bash
 cargo build --release --features cli
-pip install pyarrow numpy fastavro vortex-data maturin
+pip install -r scripts/requirements.txt
 (cd python && maturin develop --release)       # pyprotium from this repository
 python3 scripts/vortex_comparison.py nested /path/to/DoNext
 ```
