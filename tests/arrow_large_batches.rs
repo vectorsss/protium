@@ -434,3 +434,50 @@ fn damaged_files_are_errors() {
     }
     assert!(errors > 50, "{errors}");
 }
+
+/// Reading a few rows must give the same as cutting them out of the whole column.
+#[test]
+fn a_few_rows_are_the_same_as_those_of_the_column() {
+    let registry = CoderRegistry::default();
+    let file = file(columns(), &registry);
+    let mut reader = ProtiumReader::new(Cursor::new(&file[..]), &registry).unwrap();
+    let names: Vec<String> = reader
+        .schema()
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    let mut random = Random(5);
+    let mut ranges = vec![
+        0..0,
+        0..1,
+        4095..4096,
+        4096..4097,
+        4095..4097,
+        4999..5002,
+        9097..9098,
+    ];
+    for length in [1, 1, 1, 1, 300, 5000] {
+        let start = random.below(15_001 - length) as u64;
+        ranges.push(start..start + length as u64);
+    }
+    for name in names {
+        let column = reader.read_column(&name).unwrap();
+        for rows in &ranges {
+            let start = rows.start as usize;
+            let wanted = column
+                .slice(start, (rows.end - rows.start) as usize)
+                .unwrap();
+            let got = reader.read_rows(&name, rows.clone()).unwrap();
+            let what = format!("{name} in {rows:?}");
+            // Every stripe has its own dictionary, so compare what it stands for.
+            if name.starts_with("dictionary") {
+                let lt = &reader.schema().column(&name).unwrap().logical_type;
+                let plain = |c| to_arrow_array_as(c, lt, &ArrowType::Int64).unwrap();
+                assert_same(&plain(got), &plain(wanted), &what);
+            } else {
+                assert_eq!(format!("{got:?}"), format!("{wanted:?}"), "{what}");
+            }
+        }
+    }
+}

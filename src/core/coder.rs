@@ -443,6 +443,20 @@ pub trait BlockCoder: Coder {
         })
     }
 
+    /// Like [`decode_joined`](BlockCoder::decode_joined), but only the first `count` values are
+    /// needed. Returns all of them if there are not so many, and may return more than needed.
+    ///
+    /// The default decompresses everything. A coder that can stop early makes it faster to read
+    /// a few rows.
+    fn decode_start(
+        &self,
+        shared: &[u8],
+        pages: &[ColumnData],
+        _count: usize,
+    ) -> Result<ColumnData> {
+        self.decode_joined(shared, pages)
+    }
+
     /// Like [`decode_joined`](BlockCoder::decode_joined), but writes the values to `out`. It is
     /// an error if they do not fill it, or if there are more.
     ///

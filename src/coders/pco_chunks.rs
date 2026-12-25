@@ -37,6 +37,9 @@ const FORMAT: [u8; 2] = [4, 1];
 /// Values per chunk. Each chunk has its own statistics.
 const CHUNK: usize = 1 << 18;
 
+/// pco decodes this many values at a time.
+const BATCH: usize = 256;
+
 /// The most values that pco allows in a chunk.
 const MAX_CHUNK: u64 = 1 << 24;
 
@@ -121,34 +124,43 @@ fn decompress_to<T: Number>(coder: &str, mut src: &[u8], out: &mut impl Output<T
         let count = read_varint(&mut src).unwrap_or(0);
         let (mut chunk, rest) = file.chunk_decompressor(src).map_err(damaged)?;
         src = rest;
-        read_page(coder, &mut chunk, count, &mut src, out)?;
+        read_page(coder, &mut chunk, count, usize::MAX, &mut src, out)?;
     }
     Ok(())
 }
 
-/// Read the `count` values of a page.
+/// Read the `count` values of a page, or stop after the first `limit` of them and maybe some
+/// more. Returns whether it has read all.
 fn read_page<T: Number>(
     coder: &str,
     chunk: &mut ChunkDecompressor<T>,
     count: u64,
+    limit: usize,
     src: &mut &[u8],
     out: &mut impl Output<T>,
-) -> Result<()> {
+) -> Result<bool> {
     if !(1..=MAX_CHUNK).contains(&count) {
         return Err(corrupted(coder, "invalid number of values"));
     }
     let damaged = |e: PcoError| corrupted(coder, e);
-    let mut page = chunk
-        .page_decompressor(*src, count as usize)
-        .map_err(damaged)?;
+    let count = count as usize;
+    let mut page = chunk.page_decompressor(*src, count).map_err(damaged)?;
+    let wanted = whole_batches(limit).min(count);
     let out = out
-        .places(count as usize)
+        .places(wanted)
         .ok_or_else(|| corrupted(coder, "too many values"))?;
-    if !page.read(out).map_err(damaged)?.finished {
-        return Err(corrupted(coder, "too few values"));
+    let finished = page.read(out).map_err(damaged)?.finished;
+    if finished != (wanted == count) {
+        return Err(corrupted(coder, "wrong number of values"));
     }
-    *src = page.into_src();
-    Ok(())
+    if finished {
+        *src = page.into_src();
+    }
+    Ok(finished)
+}
+
+fn whole_batches(count: usize) -> usize {
+    count.checked_next_multiple_of(BATCH).unwrap_or(usize::MAX)
 }
 
 /// Compress pages that can be read on their own.
@@ -218,15 +230,32 @@ impl<'a, T: Number> PageReader<'a, T> {
     }
 
     /// Read the values of a page.
-    pub(super) fn read(&mut self, mut src: &[u8], out: &mut impl Output<T>) -> Result<()> {
+    pub(super) fn read(&mut self, src: &[u8], out: &mut impl Output<T>) -> Result<()> {
+        self.read_start(src, usize::MAX, out).map(|_| ())
+    }
+
+    /// Read the first `limit` values of a page and maybe some more. Returns whether it has read
+    /// all.
+    pub(super) fn read_start(
+        &mut self,
+        mut src: &[u8],
+        mut limit: usize,
+        out: &mut impl Output<T>,
+    ) -> Result<bool> {
         while !src.is_empty() {
+            if limit == 0 {
+                return Ok(false);
+            }
             let (number, count) = self.start_of_part(&mut src);
             let chunk = number
                 .and_then(|number| self.chunks.get_mut(usize::try_from(number).ok()?))
                 .ok_or_else(|| corrupted(self.coder, "a page of an unknown chunk"))?;
-            read_page(self.coder, chunk, count, &mut src, out)?;
+            if !read_page(self.coder, chunk, count, limit, &mut src, out)? {
+                return Ok(false);
+            }
+            limit = limit.saturating_sub(count as usize);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The number of a chunk, and how many of its values follow.
@@ -254,21 +283,24 @@ pub(super) fn decompress_pages<T: Number>(
     pages.collect()
 }
 
-/// Like [`decompress_pages`], but joins the values of the pages.
+/// Like [`decompress_pages`], but joins the values of the pages. Only the first `limit` values
+/// are needed.
 pub(super) fn decompress_joined<T: Number>(
     coder: &str,
     shared: &[u8],
     pages: &[&[u8]],
+    limit: usize,
 ) -> Result<Vec<T>> {
     let mut reader = PageReader::new(coder, shared)?;
     let mut out = Vec::new();
     if let Some(mut first) = pages.first().copied() {
         // The other pages have as many values, or fewer. The number may be damaged.
         let count = reader.start_of_part(&mut first).1.min(CHUNK as u64) as usize;
-        out.reserve_exact(count * pages.len());
+        out.reserve_exact((count * pages.len()).min(whole_batches(limit)));
     }
     for page in pages {
-        reader.read(page, &mut out)?;
+        let left = limit.saturating_sub(out.len());
+        reader.read_start(page, left, &mut out)?;
     }
     Ok(out)
 }
@@ -364,7 +396,7 @@ mod tests {
             let bytes: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
             let back = decompress_pages::<i64>("test", &shared, &bytes).unwrap();
             assert_eq!(back, pages);
-            let joined = decompress_joined::<i64>("test", &shared, &bytes).unwrap();
+            let joined = decompress_joined::<i64>("test", &shared, &bytes, usize::MAX).unwrap();
             assert_eq!(joined, pages.concat());
             let mut filled = vec![-1; joined.len()];
             decompress_into("test", &shared, &bytes, &mut filled).unwrap();
