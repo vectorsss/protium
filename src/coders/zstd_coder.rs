@@ -1,3 +1,5 @@
+use std::io::Cursor;
+
 use ::zstd::zstd_safe::{CCtx, CParameter, DCtx};
 
 use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType, EncodedPages};
@@ -68,7 +70,8 @@ fn compress<'a>(context: &mut CCtx<'a>, src: &[u8], prefix: &'a [u8]) -> Result<
     Ok(frame)
 }
 
-fn decompress<'a>(context: &mut DCtx<'a>, frame: &[u8], prefix: &'a [u8]) -> Result<Vec<u8>> {
+/// How many bytes a frame has when it is decompressed.
+fn content_size(frame: &[u8]) -> Result<usize> {
     let size = ::zstd::zstd_safe::get_frame_content_size(frame)
         .ok()
         .flatten()
@@ -76,20 +79,36 @@ fn decompress<'a>(context: &mut DCtx<'a>, frame: &[u8], prefix: &'a [u8]) -> Res
     if size > (frame.len() as u64).saturating_mul(MAX_RATIO) {
         return Err(corrupted("the uncompressed size is too large"));
     }
-    let mut out = Vec::with_capacity(size as usize);
+    Ok(size as usize)
+}
+
+/// Append the content of a frame to `out`.
+fn decompress<'a>(
+    context: &mut DCtx<'a>,
+    frame: &[u8],
+    prefix: &'a [u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let size = content_size(frame)?;
+    let start = out.len();
+    out.reserve_exact(size);
     context.ref_prefix(prefix).map_err(error)?;
+    let mut end = Cursor::new(&mut *out);
+    end.set_position(start as u64);
     context
-        .decompress(&mut out, frame)
+        .decompress(&mut end, frame)
         .map_err(|code| corrupted(::zstd::zstd_safe::get_error_name(code)))?;
-    if out.len() as u64 != size {
+    if out.len() - start != size {
         return Err(corrupted("the uncompressed size is wrong"));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The content of one frame that stands alone.
 pub(crate) fn decompress_frame(frame: &[u8]) -> Result<Vec<u8>> {
-    decompress(&mut DCtx::create(), frame, &[])
+    let mut out = Vec::new();
+    decompress(&mut DCtx::create(), frame, &[], &mut out)?;
+    Ok(out)
 }
 
 impl Zstd {
@@ -154,16 +173,41 @@ impl BlockCoder for Zstd {
     }
 
     fn decode_pages(&self, shared: &[u8], pages: &[ColumnData]) -> Result<Vec<ColumnData>> {
-        let first = decompress(&mut DCtx::create(), shared, &[])?;
+        let first = decompress_frame(shared)?;
         let mut context = DCtx::create();
-        let mut out = Vec::with_capacity(pages.len());
-        for page in pages {
-            let frame = page.as_bytes(self.id())?;
-            out.push(ColumnData::Bytes(match frame {
-                [] => first.clone(),
-                _ => decompress(&mut context, frame, &first)?,
-            }));
+        let pages = pages.iter().map(|page| {
+            let mut out = Vec::new();
+            match page.as_bytes(self.id())? {
+                [] => out.extend_from_slice(&first),
+                frame => decompress(&mut context, frame, &first, &mut out)?,
+            }
+            Ok(ColumnData::Bytes(out))
+        });
+        pages.collect()
+    }
+
+    fn decode_joined(&self, shared: &[u8], pages: &[ColumnData]) -> Result<ColumnData> {
+        let first = match shared {
+            [] => Vec::new(),
+            shared => decompress_frame(shared)?,
+        };
+        let pages = pages.iter().map(|page| page.as_bytes(self.id()));
+        let pages: Vec<&[u8]> = pages.collect::<Result<_>>()?;
+        let mut size = 0;
+        for page in &pages {
+            size += match page {
+                [] => first.len(),
+                frame => content_size(frame)?,
+            };
         }
-        Ok(out)
+        let mut context = DCtx::create();
+        let mut out = Vec::with_capacity(size);
+        for page in pages {
+            match page {
+                [] if !shared.is_empty() => out.extend_from_slice(&first),
+                frame => decompress(&mut context, frame, &first, &mut out)?,
+            }
+        }
+        Ok(ColumnData::Bytes(out))
     }
 }

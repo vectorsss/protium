@@ -17,7 +17,7 @@ pub(super) fn concat_logical_columns(
                 LC::Primitive(d) => Ok(d),
                 _ => Err(schema_err("concat: expected Primitive pieces")),
             });
-            concat_column_data(pieces.collect::<Result<_>>()?).map(LC::Primitive)
+            ColumnData::concat(pieces.collect::<Result<_>>()?).map(LC::Primitive)
         }
         LogicalType::Utf8 => {
             let pieces = pieces.into_iter().map(|p| match p {
@@ -327,32 +327,4 @@ fn schema_err(msg: &str) -> ProtiumError {
         column: "<concat>".into(),
         reason: msg.into(),
     }
-}
-
-/// Join columns of one type. There must be at least one.
-pub(super) fn concat_column_data(pieces: Vec<ColumnData>) -> Result<ColumnData> {
-    macro_rules! concat {
-        ($first:ident, $rest:ident, $total:ident, $($variant:ident),*) => {
-            match $first {
-                $(ColumnData::$variant(mut all) => {
-                    all.reserve_exact($total - all.len());
-                    for piece in $rest {
-                        let ColumnData::$variant(piece) = piece else {
-                            return Err(schema_err("concat: the pieces differ in type"));
-                        };
-                        all.extend_from_slice(&piece);
-                    }
-                    ColumnData::$variant(all)
-                })*
-            }
-        };
-    }
-    let total: usize = pieces.iter().map(ColumnData::len).sum();
-    let mut rest = pieces.into_iter();
-    let first = rest
-        .next()
-        .ok_or_else(|| schema_err("concat: no pieces provided"))?;
-    Ok(concat!(
-        first, rest, total, I8, I16, I32, I64, U8, U16, U32, U64, F16, F32, F64, Bytes
-    ))
 }

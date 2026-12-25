@@ -195,6 +195,36 @@ impl ColumnData {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Join columns of one type. There must be at least one.
+    pub(crate) fn concat(pieces: Vec<Self>) -> Result<Self> {
+        macro_rules! concat {
+            ($first:ident, $rest:ident, $total:ident, $($variant:ident),*) => {
+                match $first {
+                    $(Self::$variant(mut all) => {
+                        all.reserve_exact($total - all.len());
+                        for piece in $rest {
+                            let Self::$variant(piece) = piece else {
+                                return Err(ProtiumError::Format(
+                                    "concat: the pieces differ in type".into(),
+                                ));
+                            };
+                            all.extend_from_slice(&piece);
+                        }
+                        Self::$variant(all)
+                    })*
+                }
+            };
+        }
+        let total: usize = pieces.iter().map(Self::len).sum();
+        let mut rest = pieces.into_iter();
+        let first = rest
+            .next()
+            .ok_or_else(|| ProtiumError::Format("concat: no pieces provided".into()))?;
+        Ok(concat!(
+            first, rest, total, I8, I16, I32, I64, U8, U16, U32, U64, F16, F32, F64, Bytes
+        ))
+    }
 }
 
 /// Core coder trait — identity and type signature.
@@ -272,6 +302,20 @@ pub trait BlockCoder: Coder {
         Err(ProtiumError::Corrupted {
             coder: self.id().into(),
             reason: "the pages of this coder do not share anything".into(),
+        })
+    }
+
+    /// Decompress some of the pages, in any order, and join their values. If `shared` is
+    /// empty, every page is a block. There is at least one page.
+    ///
+    /// The default joins what the other methods return. A coder that writes into the joined
+    /// values right away saves a copy.
+    fn decode_joined(&self, shared: &[u8], pages: &[ColumnData]) -> Result<ColumnData> {
+        ColumnData::concat(if shared.is_empty() {
+            let pages = pages.iter().map(|page| self.decode_block(page));
+            pages.collect::<Result<_>>()?
+        } else {
+            self.decode_pages(shared, pages)?
         })
     }
 }

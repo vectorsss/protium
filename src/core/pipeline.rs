@@ -169,21 +169,48 @@ impl Pipeline {
 
     /// Decode some of the pages that [`encode_pages`](Pipeline::encode_pages) returned.
     pub fn decode_pages(&self, shared: &[u8], pages: Vec<Vec<u8>>) -> Result<Vec<ColumnData>> {
-        let block_stages = self.stages.iter().filter(|s| s.kind() == CoderKind::Block);
-        let mut shared = split_shared(shared, block_stages.count())?;
-        let mut pages: Vec<_> = pages.into_iter().map(ColumnData::Bytes).collect();
-        for stage in self.stages.iter().rev() {
-            let one_by_one: Result<Vec<_>> = match stage {
-                StageCoder::NonBlock(c) => pages.iter().map(|page| c.decode(page)).collect(),
-                StageCoder::Block(c) => match shared.pop() {
-                    Some(shared) if !shared.is_empty() => c.decode_pages(shared, &pages),
-                    _ => pages.iter().map(|page| c.decode_block(page)).collect(),
-                },
-            };
-            pages = one_by_one?;
-        }
-        Ok(pages)
+        let mut shared = split_shared(shared, self.block_stages())?;
+        let pages = pages.into_iter().map(ColumnData::Bytes).collect();
+        decode_stages(&self.stages, &mut shared, pages)
     }
+
+    /// Like [`decode_pages`](Pipeline::decode_pages), but joins the values of the pages. There
+    /// must be at least one page.
+    pub(crate) fn decode_joined(&self, shared: &[u8], pages: Vec<Vec<u8>>) -> Result<ColumnData> {
+        let mut shared = split_shared(shared, self.block_stages())?;
+        let pages = pages.into_iter().map(ColumnData::Bytes).collect();
+        // The stages after the first one need to know where the pages end.
+        let Some((StageCoder::Block(first), stages)) = self.stages.split_first() else {
+            return ColumnData::concat(decode_stages(&self.stages, &mut shared, pages)?);
+        };
+        let pages = decode_stages(stages, &mut shared, pages)?;
+        first.decode_joined(shared.pop().unwrap_or_default(), &pages)
+    }
+
+    fn block_stages(&self) -> usize {
+        let stages = self.stages.iter();
+        stages.filter(|s| s.kind() == CoderKind::Block).count()
+    }
+}
+
+/// Undo `stages` for some pages. Takes what the pages share in these stages from the end of
+/// `shared`.
+fn decode_stages(
+    stages: &[StageCoder],
+    shared: &mut Vec<&[u8]>,
+    mut pages: Vec<ColumnData>,
+) -> Result<Vec<ColumnData>> {
+    for stage in stages.iter().rev() {
+        let one_by_one: Result<Vec<_>> = match stage {
+            StageCoder::NonBlock(c) => pages.iter().map(|page| c.decode(page)).collect(),
+            StageCoder::Block(c) => match shared.pop() {
+                Some(shared) if !shared.is_empty() => c.decode_pages(shared, &pages),
+                _ => pages.iter().map(|page| c.decode_block(page)).collect(),
+            },
+        };
+        pages = one_by_one?;
+    }
+    Ok(pages)
 }
 
 /// Put what the pages share in every block stage into one buffer. It is empty if they

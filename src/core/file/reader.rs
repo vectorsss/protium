@@ -6,7 +6,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::concat::{concat_column_data, concat_logical_columns};
+use super::concat::concat_logical_columns;
 use super::footer::{
     ColumnEntry, ColumnLocation, Footer, GroupLocation, LeafEntry, LeafLocation, LeafParts,
     StripeIndex, Tail, write_schema, write_tail,
@@ -1253,7 +1253,7 @@ fn decode_leaf(pipeline: &Pipeline, mut parts: Vec<Vec<u8>>) -> Result<ColumnDat
     {
         return pipeline.decode(ColumnData::Bytes(page));
     }
-    concat_column_data(pipeline.decode_pages(&shared, pages)?)
+    pipeline.decode_joined(&shared, pages)
 }
 
 /// Read all parts of some leaves and compare their checksums.
