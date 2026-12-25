@@ -22,6 +22,11 @@ numbers are next to them.
   optimized" has encodings that were measured for each column. Its counterpart is
   Parquet with the smallest encoding for each column, not Parquet's defaults. Vortex
   `compact` always chooses encodings by itself.
+- **Every format with the encodings it has.** Vortex `compact` uses pcodec for numbers, as
+  Protium does. Parquet has no pcodec, so its numbers get the best of dictionary, delta and
+  byte stream split. §1.4 also shows how much of the difference is due to pcodec. Parquet's
+  newer encoding for floats, ALP, stores decimal numbers as integers too. It is missing
+  here, because pyarrow 27 cannot write it.
 - **The same data**, the same number of rows per stripe and row group, and the same number
   of threads. For §1.4 and §1.6 every file is read back and compared with its input.
 
@@ -111,6 +116,22 @@ written by pyarrow with one row group:
 
 "Encodings chosen by size" is the smallest of dictionary, plain, delta and byte stream
 split for every column of the Parquet file, and Protium's optimizer.
+
+**Without pcodec.** Parquet does not have pcodec. To see what that means, every use of
+pcodec in Protium was replaced by what Parquet has too: deltas, bytes split by their
+place, and zstd-3, whichever is smallest. Protium files are then smaller than Parquet by:
+
+| zstd-3 | Protium | Protium without pcodec |
+|---|---:|---:|
+| DoNext, default encodings: median (range) | 50 % (39 to 83 %) | 47 % (34 to 84 %) |
+| DoNext, encodings chosen by size: median (range) | 46 % (32 to 57 %) | 41 % (29 to 54 %) |
+| ClickBench, default encodings | 17 % | 14 % |
+| ClickBench, encodings chosen by size | 13 % | 8 % |
+
+Without pcodec the DoNext files are 9 % larger with default encodings (median) and 7 % with
+chosen ones. Far more comes from `decimal_float`, which stores the digits of decimal numbers
+instead of their binary fractions: without that too, the median with default encodings falls
+from 47 to 21 % (range -2 to 80 %). ClickBench has no floats.
 
 **Speed.** CPU time with one thread and default encodings, for the first 1 M rows of each
 table, and 500,000 rows of the measurement reports and of ClickBench:
@@ -212,6 +233,9 @@ in MB:
 Median +17.7 %. With the first 1 M rows of each file the median is +22.5 % (range
 +7.3 % to +41.2 %). With its default encodings, too, Protium is smaller than `compact` on
 all 11 files, by 5 to 35 %.
+
+On ClickBench the two are close. The first 100,000 rows take 7.27 MB with Vortex `compact`
+(0.99.0), 7.57 MB with Protium's default encodings and 6.88 MB optimized.
 
 Most of the lead comes from floating-point columns. Loggers print numbers as decimal
 text, often with six significant digits, and `decimal_float` stores those digits
