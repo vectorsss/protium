@@ -352,12 +352,20 @@ into Arrow with one thread:
   than Vortex `compact` on the two tables of phones in Vienna, by 6 and 21 %.
 - **Reading** takes Protium 0.6 to 1.2 times as long as Parquet with zstd, and 0.8 to 1.6
   times with lz4. Optimized files take 0.8 to 1.5 times as long as Vortex `compact`.
-- **These times are from the Apple M1 Max.** On a Linux server with an AMD EPYC 7642, Protium
-  takes 0.8 to 2.0 times as long as Parquet with zstd (median 1.6), and 1.0 to 2.7 times with
-  lz4 (median 2.2). There are two reasons. The C library of Linux returns large buffers to the
-  system, so every read of a large table gets new memory, which is 30 to 40 % of its CPU time.
-  Vortex has the same cost, while pyarrow keeps its memory. And Protium is compiled for any
-  x86-64 CPU: with AVX2 and BMI2 (`-C target-cpu=x86-64-v3`), decoding takes about 20 % less.
+- **These times are from the Apple M1 Max.** The next table is from a Linux server with an
+  AMD EPYC 7642. The C library of Linux returns large buffers to the system, so every read of
+  a large table gets new memory, which takes 30 to 40 % of the CPU time. Vortex has the same
+  cost, while pyarrow keeps its memory. The last column is without this cost, see
+  [`BENCHMARKS.md`](BENCHMARKS.md) §10.
+
+  | reading on the server, times as long, median and range | for every x86-64 CPU | with AVX2 | with AVX2, memory kept |
+  |---|---:|---:|---:|
+  | Protium against Parquet, zstd-3 | 1.5 (0.8 to 2.3) | 1.3 (0.6 to 2.0) | 0.9 (0.6 to 1.1) |
+  | Protium against Parquet, lz4 | 2.1 (0.9 to 3.1) | 1.7 (0.8 to 2.7) | 1.2 (0.8 to 1.4) |
+  | Protium optimized against Vortex `compact` | 1.1 (0.9 to 1.5) | 1.0 (0.8 to 1.3) | 0.9 (0.7 to 1.4) |
+
+  Wheels of the Python package contain both libraries and choose by the CPU. For other builds,
+  see [the README](../README.md#faster-builds-for-x86-64).
 - Protium was developed with some of these tables too: it knows the times of UCC, such as
   `2017.12.14_17.49.58`, and Vienna's columns that describe a cell were an example for storing
   columns that repeat together as one table.

@@ -11,8 +11,12 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 ### Changed
 - Reading takes 8 to 14 % less CPU time with default encodings. Bits are unpacked faster, and
   the pages of a column are decoded into one buffer. The files stay the same.
+- The CLI is half as large: 58 instead of 114 MB with SQL, and 8 MB without.
 
 ### Added
+- Python wheels for x86-64 contain a second library for CPUs with AVX2, which reads about 20 %
+  faster. `import pyprotium` chooses the right one.
+- The README says how to compile the CLI and your own programs for CPUs with AVX2.
 - `BlockCoder::decode_joined`, which a coder can implement to save a copy.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
 - [`data/`](data/README.md): two tables of real 4G measurements (CC BY 4.0) for tests and
