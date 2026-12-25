@@ -77,13 +77,12 @@ kept, so the command can be repeated after an interruption.
 To start with less, name single tables. `flat` and `parquet` below use the tables they find:
 
 ```bash
-scripts/fetch-fixtures.sh --donext "$DONEXT" H-Bahn/cell_data.csv Mobile/iperf_data.csv   # 174 MB
+scripts/fetch-fixtures.sh --donext "$DONEXT" H-Bahn/cell_data.csv Mobile/iperf_data.csv   # 185 MB
 ```
 
-**DoNext has two versions.** Version 2 of July 2026 has other files for `Mobile/iperf_data.csv` and
-`Mobile/neighboring_data.csv`, with more columns. All numbers here are for those of version 1,
-which the script downloads. If you download DoNext by hand, choose version 1 for these two, and
-keep its directories:
+All numbers here are for version 2 of DoNext, of July 2026. Version 1 has other files for
+`Mobile/iperf_data.csv` and `Mobile/neighboring_data.csv`. If you download DoNext by hand, keep its
+directories:
 
 ```text
 DoNext/H-Bahn/{cell,datarate,iperf,latency,neighboring}_data.csv
@@ -134,8 +133,8 @@ python3 scripts/drive_tests.py "$DRIVE_TESTS"       # all eight tables
 
 ```text
 Protium is smaller by, on the DoNext files:
-- zstd-3, default encodings: median 50 %, range 39 to 83 %
-- lz4, default encodings: median 59 %, range 47 to 91 %
+- zstd-3, default encodings: median 50 %, range 33 to 83 %
+- lz4, default encodings: median 59 %, range 43 to 91 %
 - zstd-3, encodings chosen by size: median 46 %, range 32 to 57 %
 ```
 
