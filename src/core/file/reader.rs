@@ -114,6 +114,7 @@ impl<R: Read + Seek> fmt::Debug for ProtiumReader<R> {
         f.debug_struct("ProtiumReader")
             .field("schema", &self.meta.schema)
             .field("version", &self.meta.version)
+            .field("written_by", &self.meta.footer.writer)
             .field("stripes", &self.meta.footer.stripes())
             .field("total_rows", &self.row_count())
             .finish_non_exhaustive()
@@ -365,6 +366,13 @@ impl<R: Read + Seek> ProtiumReader<R> {
     /// Returns the schema embedded in this file.
     pub fn schema(&self) -> &Schema {
         &self.meta.schema
+    }
+
+    /// The program that wrote this file and its version, such as `protium 0.1.0`. For a
+    /// file with columns of another one, see [`project_to`](ProtiumReader::project_to), it
+    /// is what wrote that one.
+    pub fn written_by(&self) -> &str {
+        &self.meta.footer.writer
     }
 
     /// Total row count across all stripes.
@@ -820,6 +828,8 @@ impl<R: Read + Seek> ProtiumReader<R> {
             &mut dst,
             new_body_start,
             &new_stripes,
+            // It encoded the data, which is copied as it is.
+            &meta.footer.writer,
             meta.footer.page_rows,
             Some(schema_crc32c),
             &header,

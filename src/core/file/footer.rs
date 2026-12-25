@@ -15,6 +15,7 @@
 //! ```text
 //! footer:
 //!   CRC32C of the compressed schema: u32      0 if the schema is not in the file
+//!   length and name of what wrote the file
 //!   rows per page
 //!   number of stripes
 //!   row count                                 for every stripe
@@ -41,6 +42,10 @@ use crate::core::footer_stats::{ContainmentFilter, PhysicalColumnStats};
 use crate::core::registry::CoderSpec;
 use crate::core::schema::Schema;
 use crate::core::varint::{read_varint, write_varint};
+
+/// What the files of this version say about their writer. If a version ever writes
+/// something wrong, readers can tell its files by this.
+pub(super) const WRITER: &str = concat!("protium ", env!("CARGO_PKG_VERSION"));
 
 /// Blocks end at the first column after this many bytes, before compression. Small
 /// enough that reading one column of many does not take long.
@@ -668,6 +673,7 @@ pub(super) fn write_tail<W: Write + Seek>(
     dst: &mut W,
     body_start: u64,
     stripes: &[StripeIndex],
+    writer: &str,
     page_rows: usize,
     schema_crc32c: Option<u32>,
     header: &[u8; HEADER_LEN],
@@ -736,6 +742,7 @@ pub(super) fn write_tail<W: Write + Seek>(
         count,
     } = blocks;
     let mut footer = schema_crc32c.unwrap_or(0).to_le_bytes().to_vec();
+    write_bytes(&mut footer, writer.as_bytes());
     write_varint(&mut footer, page_rows as u64);
     write_varint(&mut footer, stripes.len() as u64);
     for stripe in stripes {
@@ -866,6 +873,8 @@ impl<T> ColumnBlocks<T> {
 /// Lists about a column have an entry for every stripe, or for every leaf of every stripe
 /// in the order stripe, leaf.
 pub(super) struct Footer {
+    /// See [`WRITER`].
+    pub(super) writer: String,
     pub(super) page_rows: usize,
     pub(super) row_counts: Vec<u64>,
     /// Where the metadata blocks start, from the start of the file.
@@ -911,6 +920,9 @@ impl Footer {
 
         // Compared before, see `schema_checksum`.
         read_checksum(src).ok_or_else(invalid)?;
+        let writer = read_bytes(src)
+            .and_then(|name| String::from_utf8(name.to_vec()).ok())
+            .ok_or_else(invalid)?;
         let page_rows = read_varint(src)
             .and_then(|rows| usize::try_from(rows).ok())
             .filter(|&rows| rows > 0)
@@ -952,6 +964,7 @@ impl Footer {
             .ok_or_else(invalid)?;
 
         let mut footer = Self {
+            writer,
             page_rows,
             row_counts,
             blocks_start,
@@ -1226,7 +1239,16 @@ mod tests {
     fn write(stripes: &[StripeIndex]) -> Vec<u8> {
         let mut file = Cursor::new(vec![0; BODY]);
         file.set_position(BODY as u64);
-        write_tail(&mut file, 0, stripes, PAGE_ROWS, Some(42), &HEADER).unwrap();
+        write_tail(
+            &mut file,
+            0,
+            stripes,
+            "test 1",
+            PAGE_ROWS,
+            Some(42),
+            &HEADER,
+        )
+        .unwrap();
         file.into_inner()
     }
 
@@ -1251,6 +1273,7 @@ mod tests {
     fn check(file: &[u8], stripes: &[StripeIndex]) {
         let columns = stripes[0].columns.len();
         let footer = open(file, columns).unwrap();
+        assert_eq!(footer.writer, "test 1");
         assert_eq!(footer.page_rows, PAGE_ROWS);
         let mut file = Cursor::new(file);
         assert!(
@@ -1311,9 +1334,9 @@ mod tests {
         let footer = footer_range(&file);
         let blocks_start = open(&file, 6).unwrap().blocks_start as usize;
 
-        // CRC32C, rows per page, 2 stripes with row counts of 2 bytes, and the number of
-        // blocks.
-        let count_at = footer.start + 4 + 1 + 1 + 2 * 2;
+        // CRC32C, "test 1" with its length, rows per page, 2 stripes with row counts of 2
+        // bytes, and the number of blocks.
+        let count_at = footer.start + 4 + 7 + 1 + 1 + 2 * 2;
         let mut changed = file[footer.clone()].to_vec();
         changed[count_at - footer.start] += 1;
         let unknown = [200, 0, 3, 3, 0, 0, 0, 0];

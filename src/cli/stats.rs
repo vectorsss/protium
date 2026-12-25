@@ -53,6 +53,7 @@ pub fn run(
     let meta = FileMeta {
         path: path.display().to_string(),
         format_version: reader.version_str().to_string(),
+        written_by: reader.written_by().to_string(),
         row_count: reader.row_count(),
         stripe_count: reader.stripe_count(),
         region: reader.region_sizes(),
@@ -125,6 +126,7 @@ pub fn run(
 struct FileMeta {
     path: String,
     format_version: String,
+    written_by: String,
     row_count: u64,
     stripe_count: usize,
     /// `(header_bytes, body_bytes, footer_bytes)` from [`ProtiumReader::region_sizes`].
@@ -656,6 +658,7 @@ fn print_empty(meta: &FileMeta, as_json: bool) -> anyhow::Result<()> {
         let out = serde_json::json!({
             "file": meta.path,
             "format": meta.format_version,
+            "written_by": meta.written_by,
             "size_bytes": meta.size_bytes(),
             "schema_header_bytes": meta.header_bytes(),
             "body_bytes": meta.body_bytes(),
@@ -672,6 +675,7 @@ fn print_empty(meta: &FileMeta, as_json: bool) -> anyhow::Result<()> {
     } else {
         println!("File:     {}", meta.path);
         println!("Format:   {}", meta.format_version);
+        println!("Writer:   {}", meta.written_by);
         println!("Size:     {}", fmt_bytes(meta.size_bytes()));
         println!("  Schema header: {}", fmt_bytes(meta.header_bytes()));
         println!("  Body:          {}", fmt_bytes(meta.body_bytes()));
@@ -694,6 +698,7 @@ fn print_empty(meta: &FileMeta, as_json: bool) -> anyhow::Result<()> {
 fn print_markdown(meta: &FileMeta, col_stats: &[ColumnStats]) {
     println!("File:     {}", meta.path);
     println!("Format:   {}", meta.format_version);
+    println!("Writer:   {}", meta.written_by);
     println!("Size:     {} total", fmt_bytes(meta.size_bytes()));
     println!("  Schema header: {}", fmt_bytes(meta.header_bytes()));
     println!("  Body:          {}", fmt_bytes(meta.body_bytes()));
@@ -842,6 +847,7 @@ fn print_json(meta: &FileMeta, col_stats: &[ColumnStats]) -> anyhow::Result<()> 
     let out = serde_json::json!({
         "file": meta.path,
         "format": meta.format_version,
+        "written_by": meta.written_by,
         "size_bytes": meta.size_bytes(),
         "schema_header_bytes": meta.header_bytes(),
         "body_bytes": meta.body_bytes(),

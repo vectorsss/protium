@@ -33,6 +33,7 @@ This will be 0.1.0, the first release.
   with minimum, maximum, null count and small sets of distinct values, so that
   queries can skip them. Bloom filters for the columns that ask for them.
 - Checksums over the schema, the footer and every page.
+- Files say which version wrote them.
 - A description of every byte in `docs/FORMAT.md`.
 - Reading and copying single columns without touching the others, and reading any range of
   rows without decoding whole stripes.

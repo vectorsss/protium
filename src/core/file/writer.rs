@@ -7,7 +7,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 use super::footer::{
-    ColumnEntry, GroupLocation, LeafEntry, LeafParts, StripeIndex, write_schema, write_tail,
+    ColumnEntry, GroupLocation, LeafEntry, LeafParts, StripeIndex, WRITER, write_schema, write_tail,
 };
 use super::parts::StoredLeaves;
 use super::{
@@ -841,6 +841,7 @@ impl<W: Write + Seek> ProtiumWriter<W> {
             &mut self.inner,
             self.body_start,
             &stripes,
+            WRITER,
             self.page_rows,
             self.schema_crc32c,
             &self.end_magic,

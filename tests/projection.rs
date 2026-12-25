@@ -663,3 +663,31 @@ fn zero_copy_equivalent_to_decode_reencode_nested_types() {
         "nested: zero-copy and decode-reencode should be byte-identical"
     );
 }
+
+/// Files tell what encoded their data, which columns copied from another file keep.
+#[test]
+fn copies_keep_the_name_of_the_writer() {
+    let mut file = write_single_stripe(10);
+    let this_version = format!("protium {}", env!("CARGO_PKG_VERSION"));
+    let reader = ProtiumReader::new(Cursor::new(&file), &registry()).unwrap();
+    assert_eq!(reader.written_by(), this_version);
+
+    // As if another version had written it.
+    let footer_end = file.len() - 21;
+    let length = u64::from_le_bytes(file[footer_end..][..8].try_into().unwrap());
+    let footer = &mut file[footer_end - length as usize..footer_end];
+    let name = this_version.as_bytes();
+    let at = footer.windows(name.len()).position(|w| w == name).unwrap();
+    footer[at..][..7].copy_from_slice(b"another");
+    let checksum = crc32c::crc32c(footer);
+    file[footer_end + 8..][..4].copy_from_slice(&checksum.to_le_bytes());
+
+    let mut reader = ProtiumReader::new(Cursor::new(&file), &registry()).unwrap();
+    let another = this_version.replace("protium", "another");
+    assert_eq!(reader.written_by(), another);
+    let mut copy = Cursor::new(Vec::new());
+    reader.project_to(&["id"], &mut copy, &registry()).unwrap();
+    copy.set_position(0);
+    let copy = ProtiumReader::new(copy, &registry()).unwrap();
+    assert_eq!(copy.written_by(), another);
+}

@@ -65,6 +65,7 @@ protium slice events.protium -o subset.protium --columns ts,user_id,event_type
 protium stats events.protium --no-values
 # File:     events.protium
 # Format:   v1
+# Writer:   protium 0.1.0
 # Size:     101,858,649 bytes total
 #   Schema header: 1,129 bytes
 #   Body:          101,592,924 bytes

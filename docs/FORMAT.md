@@ -175,12 +175,16 @@ Integers without a type are varints.
 
 ```text
 CRC32C of the zstd frame with the schema: u32     0 if the schema is not in the file
+section with the name of the writer               such as "protium 0.1.0", in UTF-8
 rows per page                                     at least 1
 number of stripes                                 at least 1
 number of rows                                    for every stripe
 number of metadata blocks
 kind: u8, columns, length, uncompressed length, CRC32C: u32     for every metadata block
 ```
+
+The name of the writer has the program that encoded the data, and its version. If a version
+ever writes something wrong, readers can tell its files by this name.
 
 The metadata blocks lie next to each other in this order, and the last one ends where the
 footer starts. The CRC32C is that of the bytes in the file. A block is a zstd frame, or not
