@@ -62,6 +62,10 @@ const MAX_CANDIDATES: usize = 8;
 ///
 /// For any `(target, column)` pair that already matches — or that the optimizer
 /// could not have promoted — the column is returned unchanged.
+///
+/// A column does not know its unit of time, time zone or decimal scale, so a difference
+/// between those and `target` goes unnoticed here. Compare the types first if they can
+/// differ.
 pub fn reshape_to_schema_type(lc: LogicalColumn, target: &LogicalType) -> Result<LogicalColumn> {
     Ok(match (target, lc) {
         // Plain → Dictionary promotions the optimizer can perform.

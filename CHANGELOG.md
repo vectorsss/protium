@@ -16,6 +16,11 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `BlockCoder::decode_joined`, which a coder can implement to save a copy.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
 
+### Fixed
+- Python: `write_table` with a `schema` whose units of time or decimal scales differ from those
+  of the table wrote wrong values: 5 seconds became 5 milliseconds. They are converted now,
+  and it is an error if that would change a value.
+
 ## [0.1.0] - 2026-12-25
 
 The first release.

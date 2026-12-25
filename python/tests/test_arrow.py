@@ -399,6 +399,45 @@ def test_schema_must_match_the_table(tmp_path):
         pyprotium.write_table(path, table, schema="{}")
 
 
+def test_units_and_scales_become_those_of_the_schema(tmp_path):
+    path = str(tmp_path / "x.protium")
+    time = datetime.datetime(2018, 1, 15, 16, 43, 52)
+    values = {
+        "when": (time, pa.timestamp),
+        "duration": (datetime.timedelta(seconds=5), pa.duration),
+        "time": (time.time(), lambda unit: (pa.time32 if unit in ("s", "ms") else pa.time64)(unit)),
+        "list": ([time, None], lambda unit: pa.list_(pa.timestamp(unit))),
+        "struct": ({"a": 1, "t": time}, lambda unit: pa.struct({"a": pa.int64(), "t": pa.timestamp(unit)})),
+        "map": ([("k", time)], lambda unit: pa.map_(pa.string(), pa.timestamp(unit))),
+        "price": (decimal.Decimal("5.2"),
+                  lambda unit: pa.decimal128(20, {"s": 1, "ms": 2, "us": 3, "ns": 4}[unit])),
+    }
+    tables = {
+        unit: pa.table({name: pa.array([value, None], type_of(unit))
+                        for name, (value, type_of) in values.items()})
+        for unit in ["s", "ms", "us", "ns"]
+    }
+    for schema_unit, like in tables.items():
+        schema = pyprotium.optimize_schema(like)
+        for table in tables.values():
+            pyprotium.write_table(path, table, schema=schema)
+            assert pyprotium.read_table(path).equals(like), schema_unit
+
+
+@pytest.mark.parametrize("value, type, schema_type", [
+    (datetime.datetime(2018, 1, 15, 0, 0, 0, 1000), pa.timestamp("ms"), pa.timestamp("s")),
+    (datetime.datetime(9000, 1, 1), pa.timestamp("s"), pa.timestamp("ns")),
+    (decimal.Decimal("5.25"), pa.decimal128(10, 2), pa.decimal128(10, 1)),
+    (decimal.Decimal("12345.5"), pa.decimal128(10, 1), pa.decimal128(5, 1)),
+])
+def test_values_that_the_unit_of_the_schema_cannot_hold(tmp_path, value, type, schema_type):
+    path = tmp_path / "x.protium"
+    schema = pyprotium.optimize_schema(pa.table({"t": pa.array([None], schema_type)}))
+    with pytest.raises(ValueError, match="column 't'"):
+        pyprotium.write_table(str(path), pa.table({"t": pa.array([value], type)}), schema=schema)
+    assert not path.exists()
+
+
 def test_projection(tmp_path):
     tab = pa.table({
         "a": pa.array(np.arange(300, dtype=np.int64)),
