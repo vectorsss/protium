@@ -187,12 +187,12 @@ fi
 
 # Timing: decoding 4 wide columns must cost noticeably more than 1. If all
 # columns were always decoded, the two would be equal.
-t_one="$( { /usr/bin/time -p duckdb -unsigned :memory: -c \
-    "LOAD '${EXT}'; SELECT max(big_a) FROM read_protium('${PROJ_PROTIUM}');" >/dev/null; } 2>&1 \
-    | awk '/^real/ {print $2}')"
-t_four="$( { /usr/bin/time -p duckdb -unsigned :memory: -c \
-    "LOAD '${EXT}'; SELECT max(big_a),max(big_b),max(big_c),max(big_d) FROM read_protium('${PROJ_PROTIUM}');" >/dev/null; } 2>&1 \
-    | awk '/^real/ {print $2}')"
+seconds() {
+    local TIMEFORMAT=%R
+    { time duckdb -unsigned :memory: -c "LOAD '${EXT}'; $1" >/dev/null 2>&1; } 2>&1
+}
+t_one="$(seconds "SELECT max(big_a) FROM read_protium('${PROJ_PROTIUM}');")"
+t_four="$(seconds "SELECT max(big_a),max(big_b),max(big_c),max(big_d) FROM read_protium('${PROJ_PROTIUM}');")"
 echo "    decode 1 wide column: ${t_one}s   decode 4 wide columns: ${t_four}s"
 if awk -v a="${t_one}" -v b="${t_four}" 'BEGIN { exit !(b > a + 0.005) }'; then
     echo "    [PASS] 4-column decode slower than 1-column → only projected columns decoded"
