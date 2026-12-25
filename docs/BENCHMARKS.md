@@ -3,7 +3,8 @@
 How to measure Protium's compression ratio and speed yourself, and how to reproduce every
 table in [`PERFORMANCE.md`](PERFORMANCE.md). All data is public.
 
-- [Quick start](#quick-start): a first result in a few minutes, with one download of 175 MB
+- [Quick start](#quick-start): a first result in a few minutes, without a download or with one
+  of 175 MB
 - [1. What you need](#1-what-you-need)
 - [2. Get the data](#2-get-the-data)
 - [3. Set up](#3-set-up)
@@ -22,6 +23,11 @@ Run all commands in the root of the repository. No path is fixed: the data can b
 ```bash
 git clone https://github.com/vectorsss/protium && cd protium
 cargo build --release --features cli,datafusion
+
+# Two tables of 4G measurements are in the repository:
+target/release/protium convert data/ucc-4g.parquet -o ucc.protium --optimize
+target/release/protium stats ucc.protium --no-values
+
 scripts/fetch-fixtures.sh                      # ClickBench, 175 MB
 python3 scripts/clickbench.py hits_1.parquet   # size, memory and SQL queries
 ```
@@ -36,6 +42,7 @@ steps below.
 | Rust 1.88 or later | everything |
 | Python 3.12 or later | the comparisons with other formats |
 | `curl` | the downloads |
+| `unzip` | the drive tests (§1.7) |
 | `zstd` (the command) | the comparison with `csv.zst` (§1.5) |
 | 6 GB of disk space, and 5 GB more for all of DoNext | builds and data |
 | 8 GB of memory | one table at a time is in memory |
@@ -48,12 +55,20 @@ The scripts run on Linux and macOS.
 |---|---|---:|---|---|
 | ClickBench `hits_1.parquet` | web analytics: 1 M rows, 105 columns, mostly integers and texts | 175 MB | see [ClickBench](https://github.com/ClickHouse/ClickBench) | [download](https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_1.parquet) |
 | DoNext | 5G/4G measurements of TU Dortmund: 11 CSV tables, many decimal numbers | 4.8 GB | CC BY 4.0 | [doi.org/10.17877/TUDODATA-2026-T6MYPO](https://doi.org/10.17877/TUDODATA-2026-T6MYPO) |
+| UCC | 4G traces of a phone, University College Cork | 1.3 MB | CC BY 4.0 | in [`data/`](../data/README.md) |
+| DTU | 4G signals around a campus, Technical University of Denmark | 0.7 MB | CC BY 4.0 | in [`data/`](../data/README.md) |
+| Vienna | 4G/5G drive tests with phones and a scanner, TU Wien: 4 tables | 754 MB | CC BY 4.0 | [doi.org/10.5281/zenodo.21372657](https://doi.org/10.5281/zenodo.21372657) |
+| Salzburg | 4G drive tests, Salzburg Research | 47 MB | Apache-2.0 | [mherlich/wireless-data-set](https://github.com/mherlich/wireless-data-set) |
+| UCC, simulated | 4G simulation with ns-3, University College Cork | 4 MB | CC BY 4.0 | [doi.org/10.5281/zenodo.1219679](https://doi.org/10.5281/zenodo.1219679) |
 
 ```bash
 scripts/fetch-fixtures.sh                       # ClickBench → hits_1.parquet
 
 export DONEXT="$HOME/DoNext"                    # any directory
 scripts/fetch-fixtures.sh --donext "$DONEXT"    # all 11 tables of DoNext
+
+export DRIVE_TESTS="$HOME/drive-tests"          # any directory
+scripts/fetch-fixtures.sh --drive-tests "$DRIVE_TESTS"   # Vienna, Salzburg, UCC simulated
 ```
 
 Every download is checked for its size. Files that are complete are kept, so the command can
@@ -102,6 +117,10 @@ python3 scripts/vortex_comparison.py small   "$DONEXT"      # many small files
 # Against csv.zst and Avro, then against ORC
 scripts/donext_benchmark_all.sh "$DONEXT" 100000
 python3 scripts/donext_format_comparison.py "$DONEXT" 100000
+
+# Against Parquet and Vortex on the drive tests, with reading times
+python3 scripts/drive_tests.py                      # UCC and DTU, from data/
+python3 scripts/drive_tests.py "$DRIVE_TESTS"       # all eight tables
 ```
 
 `parquet` ends like this:
@@ -164,6 +183,7 @@ The times are for an Apple M1 Max, without building.
 | §1.6, reading | `python3 scripts/vortex_comparison.py read "$DONEXT"` | 25 s |
 | §1.6, writing | `python3 scripts/vortex_comparison.py write "$DONEXT"` | 85 s |
 | §1.6, small files | `python3 scripts/vortex_comparison.py small "$DONEXT"` | 45 s |
+| §1.7 | `python3 scripts/drive_tests.py "$DRIVE_TESTS"` | 26 s |
 | §2 and §3 | `python3 scripts/clickbench.py hits_1.parquet` | 22 s |
 | §4 | `cargo run --release --example codec_sizes` | 1 s |
 | §5 | `target/release/protium stats --no-values hits_1.protium` | 1 s |

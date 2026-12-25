@@ -13,6 +13,7 @@ packages in the versions that were measured.
 scripts/fetch-fixtures.sh                              # ClickBench, 175 MB → hits_1.parquet
 scripts/fetch-fixtures.sh --donext <dir>               # all of DoNext, 4.8 GB → <dir>
 scripts/fetch-fixtures.sh --donext <dir> H-Bahn/cell_data.csv      # single tables
+scripts/fetch-fixtures.sh --drive-tests <dir>          # Vienna, Salzburg, UCC simulated, 806 MB
 ```
 
 With `hits_1.parquet`, `PROTIUM_PARQUET_PATH=hits_1.parquet cargo test --release` also runs
@@ -147,6 +148,18 @@ cargo build --release --features cli
 pip install -r scripts/requirements.txt
 (cd python && maturin develop --release)       # pyprotium from this repository
 python3 scripts/vortex_comparison.py nested /path/to/DoNext
+```
+
+## `drive_tests.py` — other 4G/5G tables
+
+Compares Protium with Parquet and Vortex on eight tables from four sources. Without an
+argument it takes the two in [`../data/`](../data/README.md) and needs no download. Results
+are in [`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.7.
+
+```bash
+python3 scripts/drive_tests.py                  # two tables
+scripts/fetch-fixtures.sh --drive-tests <dir>
+python3 scripts/drive_tests.py <dir>            # all eight
 ```
 
 ## `csv_to_avro.py`
