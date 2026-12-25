@@ -226,34 +226,34 @@ for a single row with all its columns, on average for 20 random ones:
 
 | table | format | MB | 1 thread | 8 threads | one row |
 |---|---|---:|---:|---:|---:|
-| H-Bahn/cell | parquet zstd-3 | 16.95 | 65 / 65 | 13 / 74 | 3.8 |
-| H-Bahn/cell | vortex compact | 9.27 | 14 / 72 | 14 / 77 | 1.1 |
-| H-Bahn/cell | protium default | 8.56 | 57 / 56 | 11 / 73 | 2.1 |
-| H-Bahn/cell | protium optimized | 8.23 | 68 / 67 | 13 / 86 | 2.4 |
-| Mobile/cell | parquet zstd-3 | 36.14 | 117 / 118 | 22 / 132 | 3.3 |
-| Mobile/cell | vortex compact | 15.67 | 21 / 106 | 18 / 120 | 1.1 |
-| Mobile/cell | protium default | 12.21 | 110 / 110 | 19 / 137 | 2.7 |
-| Mobile/cell | protium optimized | 11.90 | 133 / 132 | 22 / 159 | 3.0 |
-| Mobile/iperf | parquet zstd-3 | 16.26 | 47 / 47 | 10 / 57 | 4.5 |
-| Mobile/iperf | vortex compact | 11.72 | 14 / 43 | 13 / 46 | 2.1 |
-| Mobile/iperf | protium default | 10.43 | 42 / 42 | 8 / 54 | 3.4 |
-| Mobile/iperf | protium optimized | 8.74 | 46 / 46 | 8 / 59 | 3.9 |
-| Mobile/latency | parquet zstd-3 | 39.09 | 138 / 144 | 26 / 173 | 4.2 |
-| Mobile/latency | vortex compact | 21.28 | 42 / 171 | 33 / 199 | 1.5 |
-| Mobile/latency | protium default | 24.12 | 163 / 163 | 28 / 204 | 3.7 |
-| Mobile/latency | protium optimized | 16.42 | 184 / 184 | 32 / 231 | 4.2 |
-| measurement reports | parquet zstd-3 | 20.70 | 89 / 89 | 25 / 101 | 9.3 |
-| measurement reports | vortex compact | 9.08 | 21 / 96 | 19 / 121 | 1.1 |
-| measurement reports | protium default | 7.09 | 67 / 67 | 13 / 84 | 2.9 |
-| measurement reports | protium optimized | 6.92 | 82 / 82 | 15 / 101 | 3.2 |
+| H-Bahn/cell | parquet zstd-3 | 16.95 | 64 / 64 | 14 / 78 | 3.7 |
+| H-Bahn/cell | vortex compact | 9.27 | 18 / 75 | 12 / 80 | 1.1 |
+| H-Bahn/cell | protium default | 8.56 | 54 / 54 | 10 / 69 | 1.5 |
+| H-Bahn/cell | protium optimized | 8.23 | 66 / 66 | 12 / 88 | 2.1 |
+| Mobile/cell | parquet zstd-3 | 36.14 | 115 / 116 | 23 / 136 | 3.4 |
+| Mobile/cell | vortex compact | 15.67 | 20 / 110 | 18 / 123 | 1.1 |
+| Mobile/cell | protium default | 12.21 | 105 / 105 | 19 / 134 | 2.1 |
+| Mobile/cell | protium optimized | 11.90 | 131 / 131 | 22 / 160 | 2.5 |
+| Mobile/iperf | parquet zstd-3 | 16.26 | 47 / 47 | 10 / 56 | 4.6 |
+| Mobile/iperf | vortex compact | 11.72 | 14 / 44 | 13 / 46 | 2.0 |
+| Mobile/iperf | protium default | 10.43 | 41 / 41 | 8 / 50 | 2.5 |
+| Mobile/iperf | protium optimized | 8.74 | 45 / 44 | 8 / 57 | 2.9 |
+| Mobile/latency | parquet zstd-3 | 39.09 | 137 / 143 | 26 / 171 | 4.2 |
+| Mobile/latency | vortex compact | 21.28 | 42 / 167 | 29 / 193 | 1.4 |
+| Mobile/latency | protium default | 24.12 | 157 / 157 | 26 / 192 | 2.9 |
+| Mobile/latency | protium optimized | 16.42 | 179 / 179 | 31 / 234 | 3.9 |
+| measurement reports | parquet zstd-3 | 20.70 | 86 / 87 | 19 / 98 | 8.5 |
+| measurement reports | vortex compact | 9.08 | 22 / 91 | 18 / 120 | 1.1 |
+| measurement reports | protium default | 7.09 | 65 / 65 | 13 / 87 | 2.5 |
+| measurement reports | protium optimized | 6.92 | 80 / 80 | 15 / 100 | 3.0 |
 
 - With one thread, optimized Protium takes 0.9 to 1.2 times the CPU time of Vortex
   `compact`. For Parquet see §1.4.
 - Vortex uses more than one thread even when limited to one, so its wall time is lower
   there.
-- For a single row, Protium decodes one page of 16,384 rows in every column, and what the
-  pages of a column share. Vortex is 1.6 to 2.9 times as fast. pyarrow reads a whole row
-  group of a Parquet file.
+- For a single row, Protium reads one page of 16,384 rows in every column, and what the
+  pages of a column share. It decodes numbers up to the row, and texts of the whole page.
+  Vortex is 1.3 to 2.8 times as fast. pyarrow reads a whole row group of a Parquet file.
 
 **Writing.** Wall time / CPU time in seconds, with the same number of threads for
 both formats, first 1 M rows of each file and 500,000 rows of the nested table:
