@@ -69,16 +69,16 @@ def test_write_protium_bad_path_raises():
         pyprotium.write_protium("/nonexistent_dir_xyz/file.protium", {"x": np.array([1], dtype=np.int32)})
 
 
-def test_write_protium_unsupported_value_type_raises():
+def test_write_protium_unsupported_value_type_raises(tmp_path):
     """Passing a dict value that is neither ndarray nor list raises TypeError."""
     with pytest.raises(TypeError):
-        pyprotium.write_protium("/tmp/ignored.protium", {"x": 42})
+        pyprotium.write_protium(str(tmp_path / "ignored.protium"), {"x": 42})
 
 
-def test_write_protium_list_with_wrong_element_type_raises():
+def test_write_protium_list_with_wrong_element_type_raises(tmp_path):
     """A list of integers (not str or bytes) should raise TypeError."""
     with pytest.raises(TypeError):
-        pyprotium.write_protium("/tmp/ignored.protium", {"x": [1, 2, 3]})
+        pyprotium.write_protium(str(tmp_path / "ignored.protium"), {"x": [1, 2, 3]})
 
 
 # ---------------------------------------------------------------------------
