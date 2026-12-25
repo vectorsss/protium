@@ -71,8 +71,8 @@ export DRIVE_TESTS="$HOME/drive-tests"          # any directory
 scripts/fetch-fixtures.sh --drive-tests "$DRIVE_TESTS"   # Vienna, Salzburg, UCC simulated
 ```
 
-Every download is checked for its size. Files that are complete are kept, so the command can
-be repeated after an interruption.
+Every download must have the SHA-256 that is written in the script. Files that are complete are
+kept, so the command can be repeated after an interruption.
 
 To start with less, name single tables. `flat` and `parquet` below use the tables they find:
 
@@ -80,7 +80,10 @@ To start with less, name single tables. `flat` and `parquet` below use the table
 scripts/fetch-fixtures.sh --donext "$DONEXT" H-Bahn/cell_data.csv Mobile/iperf_data.csv   # 174 MB
 ```
 
-If you download DoNext by hand, keep its directories:
+**DoNext has two versions.** Version 2 of July 2026 has other files for `Mobile/iperf_data.csv` and
+`Mobile/neighboring_data.csv`, with more columns. All numbers here are for those of version 1,
+which the script downloads. If you download DoNext by hand, choose version 1 for these two, and
+keep its directories:
 
 ```text
 DoNext/H-Bahn/{cell,datarate,iperf,latency,neighboring}_data.csv

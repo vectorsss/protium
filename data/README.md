@@ -28,7 +28,8 @@ LTE drive test measurements*, IEEE Dataport, 2020, <https://doi.org/10.21227/key
 CC BY 4.0.
 
 Changes: the CSV file is a Parquet table. No value was corrected: latitudes such as
-`55.782.605`, with two points, are as in the source, and therefore text.
+`55.782.605`, with two points, are as in the source, and therefore text. The table has all rows,
+columns and values of the CSV file.
 
 ## Making the files again
 
