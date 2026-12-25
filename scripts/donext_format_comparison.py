@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """DoNext format comparison — Protium vs Parquet vs ORC vs raw-zstd.
 
-For every DoNext CSV file, take the first N rows and write that same slice as:
-  - Protium   (.protium, optimizer-chosen encodings)
+For every DoNext file of measurements (*_data.csv), take the first N rows and write that
+same slice as:
+  - Protium   (.protium, zstd level 3, with default and with optimizer-chosen encodings)
   - Parquet  (pyarrow, zstd level 3)
   - ORC      (pyarrow, zstd)
   - raw zstd (csv.zst, zstd level 3)  -- the "no columnar layout" baseline
 
 All columnar formats use a single row-group / stripe covering the whole N-row
 slice, so the stripe size is identical across the three. Reports per-file
-compression ratio (raw_csv / encoded) and Protium's size advantage vs Parquet
-and ORC.
+sizes and how much smaller Protium is than Parquet and ORC. All three have their
+default encodings there; `vortex_comparison.py parquet` also compares encodings chosen
+for each column on both sides, and lz4.
 
 Caveats:
   - All three read the *same* truncated CSV, but each infers column types its
@@ -93,7 +95,8 @@ def protium_opt_size(csv, delim, work):
     schema = os.path.join(work, "opt.json")
     protium = os.path.join(work, "opt.protium")
     subprocess.run(
-        [PROTIUM, "optimize-schema", csv, "--delimiter", delim, "--out", schema],
+        [PROTIUM, "optimize-schema", csv, "--delimiter", delim, "--zstd-level", "3",
+         "--out", schema],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     subprocess.run(
@@ -132,14 +135,14 @@ def main():
     root = sys.argv[1]
     n = int(sys.argv[2]) if len(sys.argv) > 2 else 100_000
 
-    files = sorted(glob.glob(os.path.join(root, "**", "*.csv"), recursive=True))
+    files = sorted(glob.glob(os.path.join(root, "**", "*_data.csv"), recursive=True))
     if not files:
         print(f"no CSV files under {root}")
         sys.exit(1)
 
     print(f"# DoNext format comparison — first {n:,} rows/file, zstd level 3, single stripe\n")
     print("| file | rows | raw CSV | csv.zst | protium-default | protium-opt | parquet | orc | "
-          "opt vs parquet | opt vs orc |")
+          "default vs parquet | default vs orc |")
     print("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
 
     agg = {"vp": [], "vo": [], "gain": []}
@@ -161,8 +164,8 @@ def main():
             pqs = parquet_size(table, rows, work)
             orcs = orc_size(table, work)
 
-            vp = (pqs - ho) / pqs * 100.0    # protium-opt % smaller than parquet
-            vo = (orcs - ho) / orcs * 100.0
+            vp = (pqs - hd) / pqs * 100.0    # Protium default, % smaller than Parquet
+            vo = (orcs - hd) / orcs * 100.0
             gain = (hd - ho) / hd * 100.0    # optimizer gain (opt vs default)
             agg["vp"].append(vp)
             agg["vo"].append(vo)
@@ -182,9 +185,9 @@ def main():
         return xs[len(xs) // 2] if xs else 0.0
 
     if agg["vp"]:
-        print(f"\n**Protium-opt vs Parquet**: median {med(agg['vp']):+.1f}% smaller "
+        print(f"\n**Protium default vs Parquet**: median {med(agg['vp']):+.1f}% smaller "
               f"(range {min(agg['vp']):+.1f}% … {max(agg['vp']):+.1f}%)")
-        print(f"**Protium-opt vs ORC**: median {med(agg['vo']):+.1f}% smaller "
+        print(f"**Protium default vs ORC**: median {med(agg['vo']):+.1f}% smaller "
               f"(range {min(agg['vo']):+.1f}% … {max(agg['vo']):+.1f}%)")
         print(f"**Optimizer gain (opt vs default)**: median {med(agg['gain']):+.1f}% smaller "
               f"(range {min(agg['gain']):+.1f}% … {max(agg['gain']):+.1f}%)")

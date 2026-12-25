@@ -113,7 +113,7 @@ ZST=$(wc -c < "$WORK/data.csv.zst" | tr -d ' ')
 HD=$(wc -c < "$WORK/default.protium" | tr -d ' ')
 
 # --- protium optimized ---
-"$PROTIUM" optimize-schema "$CSV" --delimiter "$DELIM" --out "$WORK/opt.json" >/dev/null 2>&1
+"$PROTIUM" optimize-schema "$CSV" --delimiter "$DELIM" --zstd-level 3 --out "$WORK/opt.json" >/dev/null 2>&1
 "$PROTIUM" convert "$CSV" -o "$WORK/opt.protium" --schema "$WORK/opt.json" --delimiter "$DELIM" >/dev/null 2>&1
 HO=$(wc -c < "$WORK/opt.protium" | tr -d ' ')
 

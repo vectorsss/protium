@@ -3,13 +3,31 @@
 Times are for the machine below and vary by about 10 %. The commands that produce the
 numbers are next to them.
 
-> **In short**: on the 11 files of the DoNext 5G/4G measurements, optimized Protium files
-> are 47 to 86 % smaller than Parquet with zstd (median 60 %), 45 to 75 % smaller than
-> ORC, 61 to 83 % smaller than Avro with zstd, and smaller than Vortex `compact` on
-> every file (median 18 %, and 23 % with a million rows per file). The default encodings
-> come close: the optimizer saves another 2 to 28 % (median 5 %). On ClickBench web
-> analytics Protium is 35 % smaller than Parquet. Reading a whole table takes about as
-> much CPU time as with Vortex `compact` or Parquet.
+> **In short**: with the same compressor and default encodings on both sides, Protium
+> files are smaller than Parquet files on all 12 tables here. On the 11 files of the
+> DoNext 5G/4G measurements the median is 50 % with zstd (39 to 83 %) and 59 % with lz4
+> (47 to 91 %); on ClickBench web analytics it is 17 % and 15 %. With encodings chosen
+> for each column on both sides, it is 46 % (32 to 57 %) and 13 %. Protium is also smaller
+> than Vortex `compact` on every DoNext file (median 18 %). Reading takes 0.8 to
+> 1.1 times the CPU time of Parquet with zstd, and 0.9 to 1.4 times with lz4.
+
+## How the comparisons are made
+
+- **The same compressor on both sides**: zstd against zstd, lz4 against lz4.
+- **zstd always has level 3.** By itself, Protium's optimizer takes level 7 for columns
+  where that saves more than 3 %. Here it is told not to. With that choice, Protium files
+  are another 0.1 to 3 % smaller on DoNext and 8 % on ClickBench; Parquet files with level
+  7 are 1 to 8 % and 7 % smaller.
+- **Default encodings against default encodings, chosen against chosen.** "Protium
+  optimized" has encodings that were measured for each column. Its counterpart is
+  Parquet with the smallest encoding for each column, not Parquet's defaults. Vortex
+  `compact` always chooses encodings by itself.
+- **The same data**, the same number of rows per stripe and row group, and the same number
+  of threads. For §1.4 and §1.6 every file is read back and compared with its input.
+
+The numbers in a Protium file are mostly stored with pcodec and `decimal_float`, which
+need no further compressor. zstd or lz4 only follow for texts, dictionaries and similar
+columns. That is why the choice between them changes little on measurements.
 
 ## Test environment
 
@@ -49,35 +67,89 @@ PROTIUM_REPORT_MAX_ROWS=100000 PROTIUM_PARQUET_PATH=hits_1.parquet \
 # Persists to target/format-comparison.md.
 ```
 
-At 100,000 rows × 105 columns. The report itself shows units of 2^20 bytes:
+At 100,000 rows × 105 columns, all with default encodings unless it says optimized:
 
-| Format / Configuration | MB | vs csv | vs parquet/snappy |
-|---|---:|---:|---:|
-| **protium optimized** | **6.32** | 15.1 × | **2.02 ×** |
-| protium optimized (10k-row stripes) | 6.97 | 13.7 × | 1.83 × |
-| protium default | 7.57 | 12.6 × | 1.68 × |
-| protium default (10k-row stripes) | 7.97 | 12.0 × | 1.60 × |
-| zstd-3 on the raw bytes of the columns | 8.27 | 11.5 × | 1.54 × |
-| parquet (zstd-3) | 9.69 | 9.8 × | 1.32 × |
-| protium optimized (lz4 instead of zstd) | 10.48 | 9.1 × | 1.22 × |
-| parquet (lz4_raw) | 12.34 | 7.7 × | 1.03 × |
-| lz4 on the raw bytes of the columns | 12.43 | 7.7 × | 1.02 × |
-| parquet (snappy) | 12.74 | 7.5 × | 1.00 × |
-| csv.zst (zstd-3) | 13.09 | 7.3 × | 0.97 × |
-| ndjson.zst (zstd-3) | 14.99 | 6.4 × | 0.85 × |
-| avro (deflate) | 15.90 | 6.0 × | 0.80 × |
-| csv | 95.28 | 1.0 × | 0.13 × |
-| ndjson | 249.78 | 0.4 × | 0.05 × |
+| Format | none | zstd-3 | lz4 | snappy |
+|---|---:|---:|---:|---:|
+| **protium, optimized** | | **6.88** | **9.44** | |
+| **protium** | | **7.57** | **10.47** | |
+| parquet | | 9.14 | 12.34 | 12.74 |
+| the raw bytes of the columns | | 8.27 | 12.43 | |
+| csv | 95.28 | 13.09 | | |
+| ndjson | 249.78 | 14.99 | | |
 
-- Protium is 35 % smaller than Parquet with zstd, and 24 % smaller than zstd on the raw
-  bytes. With 10,000 rows it is 30 % smaller than Parquet (668 KB and 954 KB).
-- The optimizer saves 17 % here, mostly by storing columns that repeat together as one
-  table, and with a higher level of zstd for texts.
-- Stripes of 10,000 rows cost 10 %. In return, queries can skip more.
-- lz4 instead of zstd makes the files 66 % larger.
+Sizes in MB. Avro with deflate takes 15.90 MB. The Parquet files here are written by the
+Rust library, those in §1.4 by pyarrow.
+
+- With zstd Protium is 17 % smaller than Parquet, with lz4 15 %.
+- The optimizer saves another 9 to 10 %, nearly all of it by storing columns that repeat
+  together as one table. When it may also choose the level of zstd, the file has 6.32 MB.
+- lz4 instead of zstd makes the files 37 to 38 % larger. Here most columns are texts and
+  small integers.
+- Stripes of 10,000 rows cost 5 to 8 %. In return, queries can skip more.
 - In catalog mode a file is about 1 KB smaller, because the schema is stored elsewhere.
 
-## 1.5 DoNext 5G/4G — vs csv.zst, Avro, Parquet and ORC
+## 1.4 Protium vs Parquet with the same compressor
+
+The first 100,000 rows of each table (or all, if it has fewer), sizes in MB. Parquet is
+written by pyarrow with one row group:
+
+| file | zstd-3: Parquet | Protium | smaller by | lz4: Parquet | Protium | smaller by | zstd-3, encodings chosen by size: Parquet | Protium | smaller by |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| H-Bahn/cell_data | 3.34 | 1.66 | **50 %** | 4.12 | 1.68 | **59 %** | 2.97 | 1.60 | **46 %** |
+| H-Bahn/datarate_data | 5.18 | 2.82 | **46 %** | 6.09 | 2.84 | **53 %** | 4.45 | 2.73 | **39 %** |
+| H-Bahn/iperf_data | 5.22 | 2.83 | **46 %** | 6.14 | 2.84 | **54 %** | 4.51 | 2.75 | **39 %** |
+| H-Bahn/latency_data | 1.80 | 1.03 | **42 %** | 2.09 | 1.04 | **50 %** | 1.63 | 0.92 | **43 %** |
+| H-Bahn/neighboring_data | 3.69 | 1.33 | **64 %** | 4.39 | 1.34 | **70 %** | 3.08 | 1.32 | **57 %** |
+| Mobile/cell_data | 3.42 | 1.10 | **68 %** | 4.33 | 1.11 | **74 %** | 2.37 | 1.06 | **55 %** |
+| Mobile/iperf_data | 6.40 | 3.94 | **39 %** | 7.43 | 3.95 | **47 %** | 5.29 | 3.41 | **36 %** |
+| Mobile/latency_data | 3.42 | 1.80 | **47 %** | 4.15 | 1.81 | **56 %** | 2.71 | 1.30 | **52 %** |
+| Mobile/neighboring_data | 1.93 | 0.71 | **63 %** | 2.43 | 0.72 | **71 %** | 1.36 | 0.58 | **57 %** |
+| static/cell_data | 0.72 | 0.12 | **83 %** | 1.33 | 0.12 | **91 %** | 0.16 | 0.11 | **32 %** |
+| static/latency_data | 2.35 | 0.99 | **58 %** | 3.09 | 0.99 | **68 %** | 1.78 | 0.94 | **47 %** |
+| ClickBench hits | 9.15 | 7.57 | **17 %** | 12.32 | 10.47 | **15 %** | 7.90 | 6.88 | **13 %** |
+
+"Encodings chosen by size" is the smallest of dictionary, plain, delta and byte stream
+split for every column of the Parquet file, and Protium's optimizer.
+
+**Speed.** CPU time with one thread and default encodings, for the first 1 M rows of each
+table, and 500,000 rows of the measurement reports and of ClickBench:
+
+| table | compressor | Parquet: MB | read, ms | write, s | Protium: MB | read, ms | write, s |
+|---|---|---:|---:|---:|---:|---:|---:|
+| H-Bahn/cell | zstd-3 | 16.95 | 74 | 0.40 | 8.56 | 66 | 0.49 |
+| H-Bahn/cell | lz4 | 21.00 | 58 | 0.35 | 8.68 | 65 | 0.48 |
+| Mobile/cell | zstd-3 | 36.14 | 137 | 0.75 | 12.21 | 130 | 0.87 |
+| Mobile/cell | lz4 | 46.07 | 99 | 0.64 | 12.28 | 132 | 0.86 |
+| Mobile/iperf | zstd-3 | 16.26 | 54 | 0.29 | 10.43 | 49 | 0.45 |
+| Mobile/iperf | lz4 | 18.89 | 39 | 0.25 | 10.45 | 49 | 0.45 |
+| Mobile/latency | zstd-3 | 39.09 | 171 | 1.01 | 24.12 | 190 | 1.39 |
+| Mobile/latency | lz4 | 47.16 | 133 | 0.87 | 24.23 | 192 | 1.36 |
+| measurement reports | zstd-3 | 20.70 | 102 | 0.57 | 7.09 | 81 | 0.54 |
+| measurement reports | lz4 | 26.14 | 79 | 0.50 | 7.15 | 83 | 0.53 |
+| ClickBench hits | zstd-3 | 63.95 | 339 | 1.31 | 54.22 | 256 | 1.34 |
+| ClickBench hits | lz4 | 94.56 | 257 | 1.11 | 84.96 | 225 | 1.10 |
+
+- **Reading with zstd**, Protium takes 0.8 to 1.1 times the CPU time of Parquet.
+- **Reading with lz4**, Parquet is faster on the measurements: Protium takes 1.0 to 1.4
+  times as long there, and 0.9 times on ClickBench. With lz4 instead of zstd, Parquet needs
+  22 to 28 % less time. Protium does not get faster on measurements, because most of the
+  time goes into numbers, which use neither.
+- **Writing** takes Protium 0.9 to 1.6 times as long with zstd, and 1.0 to 1.8 times with
+  lz4.
+- On measurements, lz4 therefore has no advantage in Protium. On ClickBench it reads 12 %
+  faster, for files that are 57 % larger.
+
+```bash
+cargo build --release --features cli
+pip install pyarrow numpy fastavro vortex-data maturin
+(cd python && maturin develop --release)
+export PROTIUM_PARQUET_PATH=hits_1.parquet      # for the rows of ClickBench
+python3 scripts/vortex_comparison.py parquet       /path/to/DoNext
+python3 scripts/vortex_comparison.py parquet-speed /path/to/DoNext
+```
+
+## 1.5 DoNext 5G/4G — vs csv.zst, Avro and ORC
 
 **DoNext** (TU Dortmund, doi:10.17877/TUDODATA-2026-T6MYPO, CC BY 4.0) holds 5G/4G
 measurements as semicolon-separated CSV. "Avro + zstd" models how such reports are
@@ -85,27 +157,25 @@ commonly stored: Avro without compression, then zstd-3 over the file. Parquet an
 are written by pyarrow with zstd, all rows in one row group. The first 100,000 rows of
 each file (or all, if it has fewer), sizes in MB:
 
-| file | raw csv | csv.zst | avro + zstd | parquet | orc | protium default | protium optimized | smaller than parquet |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| H-Bahn/cell_data | 19.70 | 4.18 | 5.07 | 3.34 | 3.78 | 1.66 | **1.60** | 52% |
-| H-Bahn/datarate_data | 22.42 | 6.32 | 7.31 | 5.18 | 5.01 | 2.82 | **2.73** | 47% |
-| H-Bahn/iperf_data | 22.26 | 6.33 | 7.32 | 5.22 | 5.04 | 2.83 | **2.75** | 47% |
-| H-Bahn/latency_data | 23.74 | 2.17 | 2.45 | 1.80 | 2.16 | 1.03 | **0.92** | 49% |
-| H-Bahn/neighboring_data | 11.84 | 2.84 | 4.06 | 3.69 | 3.55 | 1.33 | **1.31** | 65% |
-| Mobile/cell_data | 18.47 | 3.31 | 4.08 | 3.42 | 2.85 | 1.10 | **1.06** | 69% |
-| Mobile/iperf_data | 28.75 | 7.70 | 8.71 | 6.40 | 6.88 | 3.94 | **3.40** | 47% |
-| Mobile/latency_data | 23.58 | 3.19 | 3.77 | 3.42 | 3.09 | 1.80 | **1.30** | 62% |
-| Mobile/neighboring_data | 12.46 | 1.61 | 1.97 | 1.93 | 1.64 | 0.71 | **0.58** | 70% |
-| static/cell_data | 19.62 | 0.86 | 0.62 | 0.72 | 0.42 | 0.12 | **0.10** | 86% |
-| static/latency_data | 25.69 | 2.78 | 3.01 | 2.35 | 2.06 | 0.99 | **0.94** | 60% |
+| file | raw csv | csv.zst | avro + zstd | orc | parquet | protium default | protium optimized |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| H-Bahn/cell_data | 19.70 | 4.18 | 5.07 | 3.78 | 3.34 | 1.66 | **1.60** |
+| H-Bahn/datarate_data | 22.42 | 6.32 | 7.31 | 5.01 | 5.18 | 2.82 | **2.73** |
+| H-Bahn/iperf_data | 22.26 | 6.33 | 7.32 | 5.04 | 5.22 | 2.83 | **2.75** |
+| H-Bahn/latency_data | 23.74 | 2.17 | 2.45 | 2.16 | 1.80 | 1.03 | **0.92** |
+| H-Bahn/neighboring_data | 11.84 | 2.84 | 4.06 | 3.55 | 3.69 | 1.33 | **1.32** |
+| Mobile/cell_data | 18.47 | 3.31 | 4.08 | 2.85 | 3.42 | 1.10 | **1.06** |
+| Mobile/iperf_data | 28.75 | 7.70 | 8.71 | 6.88 | 6.40 | 3.94 | **3.41** |
+| Mobile/latency_data | 23.58 | 3.19 | 3.77 | 3.09 | 3.42 | 1.80 | **1.30** |
+| Mobile/neighboring_data | 12.46 | 1.61 | 1.97 | 1.64 | 1.93 | 0.71 | **0.58** |
+| static/cell_data | 19.62 | 0.86 | 0.62 | 0.42 | 0.72 | 0.12 | **0.11** |
+| static/latency_data | 25.69 | 2.78 | 3.01 | 2.06 | 2.35 | 0.99 | **0.94** |
 
-- Optimized Protium is the smallest on all 11 files: 54 to 88 % smaller than
-  `csv.zst`, 61 to 83 % than Avro + zstd, 47 to 86 % than Parquet, 45 to 75 %
-  than ORC.
+- With its default encodings, Protium is the smallest on all 11 files: 44 to 86 % smaller
+  than `csv.zst`, 52 to 81 % than Avro + zstd, 42 to 71 % than ORC. For Parquet see
+  §1.4. The optimizer saves another 1 to 28 % (median 5 %).
 - Most of the difference comes from floating-point columns (see §1.6).
-- Parquet and Protium use zstd level 3, but the optimizer takes level 7 for a column where
-  that saves more than 3 %. With level 7 for everything, Parquet files are 1 to 8 % smaller
-  here and 7 % on ClickBench. pyarrow does not let ORC's level be set.
+- pyarrow does not let ORC's level of zstd be set, so ORC has the default of its library.
 
 ```bash
 cargo build --release --features cli
@@ -118,7 +188,7 @@ python3 scripts/donext_format_comparison.py /path/to/DoNext 100000   # Parquet a
 
 [Vortex](https://github.com/vortex-data/vortex) is the closest competitor on
 file size: its `compact` profile, like Protium, uses pcodec for numbers and zstd
-for text. Measured with `vortex-data` 0.98.0, 100 k rows
+for text. Its `default` profile uses neither. Measured with `vortex-data` 0.98.0, 100 k rows
 per Protium stripe and Parquet row group. All formats get the same Arrow table,
 and every file is read back and compared with it.
 
@@ -127,20 +197,21 @@ in MB:
 
 | file | parquet zstd-3 | vortex default | vortex compact | protium default | protium optimized | optimized vs compact |
 |---|---:|---:|---:|---:|---:|---:|
-| H-Bahn/cell_data | 3.339 | 2.929 | 1.780 | 1.663 | 1.597 | +10.3% |
-| H-Bahn/datarate_data | 5.184 | 4.409 | 2.964 | 2.822 | 2.732 | +7.8% |
-| H-Bahn/iperf_data | 5.220 | 4.505 | 2.965 | 2.829 | 2.748 | +7.3% |
-| H-Bahn/latency_data | 1.795 | 2.119 | 1.580 | 1.034 | 0.921 | +41.7% |
-| H-Bahn/neighboring_data | 3.692 | 2.718 | 1.599 | 1.330 | 1.310 | +18.1% |
-| Mobile/cell_data | 3.419 | 2.686 | 1.377 | 1.103 | 1.056 | +23.3% |
-| Mobile/iperf_data | 6.404 | 6.145 | 4.136 | 3.938 | 3.396 | +17.9% |
-| Mobile/latency_data | 3.419 | 4.080 | 1.948 | 1.800 | 1.298 | +33.3% |
-| Mobile/neighboring_data | 1.935 | 3.253 | 1.047 | 0.710 | 0.580 | +44.6% |
-| static/cell_data | 0.716 | 0.776 | 0.156 | 0.123 | 0.103 | +33.7% |
-| static/latency_data | 2.350 | 2.136 | 1.050 | 0.993 | 0.941 | +10.3% |
+| H-Bahn/cell_data | 3.339 | 2.929 | 1.780 | 1.663 | 1.601 | +10.1% |
+| H-Bahn/datarate_data | 5.184 | 4.409 | 2.964 | 2.822 | 2.734 | +7.8% |
+| H-Bahn/iperf_data | 5.220 | 4.505 | 2.965 | 2.829 | 2.750 | +7.3% |
+| H-Bahn/latency_data | 1.795 | 2.119 | 1.580 | 1.034 | 0.923 | +41.6% |
+| H-Bahn/neighboring_data | 3.692 | 2.718 | 1.599 | 1.330 | 1.316 | +17.7% |
+| Mobile/cell_data | 3.419 | 2.686 | 1.377 | 1.103 | 1.059 | +23.0% |
+| Mobile/iperf_data | 6.404 | 6.145 | 4.136 | 3.938 | 3.408 | +17.6% |
+| Mobile/latency_data | 3.419 | 4.080 | 1.948 | 1.800 | 1.304 | +33.1% |
+| Mobile/neighboring_data | 1.935 | 3.253 | 1.047 | 0.710 | 0.583 | +44.3% |
+| static/cell_data | 0.716 | 0.776 | 0.156 | 0.123 | 0.107 | +31.6% |
+| static/latency_data | 2.350 | 2.136 | 1.050 | 0.993 | 0.944 | +10.1% |
 
-Median +18.1 %. With the first 1 M rows of each file the median is +22.5 % (range
-+7.3 % to +41.3 %).
+Median +17.7 %. With the first 1 M rows of each file the median is +22.5 % (range
++7.3 % to +41.2 %). With its default encodings, too, Protium is smaller than `compact` on
+all 11 files, by 5 to 35 %.
 
 Most of the lead comes from floating-point columns. Loggers print numbers as decimal
 text, often with six significant digits, and `decimal_float` stores those digits
@@ -156,7 +227,7 @@ with the list of neighbour cells from the same scan (413,546 in total):
 | vortex default | 17.49 | +92.6% |
 | vortex compact | 9.08 | +0.0% |
 | protium default | 7.09 | -21.9% |
-| protium optimized | 6.88 | -24.2% |
+| protium optimized | 6.92 | -23.8% |
 
 "Avro + zstd-3" is how such reports are commonly stored; Protium needs 71 % less
 space.
@@ -167,33 +238,33 @@ for a single row with all its columns, on average for 20 random ones:
 
 | table | format | MB | 1 thread | 8 threads | one row |
 |---|---|---:|---:|---:|---:|
-| H-Bahn/cell | parquet zstd-3 | 16.95 | 72 / 72 | 14 / 86 | 4.0 |
-| H-Bahn/cell | vortex compact | 9.27 | 20 / 75 | 13 / 84 | 1.7 |
-| H-Bahn/cell | protium default | 8.56 | 65 / 65 | 12 / 85 | 2.3 |
-| H-Bahn/cell | protium optimized | 8.22 | 69 / 69 | 13 / 93 | 2.4 |
-| Mobile/cell | parquet zstd-3 | 36.14 | 134 / 135 | 26 / 158 | 3.6 |
-| Mobile/cell | vortex compact | 15.67 | 21 / 104 | 20 / 123 | 1.4 |
-| Mobile/cell | protium default | 12.21 | 123 / 123 | 21 / 157 | 2.9 |
-| Mobile/cell | protium optimized | 11.88 | 133 / 133 | 22 / 166 | 2.9 |
-| Mobile/iperf | parquet zstd-3 | 16.26 | 53 / 53 | 11 / 60 | 4.4 |
-| Mobile/iperf | vortex compact | 11.72 | 14 / 45 | 14 / 47 | 2.4 |
-| Mobile/iperf | protium default | 10.43 | 47 / 47 | 8 / 60 | 3.7 |
-| Mobile/iperf | protium optimized | 8.70 | 48 / 48 | 9 / 62 | 4.0 |
-| Mobile/latency | parquet zstd-3 | 39.09 | 165 / 171 | 28 / 198 | 4.6 |
-| Mobile/latency | vortex compact | 21.28 | 38 / 167 | 30 / 203 | 2.0 |
-| Mobile/latency | protium default | 24.12 | 180 / 180 | 31 / 232 | 4.0 |
-| Mobile/latency | protium optimized | 16.33 | 180 / 180 | 32 / 240 | 4.1 |
-| measurement reports | parquet zstd-3 | 20.70 | 99 / 99 | 21 / 110 | 9.6 |
-| measurement reports | vortex compact | 9.08 | 22 / 94 | 19 / 130 | 1.5 |
-| measurement reports | protium default | 7.09 | 77 / 77 | 15 / 98 | 3.3 |
-| measurement reports | protium optimized | 6.88 | 84 / 84 | 16 / 106 | 3.3 |
+| H-Bahn/cell | parquet zstd-3 | 16.95 | 73 / 73 | 15 / 86 | 4.4 |
+| H-Bahn/cell | vortex compact | 9.27 | 16 / 79 | 16 / 88 | 1.8 |
+| H-Bahn/cell | protium default | 8.56 | 67 / 67 | 12 / 86 | 2.4 |
+| H-Bahn/cell | protium optimized | 8.23 | 69 / 69 | 13 / 93 | 2.4 |
+| Mobile/cell | parquet zstd-3 | 36.14 | 136 / 137 | 25 / 152 | 3.5 |
+| Mobile/cell | vortex compact | 15.67 | 20 / 106 | 18 / 121 | 1.5 |
+| Mobile/cell | protium default | 12.21 | 124 / 124 | 21 / 160 | 3.0 |
+| Mobile/cell | protium optimized | 11.90 | 135 / 135 | 23 / 171 | 2.9 |
+| Mobile/iperf | parquet zstd-3 | 16.26 | 53 / 53 | 11 / 64 | 4.9 |
+| Mobile/iperf | vortex compact | 11.72 | 14 / 43 | 14 / 47 | 2.4 |
+| Mobile/iperf | protium default | 10.43 | 48 / 48 | 9 / 67 | 3.9 |
+| Mobile/iperf | protium optimized | 8.74 | 49 / 49 | 9 / 63 | 3.9 |
+| Mobile/latency | parquet zstd-3 | 39.09 | 164 / 170 | 29 / 201 | 4.7 |
+| Mobile/latency | vortex compact | 21.28 | 33 / 172 | 30 / 205 | 2.1 |
+| Mobile/latency | protium default | 24.12 | 185 / 185 | 30 / 223 | 4.0 |
+| Mobile/latency | protium optimized | 16.42 | 186 / 186 | 32 / 245 | 4.3 |
+| measurement reports | parquet zstd-3 | 20.70 | 99 / 100 | 23 / 115 | 9.8 |
+| measurement reports | vortex compact | 9.08 | 25 / 95 | 20 / 132 | 1.5 |
+| measurement reports | protium default | 7.09 | 78 / 78 | 15 / 99 | 3.4 |
+| measurement reports | protium optimized | 6.92 | 86 / 86 | 16 / 105 | 3.4 |
 
 - With one thread, optimized Protium takes 0.9 to 1.3 times the CPU time of Vortex
-  `compact`, and 0.8 to 1.1 times that of Parquet.
+  `compact`. For Parquet see §1.4.
 - Vortex uses more than one thread even when limited to one, so its wall time is lower
   there.
 - For a single row, Protium decodes one page of 16,384 rows in every column, and what the
-  pages of a column share. Vortex is 1.4 to 2.2 times as fast. pyarrow reads a whole row
+  pages of a column share. Vortex is 1.3 to 2.3 times as fast. pyarrow reads a whole row
   group of a Parquet file.
 
 **Writing.** Wall time / CPU time in seconds, with the same number of threads for
@@ -201,34 +272,34 @@ both formats, first 1 M rows of each file and 500,000 rows of the nested table:
 
 | table | MB in memory | threads | vortex default | vortex compact | protium default | protium, schema given | protium optimized |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| H-Bahn/cell | 138 | 1 | 0.11 / 0.37 | 0.56 / 0.58 | 0.49 / 0.49 | 0.44 / 0.44 | 1.37 / 1.37 |
-| H-Bahn/cell | 138 | 8 | 0.12 / 0.46 | 0.17 / 0.71 | 0.08 / 0.54 | 0.11 / 0.53 | 0.28 / 1.53 |
-| Mobile/cell | 261 | 1 | 0.29 / 0.63 | 0.90 / 0.92 | 0.87 / 0.86 | 0.71 / 0.71 | 1.43 / 1.43 |
-| Mobile/cell | 261 | 8 | 0.20 / 0.77 | 0.26 / 1.10 | 0.15 / 1.01 | 0.14 / 0.82 | 0.29 / 1.64 |
-| Mobile/iperf | 97 | 1 | 0.10 / 0.28 | 0.41 / 0.42 | 0.45 / 0.45 | 0.31 / 0.31 | 1.54 / 1.53 |
-| Mobile/iperf | 97 | 8 | 0.09 / 0.35 | 0.12 / 0.52 | 0.09 / 0.52 | 0.06 / 0.36 | 0.29 / 1.74 |
-| Mobile/latency | 377 | 1 | 0.76 / 0.96 | 1.36 / 1.39 | 1.39 / 1.39 | 1.54 / 1.54 | 2.91 / 2.90 |
-| Mobile/latency | 377 | 8 | 0.28 / 1.18 | 0.40 / 1.71 | 0.27 / 1.59 | 0.39 / 1.88 | 0.72 / 3.43 |
-| measurement reports | 162 | 1 | 0.28 / 0.43 | 0.61 / 0.63 | 0.54 / 0.54 | 0.46 / 0.46 | 1.24 / 1.24 |
-| measurement reports | 162 | 8 | 0.14 / 0.55 | 0.18 / 0.78 | 0.17 / 0.58 | 0.14 / 0.49 | 0.37 / 1.38 |
+| H-Bahn/cell | 138 | 1 | 0.13 / 0.38 | 0.56 / 0.58 | 0.48 / 0.48 | 0.40 / 0.40 | 1.28 / 1.28 |
+| H-Bahn/cell | 138 | 8 | 0.12 / 0.47 | 0.16 / 0.71 | 0.09 / 0.56 | 0.10 / 0.51 | 0.28 / 1.53 |
+| Mobile/cell | 261 | 1 | 0.33 / 0.63 | 0.90 / 0.92 | 0.86 / 0.86 | 0.70 / 0.70 | 1.40 / 1.40 |
+| Mobile/cell | 261 | 8 | 0.21 / 0.78 | 0.27 / 1.12 | 0.15 / 1.00 | 0.14 / 0.81 | 0.28 / 1.61 |
+| Mobile/iperf | 97 | 1 | 0.10 / 0.29 | 0.42 / 0.43 | 0.45 / 0.45 | 0.30 / 0.30 | 1.44 / 1.44 |
+| Mobile/iperf | 97 | 8 | 0.09 / 0.35 | 0.13 / 0.52 | 0.09 / 0.50 | 0.05 / 0.34 | 0.27 / 1.65 |
+| Mobile/latency | 377 | 1 | 0.88 / 0.98 | 1.39 / 1.41 | 1.38 / 1.38 | 1.44 / 1.44 | 2.76 / 2.75 |
+| Mobile/latency | 377 | 8 | 0.27 / 1.16 | 0.38 / 1.64 | 0.26 / 1.58 | 0.37 / 1.77 | 0.68 / 3.25 |
+| measurement reports | 162 | 1 | 0.15 / 0.45 | 0.63 / 0.64 | 0.53 / 0.53 | 0.42 / 0.42 | 1.17 / 1.17 |
+| measurement reports | 162 | 8 | 0.15 / 0.57 | 0.19 / 0.80 | 0.17 / 0.61 | 0.13 / 0.47 | 0.34 / 1.32 |
 
 - With the default encodings, writing takes about as long as with Vortex `compact`.
-- The optimizer costs time: with 8 threads, optimized Protium takes 1.1 to 2.4 times as long
-  as Vortex `compact`; with one thread, 1.6 to 3.8 times. `write_table` measures encodings
+- The optimizer costs time: with 8 threads, optimized Protium takes 1.0 to 2.1 times as long
+  as Vortex `compact`; with one thread, 1.6 to 3.4 times. `write_table` measures encodings
   on 100,000 rows spread over the table. For many files of the same kind, choose the
   encodings once with `pyprotium.optimize_schema` and pass them as `schema`.
 - Vortex `default` uses more than one thread even when limited to one.
 
-**Many small files**, average bytes per file, each written with default options. The same nested table is cut into
-files of the given number of rows. The last three columns keep the schema outside
-the file:
+**Many small files**, average bytes per file. The same nested table is cut into files
+of the given number of rows. Protium has encodings that were chosen once, beforehand. The
+last three columns keep the schema outside the file:
 
 | rows per file | avro + zstd-3 | parquet zstd-3 | vortex compact | protium | avro records + zstd-3 | vortex compact, no schema | protium, shared schema |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 100 | 6,261 | 19,199 | 25,407 | 8,502 | 5,752 | 24,343 | 7,796 |
-| 1,000 | 59,741 | 65,574 | 45,110 | 23,529 | 59,214 | 44,046 | 22,823 |
-| 10,000 | 524,095 | 475,782 | 208,371 | 155,163 | 523,550 | 207,307 | 154,457 |
-| 100,000 | 4,745,432 | 4,036,805 | 1,735,336 | 1,317,261 | 4,743,313 | 1,734,272 | 1,316,555 |
+| 100 | 6,261 | 19,199 | 25,407 | 8,473 | 5,752 | 24,343 | 7,808 |
+| 1,000 | 59,741 | 65,574 | 45,110 | 23,563 | 59,214 | 44,046 | 22,898 |
+| 10,000 | 524,095 | 475,782 | 208,371 | 155,842 | 523,550 | 207,307 | 155,177 |
+| 100,000 | 4,745,416 | 4,036,805 | 1,735,336 | 1,322,736 | 4,743,313 | 1,734,272 | 1,322,072 |
 
 - With 100,000 rows per file Protium is 24 % smaller than Vortex, with 1,000 rows
   48 %, with 100 rows 67 %. The growing difference is per-file overhead.
@@ -314,7 +385,8 @@ per stripe and not on the file:
 | `131072 --optimize` | 0.84 GB | 6.8 s | 81.1 MB |
 | `0` (one stripe) | 2.6 GB | 1.4 s | 98.4 MB |
 
-As Parquet with zstd level 3 and 131,072 rows per row group, the same table takes 114.8 MB.
+As Parquet with zstd level 3 and 131,072 rows per row group, the same table takes 114.8 MB:
+the counterpart of the 97.2 MB, because both have default encodings.
 
 More rows per stripe do not always give a smaller file: encodings that adapt to the data,
 such as dictionaries, start again with every stripe.
@@ -373,7 +445,8 @@ All commands in one place:
 # 0. Real-data DoNext benchmark — after downloading the dataset:
 scripts/donext_benchmark_all.sh /path/to/DoNext 100000      # full per-file matrix
 python3 scripts/donext_format_comparison.py /path/to/DoNext 100000   # Parquet, ORC
-python3 scripts/vortex_comparison.py flat /path/to/DoNext            # also: nested, small, write, read
+python3 scripts/vortex_comparison.py flat /path/to/DoNext
+# also instead of flat: nested, small, write, read, parquet, parquet-speed
 
 # 1. Compression numbers (writes target/format-comparison.md):
 PROTIUM_PARQUET_PATH=hits_1.parquet \

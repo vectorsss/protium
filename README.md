@@ -28,17 +28,19 @@ compression framework in Rust with its own file format, `.protium`.
 - 🗄️ **Made to be kept.** [A description of every byte](docs/FORMAT.md), and checksums over
   the schema, the footer and every page.
 
-Sizes in MB, for the first 100,000 rows of real tables:
+Sizes in MB, for the first 100,000 rows of real tables. Everything is compressed with
+zstd level 3, and both formats have their default encodings:
 
-| Table | csv.zst | Parquet + zstd | Protium | smaller than Parquet |
+| Table | csv.zst | Parquet | Protium | smaller than Parquet |
 |---|---:|---:|---:|---:|
-| 5G measurements (DoNext `H-Bahn/cell_data`) | 4.18 | 3.34 | **1.60** | 52 % |
-| 5G measurements (DoNext `Mobile/cell_data`) | 3.31 | 3.42 | **1.06** | 69 % |
-| Web analytics (ClickBench, 105 columns) | 13.09 | 9.69 | **6.32** | 35 % |
+| 5G measurements (DoNext `H-Bahn/cell_data`) | 4.18 | 3.34 | **1.66** | 50 % |
+| 5G measurements (DoNext `Mobile/cell_data`) | 3.31 | 3.42 | **1.10** | 68 % |
+| Web analytics (ClickBench, 105 columns) | 13.09 | 9.15 | **7.57** | 17 % |
 
-These files were written with `--optimize`. On all 11 DoNext tables Protium is 47 to 86 %
-smaller than Parquet, and 7 to 45 % smaller than Vortex `compact`. Reading a whole table
-takes about as much CPU time as with either of them.
+On all 11 DoNext tables Protium is 39 to 83 % smaller than Parquet, and 47 to 91 % if both
+use lz4. With encodings chosen for each column in both formats it is 32 to 57 %, and 7 to
+44 % compared with Vortex `compact`. Reading a whole table takes 0.8 to 1.1 times the CPU
+time of Parquet with zstd, and 0.9 to 1.4 times with lz4.
 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) has all numbers and how to reproduce them.
 
 > **Name:** protium is hydrogen-1, the lightest atom.

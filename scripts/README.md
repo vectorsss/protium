@@ -105,7 +105,7 @@ rows per file). The combined table prints to stdout and is saved to
 
 ## `donext_format_comparison.py` — protium vs parquet vs orc vs zstd
 
-Writes the first N rows of every DoNext CSV as Protium (optimizer-chosen
+Writes the first N rows of every DoNext CSV as Protium (default and optimizer-chosen
 encodings), Parquet (pyarrow, zstd level 3), ORC (pyarrow, zstd), and `csv.zst`
 (raw zstd-3 baseline), all in a single row-group/stripe so the stripe size is
 identical across the three columnar formats. Prints a per-file table of
@@ -117,8 +117,7 @@ pip install pyarrow            # ORC writing needs pyarrow (no Rust ORC writer)
 python3 scripts/donext_format_comparison.py /path/to/DoNext 100000
 ```
 
-Args: `<dataset_dir> [n_rows=100000]`. Parquet and Protium use zstd level 3,
-except that Protium's optimizer takes level 7 where that saves enough. pyarrow's ORC
+Args: `<dataset_dir> [n_rows=100000]`. Parquet and Protium use zstd level 3. pyarrow's ORC
 writer does not expose a zstd level, so the ORC column uses Apache ORC's default level.
 Results are in [`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.5.
 
@@ -128,8 +127,10 @@ Compares sizes on the DoNext files as flat tables (`flat`), on nested
 Measurement Reports built from the serving-cell and neighbour tables (`nested`),
 and on many small files with the schema inside and outside the file (`small`).
 `write` and `read` compare times with the same number of threads for all formats.
+`parquet` and `parquet-speed` compare Protium and Parquet with the same compressor, zstd
+or lz4, and with default or chosen encodings on both sides.
 Results are in
-[`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.6.
+[`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.4 and §1.6.
 
 ```bash
 cargo build --release --features cli

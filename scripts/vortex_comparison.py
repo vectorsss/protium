@@ -4,7 +4,7 @@
 Vortex's `compact` profile uses the same building blocks as Protium (pcodec for
 numbers, zstd for text), so it is the closest competitor on file size.
 
-Five parts, each run on its own:
+Seven parts, each run on its own:
 
   flat     every DoNext CSV as one flat table
   nested   serving-cell rows, each with the list of neighbour cells measured in
@@ -13,6 +13,13 @@ Five parts, each run on its own:
            each file and with the schema kept outside
   write    write times with the same number of threads for both formats
   read     times for reading whole tables and single rows
+  parquet  sizes of Protium and Parquet files with the same compressor: zstd or lz4
+           with the default encodings, and zstd with encodings chosen for each column
+  parquet-speed
+           times for reading and writing Protium and Parquet with the same compressor
+
+zstd has level 3 everywhere. Protium's optimizer would take level 7 for some columns, so
+it is told not to.
 
 Every format gets the same Arrow table (`small` hands it to the protium CLI as
 NDJSON, because only the CLI writes files with an external schema). Every
@@ -25,10 +32,14 @@ Usage:
   scripts/vortex_comparison.py small  <DoNext-dir>
   scripts/vortex_comparison.py write  <DoNext-dir> [rows_per_file=1000000]
   scripts/vortex_comparison.py read   <DoNext-dir> [rows_per_file=1000000]
+  scripts/vortex_comparison.py parquet       <DoNext-dir> [rows_per_file=100000]
+  scripts/vortex_comparison.py parquet-speed <DoNext-dir> [rows_per_file=1000000]
+
+The last two also use the ClickBench file that PROTIUM_PARQUET_PATH names, if it is set.
 
 Requires: pip install pyarrow numpy fastavro vortex-data, plus pyprotium built
-from python/ in this repository. `small` also needs the protium CLI (cargo build
---release --features cli, or PROTIUM_BIN).
+from python/ in this repository. `small`, `parquet` and `parquet-speed` also need the
+protium CLI (cargo build --release --features cli, or PROTIUM_BIN).
 """
 import concurrent.futures
 import glob
@@ -169,8 +180,12 @@ def avro_records(table, schema):
     return len(ZSTD.compress(out.getvalue(), asbytes=True))
 
 
-def write_parquet(table, path):
-    pq.write_table(table, path, compression="zstd", compression_level=3, row_group_size=STRIPE_ROWS)
+PARQUET_CODECS = {"zstd": {"compression": "zstd", "compression_level": 3},
+                  "lz4": {"compression": "lz4"}}
+
+
+def write_parquet(table, path, codec="zstd", **options):
+    pq.write_table(table, path, row_group_size=STRIPE_ROWS, **PARQUET_CODECS[codec], **options)
 
 
 def write_vortex(profile):
@@ -180,7 +195,7 @@ def write_vortex(profile):
 
 def write_protium(optimize, **options):
     return lambda table, path: pyprotium.write_table(
-        path, table, optimize=optimize, stripe_rows=STRIPE_ROWS, **options)
+        path, table, optimize=optimize, zstd_level=3, stripe_rows=STRIPE_ROWS, **options)
 
 
 def read_vortex(path):
@@ -318,7 +333,7 @@ def small(root):
     with tempfile.TemporaryDirectory(prefix="vortex_cmp_") as work:
         at = lambda name: os.path.join(work, name)
         write_ndjson(table.slice(0, sample_rows).to_pylist() + [empty_report(table)], at("sample.json"))
-        cli("optimize-schema", at("sample.json"), "--out", at("schema.json"))
+        cli("optimize-schema", at("sample.json"), "--zstd-level", "3", "--out", at("schema.json"))
         for rows, count in plan:
             total = dict.fromkeys(names, 0)
             for i in range(count):
@@ -349,11 +364,11 @@ def small(root):
                   flush=True)
 
 
-def for_each_table(measure, root, rows):
+def for_each_table(measure, root, rows, more=()):
     """Run `measure` in a new process for each table: memory left over from others changes
     the times."""
     context = multiprocessing.get_context("spawn")
-    for name in ["H-Bahn/cell", "Mobile/cell", "Mobile/iperf", "Mobile/latency", REPORTS]:
+    for name in ["H-Bahn/cell", "Mobile/cell", "Mobile/iperf", "Mobile/latency", REPORTS, *more]:
         process = context.Process(target=measure, args=(root, rows, name))
         process.start()
         process.join()
@@ -383,7 +398,7 @@ REPORTS = "measurement reports"
 
 def write_speed_of(root, rows, name):
     table = load_table(root, rows, name)
-    schema = pyprotium.optimize_schema(table)
+    schema = pyprotium.optimize_schema(table, zstd_level=3)
     with tempfile.TemporaryDirectory(prefix="vortex_cmp_") as work:
         out = os.path.join(work, "file")
         for threads in [1, 8]:
@@ -447,9 +462,140 @@ def read_speed_of(root, rows, name):
             print(f"| {name} | {label} | " + " | ".join(cells) + " |", flush=True)
 
 
+def default_schema(table, codec):
+    """Protium's default encodings, with `codec` wherever zstd would be."""
+    with tempfile.TemporaryDirectory(prefix="vortex_cmp_") as work:
+        parquet, schema = os.path.join(work, "head.parquet"), os.path.join(work, "schema.json")
+        pq.write_table(table.slice(0, 1), parquet)
+        cli("infer-schema", parquet, "--out", schema)
+        with open(schema) as f:
+            return f.read().replace('"zstd"', f'"{codec}"')
+
+
+def parquet_encodings(table):
+    """The encoding that makes each column smallest, as Protium's optimizer measures it."""
+    dictionaries, others = [], {}
+    for field in table.schema:
+        choices = [None, "PLAIN"]  # None is a dictionary, the default.
+        if pa.types.is_integer(field.type):
+            choices.append("DELTA_BINARY_PACKED")
+        if pa.types.is_floating(field.type) or pa.types.is_integer(field.type) and field.type.bit_width > 16:
+            choices.append("BYTE_STREAM_SPLIT")
+        if pa.types.is_string(field.type) or pa.types.is_binary(field.type):
+            choices += ["DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"]
+        sizes = {}
+        for choice in choices:
+            out = pa.BufferOutputStream()
+            write_parquet(table.select([field.name]), out, use_dictionary=choice is None,
+                          column_encoding=choice and {field.name: choice})
+            sizes[choice] = out.getvalue().size
+        best = min(sizes, key=sizes.get)
+        if best is None:
+            dictionaries.append(field.name)
+        else:
+            others[field.name] = best
+    return {"use_dictionary": dictionaries, "column_encoding": others or None}
+
+
+def clickbench(rows):
+    path = os.environ.get("PROTIUM_PARQUET_PATH")
+    return pq.read_table(path).slice(0, rows).combine_chunks() if path else None
+
+
+def parquet_file(job):
+    root, path, rows = job
+    table = read_csv(path, rows) if path else clickbench(rows)
+    name = os.path.relpath(path, root).removesuffix(".csv") if path else CLICKBENCH
+    tuned = parquet_encodings(table)
+    pairs = {
+        "zstd": (write_parquet, write_protium(False)),
+        "lz4": (lambda t, out: write_parquet(t, out, "lz4"),
+                write_protium(False, schema=default_schema(table, "lz4"))),
+        "chosen": (lambda t, out: write_parquet(t, out, **tuned), write_protium(True)),
+    }
+    sizes = {}
+    with tempfile.TemporaryDirectory(prefix="vortex_cmp_") as work:
+        out = os.path.join(work, "file")
+        for pair, writers in pairs.items():
+            sizes[pair] = []
+            for write, read in zip(writers, [pq.read_table, pyprotium.read_table]):
+                write(table, out)
+                check(f"{name}: {pair}", table, read(out))
+                sizes[pair].append(os.path.getsize(out))
+    return name, sizes
+
+
+CLICKBENCH = "ClickBench hits"
+
+
+def parquet_sizes(root, rows):
+    paths = sorted(glob.glob(os.path.join(root, "*", "*_data.csv")))
+    if os.environ.get("PROTIUM_PARQUET_PATH"):
+        paths.append(None)
+    pairs = {"zstd": "zstd-3, default encodings", "lz4": "lz4, default encodings",
+             "chosen": "zstd-3, encodings chosen by size"}
+    print(f"### Protium and Parquet: first {rows:,} rows of each file, sizes in MB\n")
+    print("| file | " + " | ".join(f"parquet, {p} | protium | smaller by" for p in pairs.values()) + " |")
+    print("|---|" + "---:|" * (3 * len(pairs)))
+    gains = {pair: [] for pair in pairs}
+    with concurrent.futures.ProcessPoolExecutor(4) as pool:
+        for name, sizes in pool.map(parquet_file, [(root, p, rows) for p in paths]):
+            cells = []
+            for pair, (parquet, protium) in sizes.items():
+                gain = percent_smaller(protium, parquet)
+                if name != CLICKBENCH:
+                    gains[pair].append(gain)
+                cells.append(f"{parquet / 1e6:.2f} | {protium / 1e6:.2f} | {gain:.0f} %")
+            print(f"| {name} | " + " | ".join(cells) + " |", flush=True)
+    print("\nProtium is smaller by, on the DoNext files:")
+    for pair, label in pairs.items():
+        print(f"- {label}: median {np.median(gains[pair]):.0f} %, "
+              f"range {min(gains[pair]):.0f} to {max(gains[pair]):.0f} %")
+
+
+def parquet_speed(root, rows):
+    """CPU time of reading (best of five) and writing (best of two) with one thread and
+    the default encodings."""
+    print("### Protium and Parquet: CPU time with one thread, default encodings\n")
+    print("| table | compressor | parquet MB | protium MB | parquet read ms | protium read ms | "
+          "parquet write s | protium write s |")
+    print("|---|---|" + "---:|" * 6, flush=True)
+    names = [CLICKBENCH] if os.environ.get("PROTIUM_PARQUET_PATH") else []
+    for_each_table(parquet_speed_of, root, rows, names)
+
+
+def parquet_speed_of(root, rows, name):
+    table = clickbench(rows // 2) if name == CLICKBENCH else load_table(root, rows, name)
+    pa.set_cpu_count(1)
+    formats = {}
+    for codec in PARQUET_CODECS:
+        formats["parquet", codec] = (
+            lambda out, codec=codec: write_parquet(table, out, codec),
+            lambda path: pq.read_table(path, use_threads=False))
+        formats["protium", codec] = (
+            lambda out, write=write_protium(False, schema=default_schema(table, codec), threads=1):
+                write(table, out),
+            lambda path: pyprotium.read_table(path, threads=1))
+    results = {}
+    with tempfile.TemporaryDirectory(prefix="vortex_cmp_") as work:
+        path = lambda key: os.path.join(work, "-".join(key))
+        for key, (write, _) in formats.items():
+            seconds = min(timed(lambda: write(path(key)))[2] for _ in range(2))
+            results[key] = [os.path.getsize(path(key)) / 1e6, float("inf"), seconds]
+        # In turns, so that a slow moment does not hit one format only.
+        for _ in range(5):
+            for key, (_, read) in formats.items():
+                results[key][1] = min(results[key][1], timed(lambda: read(path(key)))[2] * 1e3)
+    for codec in PARQUET_CODECS:
+        (size, read, write), (size2, read2, write2) = results["parquet", codec], results["protium", codec]
+        print(f"| {name} | {codec} | {size:.2f} | {size2:.2f} | {read:.0f} | {read2:.0f} | "
+              f"{write:.2f} | {write2:.2f} |", flush=True)
+
+
 def main():
     parts = {"flat": (flat, 100_000), "nested": (nested, 500_000), "small": (small, None),
-             "write": (write_speed, 1_000_000), "read": (read_speed, 1_000_000)}
+             "write": (write_speed, 1_000_000), "read": (read_speed, 1_000_000),
+             "parquet": (parquet_sizes, 100_000), "parquet-speed": (parquet_speed, 1_000_000)}
     if len(sys.argv) < 3 or sys.argv[1] not in parts:
         sys.exit(__doc__)
     part, rows = parts[sys.argv[1]]

@@ -11,11 +11,15 @@
 //! - ndjson.zst (zstd level 3)
 //! - parquet (Snappy, default)
 //! - parquet (zstd level 3)
+//! - parquet (lz4)
 //! - avro (deflate) — using apache-avro 0.21, Apache-2.0 licensed
 //! - protium self-contained default schema
 //! - protium self-contained optimized schema
 //! - protium catalog-mode default schema
 //! - protium catalog-mode optimized schema
+//!
+//! Comparisons are between equals: the same compressor, zstd always with level 3, and
+//! default encodings against default encodings.
 //!
 //! **Dataset**
 //! - If `PROTIUM_PARQUET_PATH` is set, the first 10 000 rows are read from that
@@ -1462,7 +1466,7 @@ struct ProtiumMeasure {
     catalog_side_bytes: Option<usize>,
 }
 
-fn build_optimized_schema(dataset: &FlatDataset) -> Schema {
+fn build_optimized_schema(dataset: &FlatDataset, optimizer: Optimizer) -> Schema {
     let triples: Vec<(String, LogicalType, LogicalColumn)> = dataset
         .schema
         .columns
@@ -1472,7 +1476,7 @@ fn build_optimized_schema(dataset: &FlatDataset) -> Schema {
             (spec.name.clone(), spec.logical_type.clone(), lc)
         })
         .collect();
-    Optimizer::new().optimize(triples).expect("optimizer")
+    optimizer.optimize(triples).expect("optimizer")
 }
 
 /// Fetch a dataset column reshaped to match `schema_col`'s logical type.
@@ -1865,8 +1869,10 @@ fn format_comparison_report() {
     let parquet_snappy_bytes = write_parquet_bytes(&dataset, PqCompression::SNAPPY);
 
     eprintln!("  Writing parquet (zstd)...");
-    let parquet_zstd_bytes =
-        write_parquet_bytes(&dataset, PqCompression::ZSTD(ZstdLevel::default()));
+    let parquet_zstd_bytes = write_parquet_bytes(
+        &dataset,
+        PqCompression::ZSTD(ZstdLevel::try_new(3).expect("level 3 exists")),
+    );
 
     // LZ4_RAW is the current Parquet standard LZ4 codec (non-deprecated).
     // LZ4 (legacy Hadoop framing) is deprecated per PARQUET-2032.
@@ -1888,12 +1894,12 @@ fn format_comparison_report() {
     let default_schema = dataset.schema.clone();
 
     eprintln!("  Building optimized schema (this may take a moment)...");
-    let optimized_schema = build_optimized_schema(&dataset);
+    let optimized_schema = build_optimized_schema(&dataset, Optimizer::new().with_zstd_level(3));
 
-    // lz4-terminal variants: same pipelines as default/optimized but with
-    // the trailing "zstd" coder replaced by "lz4" in every pipeline.
+    // The default pipelines with "lz4" instead of the trailing "zstd", and pipelines
+    // chosen for lz4: those chosen for zstd are larger with it.
     let default_schema_lz4 = lz4_terminal_schema(&default_schema);
-    let optimized_schema_lz4 = lz4_terminal_schema(&optimized_schema);
+    let optimized_schema_lz4 = build_optimized_schema(&dataset, Optimizer::with_terminal("lz4"));
 
     eprintln!("  Writing protium default...");
     let protium_sc_default = write_protium(default_schema.clone(), &dataset, "protium default");
@@ -2212,34 +2218,29 @@ fn format_comparison_report() {
     writeln!(&mut report, "## Takeaways").unwrap();
     writeln!(&mut report).unwrap();
 
-    let best_protium = protium_rows
-        .iter()
-        .filter(|r| r.catalog_annotation.is_none()) // exclude "combined" rows
-        .min_by_key(|r| r.bytes)
-        .expect("at least one protium row");
-
-    let parquet_zstd_sz = parquet_zstd_bytes.len();
-
     let mut bullets: Vec<String> = Vec::new();
 
-    // Best protium vs parquet-zstd
-    if best_protium.bytes < parquet_zstd_sz {
-        let pct = 100.0 * (parquet_zstd_sz - best_protium.bytes) as f64 / parquet_zstd_sz as f64;
+    // Protium and Parquet, both with default encodings and the same compressor.
+    for (codec, protium, parquet) in [
+        (
+            "zstd",
+            protium_sc_default.file_bytes,
+            parquet_zstd_bytes.len(),
+        ),
+        (
+            "lz4",
+            protium_sc_default_lz4.file_bytes,
+            parquet_lz4_bytes.len(),
+        ),
+    ] {
+        let pct = 100.0 * (protium as f64 - parquet as f64) / parquet as f64;
         bullets.push(format!(
-            "`{}` ({}) beats parquet/zstd ({}) by {:.1}% on this dataset.",
-            best_protium.label,
-            fmt_bytes(best_protium.bytes),
-            fmt_bytes(parquet_zstd_sz),
-            pct
-        ));
-    } else {
-        let pct = 100.0 * (best_protium.bytes - parquet_zstd_sz) as f64 / parquet_zstd_sz as f64;
-        bullets.push(format!(
-            "`{}` ({}) is {:.1}% larger than parquet/zstd ({}) on this dataset.",
-            best_protium.label,
-            fmt_bytes(best_protium.bytes),
-            pct,
-            fmt_bytes(parquet_zstd_sz)
+            "With {codec} and default encodings on both sides, Protium ({}) is {:.1}% {} than \
+             Parquet ({}).",
+            fmt_bytes(protium),
+            pct.abs(),
+            if pct < 0.0 { "smaller" } else { "larger" },
+            fmt_bytes(parquet),
         ));
     }
 
@@ -2391,43 +2392,7 @@ fn format_comparison_report() {
         ));
     }
 
-    // 3. Is parquet+zstd close to protium?
-    // Reaffirm with new context row by row.
-    {
-        let pq_zstd = parquet_zstd_bytes.len();
-        let protium_best_no_cat = protium_rows
-            .iter()
-            .filter(|r| r.catalog_annotation.is_none())
-            .filter(|r| !r.label.contains("stripe"))
-            .min_by_key(|r| r.bytes)
-            .map(|r| (r.label.as_str(), r.bytes));
-        if let Some((label, protium_sz)) = protium_best_no_cat {
-            if protium_sz < pq_zstd {
-                let pct = 100.0 * (pq_zstd - protium_sz) as f64 / pq_zstd as f64;
-                bullets.push(format!(
-                    "**Protium vs parquet/zstd gap (single-stripe)**: best protium \
-                     configuration `{}` ({}) beats parquet/zstd ({}) by {:.1}%.",
-                    label,
-                    fmt_bytes(protium_sz),
-                    fmt_bytes(pq_zstd),
-                    pct,
-                ));
-            } else {
-                let pct = 100.0 * (protium_sz - pq_zstd) as f64 / pq_zstd as f64;
-                bullets.push(format!(
-                    "**Protium vs parquet/zstd gap (single-stripe)**: best protium \
-                     configuration `{}` ({}) is {:.1}% larger than parquet/zstd ({}) on \
-                     this dataset.",
-                    label,
-                    fmt_bytes(protium_sz),
-                    pct,
-                    fmt_bytes(pq_zstd),
-                ));
-            }
-        }
-    }
-
-    // 4. Is the file-format framing free?
+    // 3. Is the file-format framing free?
     // Compare pure-zstd (no framing) vs protium self-contained default (zstd terminal; minimal shaping).
     {
         let pure = pure_zstd_bytes.len();
