@@ -6,6 +6,7 @@
 //! necessary, for example when a condition cannot be computed here.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io::{Read, Seek};
 use std::ops::Range;
 use std::sync::Arc;
@@ -107,6 +108,7 @@ struct Selection<'a, R: Read + Seek> {
     reader: &'a mut ProtiumReader<R>,
     table: &'a SchemaRef,
     stripe: usize,
+    /// How many rows of the stripe are wanted, from its start.
     rows: usize,
     page_rows: usize,
     pages: Vec<usize>,
@@ -172,19 +174,24 @@ impl<R: Read + Seek> Selection<'_, R> {
     }
 }
 
-/// Read the rows of a stripe that meet `conditions`, and maybe others.
+impl fmt::Display for Condition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.expression.fmt(f)
+    }
+}
+
+/// Read those of the first `rows` rows of a stripe that meet `conditions`, and maybe others.
 ///
 /// `table` has the types that the columns of the file should have, `columns` says which of
 /// them are wanted, and `schema` has their fields. Also returns how many pages were left out.
 pub(super) fn read_matches<R: Read + Seek>(
     reader: &mut ProtiumReader<R>,
-    stripe: usize,
+    (stripe, rows): (usize, usize),
     conditions: &[Condition],
     table: &SchemaRef,
     columns: &[usize],
     schema: &SchemaRef,
 ) -> DfResult<(RecordBatch, usize)> {
-    let rows = reader.stripe_row_count(stripe).unwrap_or(0) as usize;
     let page_rows = reader.metadata().page_rows();
     let pages = rows.div_ceil(page_rows);
     let mut selection = Selection {

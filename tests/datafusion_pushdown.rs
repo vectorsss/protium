@@ -8,13 +8,9 @@
 //!    exact result set.
 //!
 //! **B. Pruning effectiveness** — verifies that stripes are actually skipped.
-//!    We inspect `ProtiumExec::keep_stripes` after `scan()` to confirm the
-//!    pruning mask excludes the expected stripes, rather than relying purely
-//!    on result correctness.
-//!
-//! The approach for pruning observation is direct inspection of the
-//! `keep_stripes` field on `ProtiumExec` (cast via `ExecutionPlan::as_any`).
-//! This avoids adding any runtime counters to production code.
+//!    We inspect `ProtiumExec::stripes` after `scan()` to confirm that the
+//!    expected stripes are left out, rather than relying purely on result
+//!    correctness.
 
 #![cfg(feature = "datafusion")]
 
@@ -197,13 +193,8 @@ async fn run_sql(path: &Path, query: &str) -> Vec<arrow::record_batch::RecordBat
     df.collect().await.expect("collect")
 }
 
-/// Extract the `keep_stripes` field from the first `ProtiumExec` node in the
-/// logical plan built by `ProtiumTableProvider::scan`.  This is the primary
-/// mechanism for asserting *pruning effectiveness* without a runtime counter.
-///
-/// Returns `Some(keep_stripes)` when pruning is active, `None` when no pruning
-/// mask was set (all stripes kept).
-async fn get_keep_stripes(path: &Path, filter: Expr) -> Option<Vec<usize>> {
+/// The stripes that a scan with this filter reads.
+async fn stripes_read(path: &Path, filter: Expr) -> Vec<usize> {
     let provider = ProtiumTableProvider::try_new(path).expect("try_new");
     let ctx = SessionContext::new();
 
@@ -218,7 +209,7 @@ async fn get_keep_stripes(path: &Path, filter: Expr) -> Option<Vec<usize>> {
         .as_any()
         .downcast_ref::<ProtiumExec>()
         .expect("ProtiumExec");
-    exec.keep_stripes().map(|s| s.to_vec())
+    exec.stripes().to_vec()
 }
 
 // ---------------------------------------------------------------------------
@@ -359,10 +350,8 @@ fn correctness_a6_all_stripes_excluded() {
 // ---------------------------------------------------------------------------
 
 /// Test B1: Verify stripe 0 and 1 are pruned when only stripe 2 matches.
-///
-/// Uses `get_keep_stripes` to directly inspect the pruning mask on `ProtiumExec`.
 #[test]
-fn pruning_b1_keep_stripes_inspection() {
+fn pruning_b1_one_stripe_left() {
     let tmp = NamedTempFile::new().unwrap();
     let stripe0: Vec<i64> = (0..100).collect();
     let stripe1: Vec<i64> = (500..600).collect();
@@ -371,10 +360,8 @@ fn pruning_b1_keep_stripes_inspection() {
 
     // WHERE val > 1000 → only stripe 2 can match (stripe 0 max=99, stripe 1 max=599)
     let filter = col("val").gt(lit(1000i64));
-    let keep = tokio_run!(get_keep_stripes(tmp.path(), filter));
+    let keep = tokio_run!(stripes_read(tmp.path(), filter));
 
-    // The keep list should only contain stripe 2 (index 2).
-    let keep = keep.expect("pruning_stats should produce Some(keep_stripes)");
     assert_eq!(keep, vec![2], "only stripe 2 should survive pruning");
 }
 
@@ -389,9 +376,8 @@ fn pruning_b2_no_stripes_pruned() {
     // WHERE val > 0 → both stripes potentially match (stripe 0 max=99, stripe 1 max=599)
     // Stripe 0 has values 1..99 > 0, so it can't be pruned.
     let filter = col("val").gt(lit(0i64));
-    let keep = tokio_run!(get_keep_stripes(tmp.path(), filter));
+    let keep = tokio_run!(stripes_read(tmp.path(), filter));
     // Both stripes should be kept.
-    let keep = keep.expect("should have keep list");
     assert_eq!(keep.len(), 2, "both stripes should survive");
     assert!(keep.contains(&0));
     assert!(keep.contains(&1));
@@ -407,9 +393,8 @@ fn pruning_b3_all_pruned() {
 
     // WHERE val > 1000000 — neither stripe has values that high
     let filter = col("val").gt(lit(1_000_000i64));
-    let keep = tokio_run!(get_keep_stripes(tmp.path(), filter));
+    let keep = tokio_run!(stripes_read(tmp.path(), filter));
     // Should be empty (all pruned).
-    let keep = keep.expect("should have keep list");
     assert!(keep.is_empty(), "all stripes should be pruned: {keep:?}");
 }
 
@@ -659,10 +644,10 @@ fn write_dictionary_stripes(path: &Path) {
 fn range_filters_skip_stripes_of_dictionary_columns() {
     let tmp = NamedTempFile::new().expect("tempfile");
     write_dictionary_stripes(tmp.path());
-    let keep = |filter| tokio_run!(get_keep_stripes(tmp.path(), filter));
-    assert_eq!(keep(col("x").gt(lit(5.0))), Some(vec![2]));
-    assert_eq!(keep(col("x").lt(lit(-8.0))), Some(vec![0]));
-    assert_eq!(keep(col("s").gt(lit("v10"))), Some(vec![1, 2]));
+    let keep = |filter| tokio_run!(stripes_read(tmp.path(), filter));
+    assert_eq!(keep(col("x").gt(lit(5.0))), vec![2]);
+    assert_eq!(keep(col("x").lt(lit(-8.0))), vec![0]);
+    assert_eq!(keep(col("s").gt(lit("v10"))), vec![1, 2]);
 }
 
 #[test]
@@ -692,12 +677,12 @@ fn filters_on_booleans_skip_stripes() {
     }
     w.finish().expect("finish");
 
-    let keep = |filter| tokio_run!(get_keep_stripes(tmp.path(), filter));
+    let keep = |filter| tokio_run!(stripes_read(tmp.path(), filter));
     for name in ["a", "b"] {
-        assert_eq!(keep(col(name)), Some(vec![1, 2]));
-        assert_eq!(keep(!col(name)), Some(vec![0, 2]));
-        assert_eq!(keep(col(name).eq(lit(true))), Some(vec![1, 2]));
-        assert_eq!(keep(col(name).not_eq(lit(true))), Some(vec![0, 2]));
+        assert_eq!(keep(col(name)), vec![1, 2]);
+        assert_eq!(keep(!col(name)), vec![0, 2]);
+        assert_eq!(keep(col(name).eq(lit(true))), vec![1, 2]);
+        assert_eq!(keep(col(name).not_eq(lit(true))), vec![0, 2]);
     }
 }
 
@@ -755,7 +740,7 @@ fn filters_on_dates_skip_stripes() {
 
     let provider = ProtiumTableProvider::try_new(tmp.path()).expect("try_new");
     let stats = provider.statistics().expect("statistics").column_statistics;
-    let keep = |filter| tokio_run!(get_keep_stripes(tmp.path(), filter));
+    let keep = |filter| tokio_run!(stripes_read(tmp.path(), filter));
     let micros = |v| ScalarValue::TimestampMicrosecond(Some(v), zone.as_deref().map(Arc::from));
     let scalars: [(&str, &dyn Fn(i64) -> ScalarValue); 3] = [
         ("day", &|v| ScalarValue::Date32(Some(v as i32))),
@@ -764,9 +749,9 @@ fn filters_on_dates_skip_stripes() {
     ];
     for ((name, scalar), stats) in scalars.into_iter().zip(stats) {
         let value = |v| lit(scalar(v));
-        assert_eq!(keep(col(name).gt(value(15))), Some(vec![1, 2]), "{name}");
-        assert_eq!(keep(col(name).lt(value(10))), Some(vec![0]), "{name}");
-        assert_eq!(keep(col(name).eq(value(25))), Some(vec![2]), "{name}");
+        assert_eq!(keep(col(name).gt(value(15))), vec![1, 2], "{name}");
+        assert_eq!(keep(col(name).lt(value(10))), vec![0], "{name}");
+        assert_eq!(keep(col(name).eq(value(25))), vec![2], "{name}");
         assert_eq!(stats.min_value, Precision::Exact(scalar(0)), "{name}");
         assert_eq!(stats.max_value, Precision::Exact(scalar(29)), "{name}");
     }

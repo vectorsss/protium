@@ -1,201 +1,181 @@
-//! Custom [`ExecutionPlan`] that scans a `.protium` file stripe by stripe.
+//! The scan of a `.protium` file as a DataFusion [`ExecutionPlan`].
 //!
-//! Each stripe is exposed as a separate partition so DataFusion can (in
-//! principle) schedule them in parallel. Because Protium I/O is currently
-//! synchronous, we wrap the blocking read inside
-//! `tokio::task::block_in_place` when executing.
-//!
-//! ## Projection pushdown
-//!
-//! When DataFusion supplies a `projection` (a list of column indices from the
-//! full schema), only those columns are read from disk — Protium's existing
-//! column-pruning machinery handles the rest.
-//!
-//! ## Zero-column projection
-//!
-//! DataFusion sometimes requests a zero-column projection (e.g., for
-//! `COUNT(*)`). In this case we build a zero-column `RecordBatch` with an
-//! explicit row count taken from the pre-computed per-stripe row counts.
+//! The stripes are divided among a few partitions, not more than the session wants, and
+//! every partition reads its stripes one after the other: the next one when the batch of the
+//! one before has been taken. So the number of threads and the memory do not depend on how
+//! many stripes a file has, and a query with a limit stops early.
 
 use std::any::Any;
 use std::fmt;
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use ::datafusion::common::Statistics;
-use ::datafusion::error::Result as DfResult;
-use ::datafusion::execution::TaskContext;
+use ::datafusion::error::{DataFusionError, Result as DfResult};
+use ::datafusion::execution::{RecordBatchStream, TaskContext};
 use ::datafusion::physical_expr::{EquivalenceProperties, Partitioning};
 use ::datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use ::datafusion::physical_plan::memory::MemoryStream;
-use ::datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
+use ::datafusion::physical_plan::metrics::{
+    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+};
 use ::datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
 use arrow::datatypes::SchemaRef;
+use arrow::record_batch::RecordBatch;
+use futures_core::Stream;
 
 use super::filter::{Condition, read_matches};
-use crate::arrow::read_batches;
 use crate::core::file::{FileMetadata, ProtiumReader};
 
-/// Custom [`ExecutionPlan`] that reads one Protium stripe per partition.
+/// Reads columns of a `.protium` file. See [`ProtiumTableProvider`](super::ProtiumTableProvider).
 ///
-/// Each call to [`execute`](ProtiumExec::execute) (with `partition = stripe_idx`)
-/// opens a file handle, reads only the requested columns for that stripe, and
-/// returns a single-batch [`SendableRecordBatchStream`].
-///
-/// File I/O is synchronous; we use [`tokio::task::block_in_place`] to avoid
-/// blocking the Tokio executor.
-///
-/// # Stripe pruning
-///
-/// When `keep_stripes` is `Some(indices)`, partitions whose stripe index is
-/// not in `keep_stripes` return an **empty** `RecordBatch` immediately,
-/// skipping all disk I/O for that stripe.  Partitioning is unchanged (still
-/// `stripe_count` partitions) so DataFusion's scheduler remains consistent;
-/// pruned partitions just emit zero rows very quickly.
+/// Only the wanted columns are read, and only in stripes that can have matching rows. Without
+/// any column, as for `count(*)`, the batches have nothing but their number of rows.
 #[derive(Debug, Clone)]
 pub struct ProtiumExec {
-    /// Path to the `.protium` file.
-    pub(crate) path: PathBuf,
-    /// Arrow schema for the *projected* output (subset of full schema).
-    pub(crate) projected_schema: SchemaRef,
-    /// `None` = all columns; `Some(indices)` = only these, in order.
-    pub(crate) projection: Option<Vec<usize>>,
-    /// Optional row limit pushed down from the query planner.
-    pub(crate) limit: Option<usize>,
-    /// Total number of stripes in the file (= number of partitions).
-    pub(crate) stripe_count: usize,
-    /// Per-stripe row counts — used to build zero-column batches for COUNT(*).
-    pub(crate) stripe_row_counts: Vec<u64>,
-    /// Stripe indices that survived predicate pruning.
-    ///
-    /// `None` means "keep all stripes" (no pruning applied or no filters
-    /// provided).  `Some(indices)` lists stripe indices to actually read;
-    /// any partition not in this set returns an empty batch immediately.
-    pub(crate) keep_stripes: Option<Vec<usize>>,
-    /// Header and footer parsed once by `ProtiumTableProvider` and shared by
-    /// every partition. Parsing them per partition would make a scan quadratic
-    /// in the stripe count, since the footer covers all stripes. It also means
-    /// catalog-mode files need no catalog directory at read time.
-    pub(crate) metadata: FileMetadata,
-    /// Cached plan properties (partitioning, emission type, boundedness).
-    pub(crate) properties: PlanProperties,
-    /// File-wide statistics propagated from [`crate::sql::ProtiumTableProvider`].
-    ///
-    /// Projected via `Statistics::project` when a projection is active so
-    /// DataFusion receives per-column stats in the projected order.
-    pub(crate) protium_statistics: Statistics,
-    /// Arrow schema of all columns in the file.
-    full_schema: SchemaRef,
+    path: PathBuf,
+    /// The header and the footer, which were read once for all partitions. The schema of a
+    /// file in catalog mode is in here too.
+    metadata: FileMetadata,
+    /// The Arrow schema of all columns in the file.
+    table: SchemaRef,
+    /// The columns to read, and their fields.
+    columns: Vec<usize>,
+    schema: SchemaRef,
+    /// The stripes to read: all others cannot have matching rows.
+    stripes: Vec<usize>,
+    /// Which of `stripes` every partition reads.
+    partitions: Vec<Range<usize>>,
+    /// No partition returns more rows than this.
+    limit: Option<usize>,
     /// Pages where no row meets these are left out.
     conditions: Vec<Condition>,
+    statistics: Statistics,
+    properties: PlanProperties,
     metrics: ExecutionPlanMetricsSet,
 }
 
 impl ProtiumExec {
-    /// Build a new `ProtiumExec`.
+    /// Read `columns`, or all of them, from `stripes` of the file at `path`.
     ///
-    /// `full_schema` is the Arrow schema for *all* columns in the file.
-    /// `projection` narrows which columns are emitted (indices into `full_schema`).
-    /// `stripe_row_counts` holds the row count for each stripe; must have length
-    /// equal to `stripe_count`.
-    /// `keep_stripes` is the set of stripe indices that survived predicate
-    /// pruning; `None` means keep all stripes.
-    /// `metadata` is the parsed header and footer of the file at `path`.
-    /// `protium_statistics` is the file-wide statistics pre-computed by
-    /// `ProtiumTableProvider`; projected as needed.
-    // Each argument is a distinct piece of state needed by the plan node;
-    // introducing a builder struct would add indirection without simplifying
-    // call sites — the caller (ProtiumTableProvider::scan) has all pieces at hand.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    /// `metadata`, `table` and `statistics` are those of the whole file.
+    pub(super) fn new(
         path: PathBuf,
-        full_schema: SchemaRef,
-        projection: Option<Vec<usize>>,
-        limit: Option<usize>,
-        stripe_count: usize,
-        stripe_row_counts: Vec<u64>,
-        keep_stripes: Option<Vec<usize>>,
         metadata: FileMetadata,
-        protium_statistics: Statistics,
-    ) -> Self {
-        let projected_schema: SchemaRef = match &projection {
-            None => Arc::clone(&full_schema),
-            Some(indices) => {
-                let fields: Vec<_> = indices
-                    .iter()
-                    .map(|&i| full_schema.field(i).clone())
-                    .collect();
-                Arc::new(arrow::datatypes::Schema::new(fields))
-            }
-        };
-
-        // Project the file-wide statistics to match the output schema.
-        let projected_statistics = protium_statistics.clone().project(projection.as_ref());
-
-        let eq_props = EquivalenceProperties::new(Arc::clone(&projected_schema));
-        // Use at least 1 partition even if the file has 0 stripes (degenerate case).
-        let partitioning = Partitioning::UnknownPartitioning(stripe_count.max(1));
-        let plan_props = PlanProperties::new(
-            eq_props,
-            partitioning,
+        table: SchemaRef,
+        columns: Option<&Vec<usize>>,
+        stripes: Vec<usize>,
+        statistics: Statistics,
+    ) -> DfResult<Self> {
+        let mut statistics = statistics.project(columns);
+        if stripes.len() < metadata.stripes() {
+            statistics = statistics.to_inexact();
+        }
+        let all = || (0..table.fields().len()).collect();
+        let columns = columns.map_or_else(all, Clone::clone);
+        let schema = Arc::new(table.project(&columns)?);
+        let properties = PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(1),
             EmissionType::Incremental,
             Boundedness::Bounded,
         );
-
-        Self {
+        Ok(Self {
             path,
-            projected_schema,
-            projection,
-            limit,
-            stripe_count,
-            stripe_row_counts,
-            keep_stripes,
             metadata,
-            properties: plan_props,
-            protium_statistics: projected_statistics,
-            full_schema,
+            table,
+            columns,
+            schema,
+            partitions: vec![0..stripes.len(); 1],
+            stripes,
+            limit: None,
             conditions: Vec::new(),
+            statistics,
+            properties,
             metrics: ExecutionPlanMetricsSet::new(),
-        }
+        })
     }
 
-    /// Leave out pages where no row meets all of these conditions, which are checked in this
-    /// order. The rows of other pages can be left out too.
+    /// Return only rows that a query with these conditions needs: pages where no row meets
+    /// all of them are left out, and other rows can be. They are checked in this order.
     pub(super) fn with_conditions(mut self, conditions: Vec<Condition>) -> Self {
         if !conditions.is_empty() {
             // The statistics also describe the rows that are left out.
-            self.protium_statistics = self.protium_statistics.to_inexact();
+            self.statistics = self.statistics.to_inexact();
         }
         self.conditions = conditions;
         self
     }
 
-    /// The stripe-level pruning mask set at scan time.
-    ///
-    /// `None` = all stripes are kept.  `Some(indices)` = only these stripe
-    /// indices will be actually read; others return empty batches immediately.
-    ///
-    /// Exposed for testing and observability (e.g., asserting pruning
-    /// effectiveness in integration tests).
-    pub fn keep_stripes(&self) -> Option<&[usize]> {
-        self.keep_stripes.as_deref()
+    /// Return at most this many rows from every partition.
+    pub(super) fn with_limit(mut self, limit: Option<usize>) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    /// Divide the stripes among up to `count` partitions with about as many rows.
+    pub(super) fn with_partitions(mut self, count: usize) -> Self {
+        let rows = |stripe: &usize| self.metadata.stripe_rows(*stripe) as u128;
+        let total: u128 = self.stripes.iter().map(rows).sum();
+        let count = count.min(self.stripes.len()).max(1);
+        let mut partitions = Vec::with_capacity(count);
+        let (mut start, mut seen) = (0, 0);
+        for (i, stripe) in self.stripes.iter().enumerate() {
+            seen += rows(stripe);
+            let end = i + 1;
+            let missing = count - partitions.len() - 1;
+            let full = seen * count as u128 >= total * (partitions.len() as u128 + 1);
+            // Every partition that follows gets a stripe too.
+            if missing > 0 && (full || self.stripes.len() - end == missing) {
+                partitions.push(start..end);
+                start = end;
+            }
+        }
+        partitions.push(start..self.stripes.len());
+        self.properties = self
+            .properties
+            .with_partitioning(Partitioning::UnknownPartitioning(partitions.len()));
+        self.partitions = partitions;
+        self
+    }
+
+    /// The stripes that are read, counted from 0. Statistics and filters show that the
+    /// others have no matching rows.
+    pub fn stripes(&self) -> &[usize] {
+        &self.stripes
     }
 }
 
 impl DisplayAs for ProtiumExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        let names: Vec<_> = self
+            .schema
+            .fields()
+            .iter()
+            .map(|field| field.name())
+            .collect();
         write!(
             f,
-            "ProtiumExec: path={}, stripes={}, projection={:?}, limit={:?}",
+            "ProtiumExec: path={}, stripes={}/{}, partitions={}, columns={names:?}",
             self.path.display(),
-            self.stripe_count,
-            self.projection,
-            self.limit,
-        )
+            self.stripes.len(),
+            self.metadata.stripes(),
+            self.partitions.len(),
+        )?;
+        if let Some(limit) = self.limit {
+            write!(f, ", limit={limit}")?;
+        }
+        for (i, condition) in self.conditions.iter().enumerate() {
+            let before = if i == 0 { ", filter=" } else { " AND " };
+            write!(f, "{before}{condition}")?;
+        }
+        Ok(())
     }
 }
 
@@ -213,7 +193,6 @@ impl ExecutionPlan for ProtiumExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        // Leaf node — no children.
         vec![]
     }
 
@@ -224,20 +203,17 @@ impl ExecutionPlan for ProtiumExec {
         if children.is_empty() {
             Ok(self)
         } else {
-            Err(::datafusion::error::DataFusionError::Internal(
+            Err(DataFusionError::Internal(
                 "ProtiumExec has no children".into(),
             ))
         }
     }
 
-    /// Return the file-wide statistics projected to match the output schema.
-    ///
-    /// DataFusion uses these to optimize aggregate queries: an `Exact` row
-    /// count lets the planner constant-fold `COUNT(*)` without scanning data;
-    /// exact per-column `min`/`max` values enable metadata-only `MIN(col)` /
-    /// `MAX(col)` results.
+    /// The statistics of the columns that are read. With an exact number of rows and exact
+    /// minima and maxima, DataFusion answers `count(*)`, `min` and `max` without reading any
+    /// data.
     fn statistics(&self) -> DfResult<Statistics> {
-        Ok(self.protium_statistics.clone())
+        Ok(self.statistics.clone())
     }
 
     /// `output_rows`, and how many stripes and pages were left out because of a filter.
@@ -245,106 +221,94 @@ impl ExecutionPlan for ProtiumExec {
         Some(self.metrics.clone_inner())
     }
 
-    /// Execute a single partition (= one Protium stripe).
-    ///
-    /// Protium I/O is synchronous. We use `tokio::task::block_in_place` to
-    /// avoid blocking the Tokio executor thread. The resulting `RecordBatch`
-    /// is wrapped into a `MemoryStream` (one batch per partition).
-    ///
-    /// If `keep_stripes` was set and `partition` is not in the keep list,
-    /// returns an **empty** `RecordBatch` immediately (no disk I/O).
     fn execute(
         &self,
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> DfResult<SendableRecordBatchStream> {
-        if partition >= self.stripe_count.max(1) {
-            return Err(::datafusion::error::DataFusionError::Internal(format!(
-                "ProtiumExec: partition {partition} out of range (stripe_count={})",
-                self.stripe_count
+        let Some(stripes) = self.partitions.get(partition) else {
+            return Err(DataFusionError::Internal(format!(
+                "ProtiumExec: partition {partition} out of range (have {})",
+                self.partitions.len()
             )));
-        }
-
-        let projected_schema = Arc::clone(&self.projected_schema);
-
-        // If stripe-level pruning is active, check whether this partition was
-        // kept. If not, emit an empty batch immediately — no disk I/O needed.
-        if let Some(ref keep) = self.keep_stripes
-            && !keep.contains(&partition)
-        {
-            let empty_batch = arrow::record_batch::RecordBatch::try_new_with_options(
-                Arc::clone(&projected_schema),
-                // One null-array per projected column, length 0.
-                (0..projected_schema.fields().len())
-                    .map(|i| arrow::array::new_empty_array(projected_schema.field(i).data_type()))
-                    .collect(),
-                &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(0)),
-            )
-            .map_err(|e| {
-                ::datafusion::error::DataFusionError::Internal(format!(
-                    "ProtiumExec: empty batch for pruned partition {partition}: {e}"
-                ))
-            })?;
-            MetricBuilder::new(&self.metrics)
-                .counter("stripes_skipped", partition)
-                .add(1);
-            let stream =
-                MemoryStream::try_new(vec![empty_batch], Arc::clone(&projected_schema), None)?;
-            return Ok(Box::pin(stream));
-        }
-
-        let columns = match &self.projection {
-            None => (0..self.metadata.schema().columns.len()).collect(),
-            Some(projection) => projection.clone(),
         };
-        // With a limit, only the first rows of a stripe are needed.
-        let (before, others) = self.stripe_row_counts.split_at(partition);
-        let start: u64 = before.iter().sum();
-        let count = others.first().copied().unwrap_or(0);
-        let rows = start..start + self.limit.map_or(count, |limit| count.min(limit as u64));
+        let count = |name| MetricBuilder::new(&self.metrics).counter(name, partition);
+        if partition == 0 {
+            count("stripes_skipped").add(self.metadata.stripes() - self.stripes.len());
+        }
+        Ok(Box::pin(Stripes {
+            next: stripes.clone(),
+            missing: self.limit.unwrap_or(usize::MAX),
+            output_rows: MetricBuilder::new(&self.metrics).output_rows(partition),
+            pages_skipped: count("pages_skipped"),
+            scan: self.clone(),
+        }))
+    }
+}
 
+/// The batches of a partition: one for every stripe.
+///
+/// A batch is read when it is asked for, on the thread that asks, like the other operators of
+/// DataFusion compute theirs.
+struct Stripes {
+    scan: ProtiumExec,
+    /// Where the stripes that are left are in `scan.stripes`.
+    next: Range<usize>,
+    /// How many rows the limit still allows.
+    missing: usize,
+    output_rows: Count,
+    pages_skipped: Count,
+}
+
+impl Stripes {
+    fn read(&mut self, stripe: usize) -> DfResult<RecordBatch> {
+        let scan = &self.scan;
         // The errors of `File` do not say which file it is.
-        let open = || {
-            File::open(&self.path)
-                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.path.display())))
-        };
-        let external = |e| ::datafusion::error::DataFusionError::External(Box::new(e));
-        // Run the synchronous Protium I/O on a blocking thread to avoid
-        // starving the async executor.
-        let batches = tokio::task::block_in_place(|| {
-            // The limit does not count rows that a filter removes later.
-            if !self.conditions.is_empty() && partition < self.stripe_count {
-                let file = open().map_err(|e| external(e.into()))?;
-                let mut reader =
-                    ProtiumReader::from_metadata(file, self.metadata.clone()).map_err(external)?;
-                let (batch, skipped) = read_matches(
-                    &mut reader,
-                    partition,
-                    &self.conditions,
-                    &self.full_schema,
-                    &columns,
-                    &projected_schema,
-                )?;
-                MetricBuilder::new(&self.metrics)
-                    .counter("pages_skipped", partition)
-                    .add(skipped);
-                return Ok(vec![batch]);
-            }
-            read_batches(
-                &self.metadata,
-                open,
-                &columns,
-                &[rows],
-                &projected_schema,
-                1,
-            )
-            .map_err(external)
-        })?;
-        MetricBuilder::new(&self.metrics)
-            .output_rows(partition)
-            .add(batches.iter().map(|batch| batch.num_rows()).sum());
+        let file = File::open(&scan.path)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", scan.path.display())))?;
+        let mut reader = ProtiumReader::from_metadata(file, scan.metadata.clone())
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let mut rows = scan.metadata.stripe_rows(stripe) as usize;
+        // The limit does not count rows that DataFusion removes later.
+        if scan.conditions.is_empty() {
+            rows = rows.min(self.missing);
+        }
+        let (batch, skipped) = read_matches(
+            &mut reader,
+            (stripe, rows),
+            &scan.conditions,
+            &scan.table,
+            &scan.columns,
+            &scan.schema,
+        )?;
+        if scan.conditions.is_empty() {
+            self.missing -= batch.num_rows();
+        }
+        self.output_rows.add(batch.num_rows());
+        self.pages_skipped.add(skipped);
+        Ok(batch)
+    }
+}
 
-        let stream = MemoryStream::try_new(batches, Arc::clone(&projected_schema), None)?;
-        Ok(Box::pin(stream))
+impl Stream for Stripes {
+    type Item = DfResult<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        while self.missing > 0
+            && let Some(i) = self.next.next()
+        {
+            let stripe = self.scan.stripes[i];
+            match self.read(stripe) {
+                Ok(batch) if batch.num_rows() == 0 => {}
+                batch => return Poll::Ready(Some(batch)),
+            }
+        }
+        Poll::Ready(None)
+    }
+}
+
+impl RecordBatchStream for Stripes {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.scan.schema)
     }
 }

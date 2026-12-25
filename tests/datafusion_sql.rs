@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use arrow::array::{Array, Int64Array, StringArray};
 use datafusion::catalog::TableProvider;
+use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::*;
-use protium::sql::ProtiumTableProvider;
+use protium::sql::{ProtiumExec, ProtiumTableProvider};
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, LogicalColumn, LogicalType, ProtiumWriter,
     Schema,
@@ -119,8 +120,7 @@ fn write_multistripe_file(rows_per_stripe: u64, stripe_count: usize) -> NamedTem
 // Helper: async test harness
 // ---------------------------------------------------------------------------
 
-/// Run an async block using the tokio multi-thread runtime (required by
-/// `block_in_place` inside `ProtiumExec::execute`).
+/// Run an async block on several threads.
 macro_rules! tokio_run {
     ($body:expr) => {{
         tokio::runtime::Builder::new_multi_thread()
@@ -438,4 +438,102 @@ fn where_string_filter() {
             .expect("Int64Array");
         assert_eq!(arr.value(0), 2);
     });
+}
+
+// ---------------------------------------------------------------------------
+// Partitions: how many stripes are read at the same time
+// ---------------------------------------------------------------------------
+
+/// A file whose stripes have these numbers of rows. The rows are numbered.
+fn write_stripes(rows: &[i64]) -> NamedTempFile {
+    let encoding = vec![CoderSpec::new("pcodec")];
+    let schema = Schema::new(vec![ColumnSpec::primitive(
+        "id",
+        protium::DataType::I64,
+        encoding,
+    )]);
+    let tmp = NamedTempFile::new().expect("tempfile");
+    let file = std::fs::File::create(tmp.path()).expect("create");
+    let mut writer = ProtiumWriter::new(file, schema, &CoderRegistry::default()).expect("writer");
+    let mut start = 0;
+    for (stripe, count) in rows.iter().enumerate() {
+        if stripe > 0 {
+            writer.finish_stripe().expect("finish_stripe");
+        }
+        let ids = ColumnData::I64((start..start + count).collect());
+        writer
+            .write_column("id", LogicalColumn::Primitive(ids))
+            .expect("write");
+        start += count;
+    }
+    writer.finish().expect("finish");
+    tmp
+}
+
+/// The scan of `SELECT id FROM t` with `suffix`, and all rows of the result.
+async fn scan(
+    file: &NamedTempFile,
+    partitions: usize,
+    suffix: &str,
+) -> (Arc<dyn ExecutionPlan>, Vec<i64>) {
+    let config = SessionConfig::new().with_target_partitions(partitions);
+    let ctx = SessionContext::new_with_config(config);
+    let table = ProtiumTableProvider::try_new(file.path()).expect("provider");
+    ctx.register_table("t", Arc::new(table)).expect("register");
+    let query = format!("SELECT id FROM t {suffix}");
+    let query = ctx.sql(&query).await.expect("sql");
+    let plan = query.create_physical_plan().await.expect("plan");
+    let batches = collect(Arc::clone(&plan), ctx.task_ctx())
+        .await
+        .expect("collect");
+    let mut ids = Vec::new();
+    for batch in batches {
+        let column = batch.column(0).as_any().downcast_ref::<Int64Array>();
+        ids.extend_from_slice(column.expect("Int64Array").values());
+    }
+    ids.sort_unstable();
+    let mut scan = plan;
+    while scan.as_any().downcast_ref::<ProtiumExec>().is_none() {
+        scan = Arc::clone(scan.children()[0]);
+    }
+    (scan, ids)
+}
+
+#[test]
+fn a_file_has_no_more_partitions_than_wanted() {
+    let stripes: [&[i64]; 6] = [
+        &[10; 9],
+        &[1000, 1, 1, 1, 1],
+        &[1, 1, 1, 1, 1000],
+        &[0, 5, 0, 7, 0],
+        &[7],
+        &[0],
+    ];
+    for rows in stripes {
+        let file = write_stripes(rows);
+        let all: Vec<i64> = (0..rows.iter().sum()).collect();
+        for wanted in [1, 2, 3, 4, 100] {
+            let (scan, ids) = tokio_run!(scan(&file, wanted, ""));
+            assert_eq!(ids, all, "{rows:?} in {wanted}");
+            let partitions = scan.properties().output_partitioning().partition_count();
+            assert_eq!(partitions, wanted.min(rows.len()), "{rows:?}");
+        }
+    }
+}
+
+/// One thread is enough, and nothing is read that a limit makes unnecessary.
+#[test]
+fn stripes_are_read_when_they_are_needed() {
+    let file = write_stripes(&[10; 9]);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    for (partitions, limit, read) in [(1, 25, 25), (1, 90, 90), (1, 1000, 90), (3, 7, 7)] {
+        let suffix = format!("LIMIT {limit}");
+        let (scan, ids) = runtime.block_on(scan(&file, partitions, &suffix));
+        assert_eq!(ids.len(), limit.min(90));
+        let rows = scan.metrics().and_then(|metrics| metrics.output_rows());
+        let rows = rows.expect("output_rows");
+        assert!((read..=read * partitions).contains(&rows), "{rows}");
+    }
 }

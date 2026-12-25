@@ -50,11 +50,12 @@
 //! columns are read, so a query for a few rows decodes little more than its filter
 //! columns.  `EXPLAIN ANALYZE` shows how many stripes and pages were left out.
 //!
-//! # Async I/O
+//! # Threads and memory
 //!
-//! DataFusion's `execute` method is called from an async context but
-//! Protium I/O is synchronous. We use `tokio::task::block_in_place` inside
-//! `ProtiumExec::execute` to avoid blocking the Tokio thread pool.
+//! A scan has at most as many partitions as the session's `target_partitions`, and each of
+//! them holds one stripe at a time. Like DataFusion's own operators, it computes on the
+//! threads of the Tokio runtime that runs the query. Files are read there too, without
+//! asynchronous I/O.
 //!
 //! [`TableProvider`]: ::datafusion::catalog::TableProvider
 //! [`SessionContext`]: ::datafusion::prelude::SessionContext
@@ -113,9 +114,6 @@ pub struct ProtiumTableProvider {
     stripe_count: usize,
     /// Total row count across all stripes.
     total_rows: u64,
-    /// Per-stripe row counts (needed by `ProtiumExec` for zero-column projections
-    /// and for `PruningStatistics::row_counts`).
-    stripe_row_counts: Vec<u64>,
     /// The statistics and filters of the columns, per stripe.
     /// Used in `scan()` to evaluate `PruningPredicate`s before constructing
     /// `ProtiumExec`, allowing us to skip stripes with no matching rows.
@@ -191,7 +189,6 @@ impl ProtiumTableProvider {
         let protium_schema = metadata.schema();
         let stripe_count = reader.stripe_count();
         let total_rows = reader.row_count();
-        let stripe_row_counts = reader.stripe_row_counts();
         // Many DataFusion functions (`abs`, `median`, unary minus) do not accept
         // dictionaries of numbers. Dictionaries of strings speed up GROUP BY. Arrow
         // cannot mark a dictionary as one of UUIDs.
@@ -202,7 +199,7 @@ impl ProtiumTableProvider {
         let columns = protium_schema.columns.iter();
         let pruning_stats = ProtiumPruningStatistics {
             stripe_count,
-            stripe_row_counts: stripe_row_counts.clone(),
+            stripe_row_counts: reader.stripe_row_counts(),
             column_types: columns
                 .map(|column| (column.name.clone(), column.logical_type.clone()))
                 .collect(),
@@ -216,7 +213,6 @@ impl ProtiumTableProvider {
             metadata,
             stripe_count,
             total_rows,
-            stripe_row_counts,
             pruning_stats,
             file_statistics: OnceLock::new(),
         })
@@ -351,58 +347,27 @@ impl TableProvider for ProtiumTableProvider {
             }
         }
 
-        // ----------------------------------------------------------------
-        // Stripe-level predicate pruning
-        // ----------------------------------------------------------------
-        // Build a keep-mask over stripes using min/max statistics. We start
-        // with all stripes kept, then AND in each filter's pruning result.
-        // If PruningPredicate construction or evaluation fails for any filter
-        // we conservatively keep all stripes (never drops rows incorrectly).
-        let mut keep: Vec<bool> = vec![true; self.stripe_count.max(1)];
+        // A filter that cannot be used here leaves out nothing: DataFusion checks all of
+        // them after the scan.
+        let mut keep = vec![true; self.stripe_count];
         let mut conditions = Vec::new();
-
-        if self.stripe_count > 0 && !filters.is_empty() {
-            // Build a DFSchema from the Arrow schema (unqualified, no table alias).
-            if let Ok(df_schema) = DFSchema::try_from(self.arrow_schema.as_ref().clone()) {
-                let execution_props = state.execution_props();
-                for filter in filters {
-                    // Convert the logical Expr to a PhysicalExpr.
-                    let phys_expr = match create_physical_expr(filter, &df_schema, execution_props)
-                    {
-                        Ok(e) => e,
-                        Err(_) => continue, // unsupported expr — keep all
-                    };
-                    conditions.extend(Condition::new(Arc::clone(&phys_expr), &self.arrow_schema));
-                    // Build and evaluate the PruningPredicate.
-                    let pp = match PruningPredicate::try_new(
-                        phys_expr,
-                        Arc::clone(&self.arrow_schema),
-                    ) {
-                        Ok(pp) => pp,
-                        Err(_) => continue, // can't build — keep all
-                    };
-                    match pp.prune(&self.pruning_stats) {
-                        Ok(stripe_keep) => {
-                            for (i, k) in stripe_keep.iter().enumerate() {
-                                if !k {
-                                    keep[i] = false;
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            // Evaluation failed — conservatively keep all stripes.
-                        }
-                    }
+        let table = &self.arrow_schema;
+        // Column names without a table, as in the filters.
+        let names = DFSchema::try_from(table.as_ref().clone())?;
+        for filter in filters {
+            let Ok(filter) = create_physical_expr(filter, &names, state.execution_props()) else {
+                continue;
+            };
+            conditions.extend(Condition::new(Arc::clone(&filter), table));
+            let can_match = PruningPredicate::try_new(filter, Arc::clone(table))
+                .and_then(|predicate| predicate.prune(&self.pruning_stats));
+            if let Ok(can_match) = can_match {
+                for (keep, can_match) in keep.iter_mut().zip(can_match) {
+                    *keep &= can_match;
                 }
             }
         }
-
-        let keep_stripes: Vec<usize> = keep
-            .iter()
-            .enumerate()
-            .filter(|(_, k)| **k)
-            .map(|(i, _)| i)
-            .collect();
+        let stripes = (0..self.stripe_count).filter(|&stripe| keep[stripe]);
 
         // Only the statistics of the columns that the query needs are read.
         let statistics = match projection {
@@ -411,17 +376,15 @@ impl TableProvider for ProtiumTableProvider {
         };
         let exec = ProtiumExec::new(
             self.path.clone(),
-            Arc::clone(&self.arrow_schema),
-            projection.cloned(),
-            limit,
-            self.stripe_count,
-            self.stripe_row_counts.clone(),
-            Some(keep_stripes),
             self.metadata.clone(),
+            Arc::clone(table),
+            projection,
+            stripes.collect(),
             statistics,
-        )
-        .with_conditions(self.in_best_order(conditions));
-
+        )?
+        .with_conditions(self.in_best_order(conditions))
+        .with_limit(limit)
+        .with_partitions(state.config().target_partitions());
         Ok(Arc::new(exec))
     }
 

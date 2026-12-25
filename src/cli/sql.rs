@@ -88,10 +88,7 @@ pub fn run(query: &str, files: &[String]) -> anyhow::Result<()> {
             .with_context(|| format!("registering table '{}'", ta.name))?;
     }
 
-    // 3. Run the query via a multi-thread Tokio runtime.
-    //    A multi-thread runtime is required because `ProtiumExec::execute` uses
-    //    `tokio::task::block_in_place` — that call panics on a current-thread
-    //    (single-threaded) runtime.
+    // 3. Run the query on all cores.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

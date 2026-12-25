@@ -79,6 +79,16 @@ impl FileMetadata {
         self.0.footer.row_counts.iter().sum()
     }
 
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn stripes(&self) -> usize {
+        self.0.footer.stripes()
+    }
+
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn stripe_rows(&self, stripe: usize) -> u64 {
+        self.0.footer.row_counts[stripe]
+    }
+
     /// The number of rows in every page of a stripe but the last.
     #[cfg(feature = "datafusion")]
     pub(crate) fn page_rows(&self) -> usize {

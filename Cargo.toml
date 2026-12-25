@@ -39,7 +39,7 @@ arrow = ["dep:arrow"]
 # DataFusion SQL query support. Enables `protium::sql::ProtiumTableProvider`.
 # Requires arrow (transitively). Uses datafusion 47.x which pins arrow ^55.
 # Only core features enabled: no parquet, no jit, no compression extras.
-datafusion = ["arrow", "dep:datafusion", "dep:async-trait", "dep:tokio"]
+datafusion = ["arrow", "dep:datafusion", "dep:async-trait", "dep:futures-core", "dep:tokio"]
 
 [dependencies]
 blake3 = "1"
@@ -67,6 +67,8 @@ parquet = { version = "58", default-features = false, features = ["snap", "zstd"
 apache-avro = { version = "0.21", default-features = false, optional = true }
 arrow = { version = "55", default-features = false, optional = true }
 async-trait = { version = "0.1", optional = true }
+futures-core = { version = "0.3", default-features = false, optional = true }
+# Runs the queries of `protium sql`.
 tokio = { version = "1", features = ["rt", "rt-multi-thread"], optional = true }
 # DataFusion 47.x requires arrow ^55.0.0 — same minor series as our arrow dep.
 # default-features = false: skip parquet integration, jit, compression extras.

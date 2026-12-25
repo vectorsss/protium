@@ -158,8 +158,8 @@ async fn run_sql(path: &Path, query: &str) -> Vec<arrow::record_batch::RecordBat
     df.collect().await.expect("collect")
 }
 
-/// Get the `keep_stripes` from a scan with the given filter.
-async fn get_keep_stripes(path: &Path, filter: Expr) -> Option<Vec<usize>> {
+/// The stripes that a scan with this filter reads.
+async fn stripes_read(path: &Path, filter: Expr) -> Vec<usize> {
     let provider = ProtiumTableProvider::try_new(path).expect("try_new");
     let ctx = SessionContext::new();
     let state = ctx.state();
@@ -170,7 +170,7 @@ async fn get_keep_stripes(path: &Path, filter: Expr) -> Option<Vec<usize>> {
         .as_any()
         .downcast_ref::<ProtiumExec>()
         .expect("ProtiumExec");
-    exec.keep_stripes().map(|s| s.to_vec())
+    exec.stripes().to_vec()
 }
 
 // ---------------------------------------------------------------------------
@@ -292,8 +292,7 @@ fn filter_t3_equality_prune_distinct_set() {
 
     // Pruning effectiveness: only stripe 0 should be kept.
     let filter = col("val").eq(lit("b"));
-    let keep = tokio_run!(get_keep_stripes(tmp.path(), filter));
-    let keep = keep.expect("keep_stripes should be Some");
+    let keep = tokio_run!(stripes_read(tmp.path(), filter));
     assert_eq!(keep, vec![0], "only stripe 0 survives equality pruning");
 }
 
@@ -359,8 +358,7 @@ fn filter_t4_equality_prune_bloom() {
 
     // Pruning effectiveness.
     let filter = col("val").eq(lit("foo"));
-    let keep = tokio_run!(get_keep_stripes(tmp.path(), filter));
-    let keep = keep.expect("keep_stripes");
+    let keep = tokio_run!(stripes_read(tmp.path(), filter));
     // Stripe 0 must be kept (contains 'foo'); stripes 1 and 2 should be pruned.
     assert!(keep.contains(&0), "stripe 0 (has 'foo') must be kept");
     assert!(!keep.contains(&1), "stripe 1 (no 'foo') should be pruned");
@@ -398,7 +396,7 @@ fn filter_t5_in_list_prune() {
     // each handled as a separate `contained()` call, or as a single call with
     // a HashSet.  Either way, stripe 1 should be pruned.
     // We assert via SQL correctness that the query produces the right result.
-    // Stripe-level observation via get_keep_stripes is harder to write for IN
+    // Stripe-level observation via stripes_read is harder to write for IN
     // lists, so we check correctness only.
     assert!(total_rows(&batches) >= 2, "must return at least 2 rows");
 }
@@ -627,8 +625,7 @@ fn filter_t9_numeric_equality() {
 
     // Pruning: stripe 0 and 2 should be pruned.
     let filter = col("val").eq(lit(12345i64));
-    let keep = tokio_run!(get_keep_stripes(tmp.path(), filter));
-    let keep = keep.expect("keep_stripes");
+    let keep = tokio_run!(stripes_read(tmp.path(), filter));
     assert!(keep.contains(&1), "stripe 1 (has 12345) must be kept");
     assert!(!keep.contains(&0), "stripe 0 (no 12345) should be pruned");
     assert!(!keep.contains(&2), "stripe 2 (no 12345) should be pruned");
@@ -962,7 +959,7 @@ async fn scanned_stripes(path: &Path, query: &str) -> Vec<usize> {
     let mut plan = df.create_physical_plan().await.expect("plan");
     loop {
         if let Some(exec) = plan.as_any().downcast_ref::<ProtiumExec>() {
-            return exec.keep_stripes().expect("keep_stripes").to_vec();
+            return exec.stripes().to_vec();
         }
         let child = Arc::clone(plan.children().first().expect("scan below"));
         plan = child;
