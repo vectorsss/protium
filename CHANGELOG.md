@@ -15,6 +15,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 ### Added
 - `BlockCoder::decode_joined`, which a coder can implement to save a copy.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
+- [`data/`](data/README.md): two tables of real 4G measurements (CC BY 4.0) for tests and
+  benchmarks. They are in the repository, not in the package.
 
 ### Fixed
 - Python: `write_table` with a `schema` whose units of time or decimal scales differ from those

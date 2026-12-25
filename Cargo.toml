@@ -21,6 +21,8 @@ exclude = [
     ".github/",
     "scripts/",
     "target/",
+    "/data/",
+    "tests/measurements.rs",
 ]
 
 # docs.rs shows the optional modules too.
