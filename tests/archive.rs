@@ -1,7 +1,7 @@
-//! New versions read the files of old ones.
+//! Files stay readable as long as the version of the format is the same.
 //!
-//! The files in `tests/files` stay as they are: a change that cannot read them any more is a
-//! mistake. New samples can be added.
+//! So the files in `tests/files` stay as they are: a change that cannot read them any more
+//! needs a new `FORMAT_VERSION`. New samples can be added.
 
 mod samples;
 

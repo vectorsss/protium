@@ -18,12 +18,19 @@ without looking at the code of this library. It covers format version 1.
 
 ## Compatibility
 
-From version 0.1.0 on, every version of this library reads the files of all versions
-before it. `tests/files/` has files with every type and every coder, which are never
-changed, and `tests/archive.rs` reads them.
+**Files of stable versions stay readable for the long term. For files of versions that are
+not stable, there is no such promise.** All versions of this library before 1.0 are not
+stable, and neither is anything in later versions that is marked as experimental.
 
-Later versions may write files that this one does not understand. A file says itself how much
-of it a reader can still use:
+Until then the format may change with a new minor version, such as from 0.1 to 0.2, but not
+with a patch, such as from 0.1.0 to 0.1.1. If a change makes older files unreadable, then the
+version in the header goes up. So these files are refused, and never read wrongly, and the
+version of the library that wrote them can still convert them. The changelog says when this
+happens. `tests/files/` has files with every type and every coder. They only change together
+with the version in the header, and `tests/archive.rs` reads them.
+
+Older versions read newer files as far as they can, which is not a promise either. A file says
+itself how much of it a reader can use that does not know everything in it:
 
 | What the reader does not know | What it does |
 |---|---|
@@ -31,7 +38,7 @@ of it a reader can still use:
 | anything in the `logical_type` or the `encodings` of a column | It refuses to read this column. It must not leave it out silently. |
 | one of the upper four bits of the flags; a key in the schema; the kind of a metadata block below 128 | It ignores it. |
 
-The meaning of a name or number never changes once a version of this library has written it.
+The meaning of a name or number does not change without a new version in the header.
 [How the format can grow](#how-the-format-can-grow) says which of these ways new things
 take.
 
@@ -571,8 +578,9 @@ the output of the last coder
 
 ## How the format can grow
 
-The rules for new versions. They keep as much as possible readable for programs that are
-older than a file.
+How to add something without a new version in the header, so that as much as possible stays
+readable for programs that are older than a file. Until the format is stable, these are aims
+and not promises.
 
 | New | How |
 |---|---|
@@ -584,14 +592,21 @@ older than a file.
 | A type for which that would be wrong | A new `kind`. |
 | Another layout for most of this | A new version. |
 
-- A column with a type or a coder that did not exist in 0.1.0 may need metadata that older
-  programs cannot take apart. So each of its metadata blocks has no other columns.
+- A column with a type or a coder that is new may need metadata that older programs cannot
+  take apart. So each of its metadata blocks has no other columns.
 - What a known type, coder or kind of metadata block looks like does not change, not even
   where a value or a bit is still free. In particular a parameter that a reader needs makes a
   new coder: readers ignore parameters that they do not know.
 - The parts of a file do not have to fill the body, and may be in any order. So writers can
   align them, and a file can grow at its end: new parts, all metadata blocks with the old and
   the new stripes, a footer and a trailer after the old one, whose bytes are then unused.
+- A new coder or type is only read at first. Default encodings and the optimizer use it from
+  the next minor version on, so that readers can be updated before writers.
+- The schema names all coders. So a newer version writes files for an older one if it gets a
+  schema that the older one has made. Kinds of metadata from 128 on, apart from the locations,
+  are only written if the schema or the caller asks for what needs them.
+- A new coder is described in this repository completely, and a version that writes something
+  new adds a file with it to `tests/files/`.
 - A program that copies a file leaves out what it does not know. It must not copy it,
   because it cannot tell whether it is still true.
 - Names with a dot, such as `com.example.shiny`, belong to others and never get a meaning

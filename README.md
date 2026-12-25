@@ -43,9 +43,9 @@ takes about as much CPU time as with either of them.
 
 > **Name:** protium is hydrogen-1, the lightest atom.
 >
-> **Status:** pre-1.0, not on crates.io yet. The API may change between 0.x minor versions.
-> Files stay readable: from 0.1.0 on, every version reads the files of all versions before it,
-> and [`docs/FORMAT.md`](docs/FORMAT.md) describes every byte of them.
+> **Status:** pre-1.0, not on crates.io yet. The API and the file format may change
+> between 0.x minor versions, so keep the originals of your data for now. Files of stable
+> versions, from 1.0 on, will stay readable for the long term. [`docs/FORMAT.md`](docs/FORMAT.md) describes every byte.
 
 ---
 
@@ -1118,9 +1118,10 @@ footer            row counts, and places of the metadata blocks
 trailer           length and CRC32C of the footer, and a copy of the header
 ```
 
-**From version 0.1.0 on, every version reads the files of all versions before it.**
-`tests/files/` has files with every type and coder, which every later version has to read.
-Files that need something newer than the reader are refused with `ProtiumError::Format`.
+**Files of stable versions, from 1.0 on, will stay readable for the long term.** Before that,
+the format may change between minor versions. A file with another version of the format is
+refused, and never read wrongly. If a file has a type or coder that is newer than the reader,
+only the columns with it cannot be read; see [Compatibility](docs/FORMAT.md#compatibility).
 
 ### Storage modes
 

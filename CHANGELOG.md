@@ -3,8 +3,8 @@
 All notable changes to this project are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/); the project follows
 [Semantic Versioning](https://semver.org/) with the usual pre-1.0 caveat —
-**0.x minor releases may include breaking API changes.** Every release reads the files of all
-releases before it.
+**0.x minor releases may include breaking changes of the API and of the file format.** Files
+of stable releases, from 1.0 on, will stay readable for the long term.
 
 ## [Unreleased]
 
