@@ -263,5 +263,8 @@ _refs/
 # Stray report/optimizer artifacts written to the repo root by some tests
 cell_data_best.json
 
+# Measurements for tests and benchmarks
+!/data/*.parquet
+
 # Files that every version must be able to read
 !tests/files/*.protium
