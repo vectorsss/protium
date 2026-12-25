@@ -138,7 +138,22 @@ impl BlockCoder for Pcodec {
         }
         let pages = all_bytes(pages)?;
         Ok(with_variant!(self.data_type, Numbers => {
-            Numbers(decompress_joined(ID, shared, &pages)?)
+            Numbers(decompress_joined(ID, shared, &pages, usize::MAX)?)
+        }))
+    }
+
+    fn decode_start(
+        &self,
+        shared: &[u8],
+        pages: &[ColumnData],
+        count: usize,
+    ) -> Result<ColumnData> {
+        if shared.is_empty() {
+            return self.decode_joined(shared, pages);
+        }
+        let pages = all_bytes(pages)?;
+        Ok(with_variant!(self.data_type, Numbers => {
+            Numbers(decompress_joined(ID, shared, &pages, count)?)
         }))
     }
 

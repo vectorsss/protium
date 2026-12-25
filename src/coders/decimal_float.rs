@@ -366,6 +366,20 @@ struct Decimals {
     bits: Vec<u64>,
 }
 
+impl Decimals {
+    /// Leave out what belongs to values after the last integer.
+    fn cut(&mut self) {
+        let count = self.integers.len();
+        self.exponents.truncate(count);
+        if self.positions.len() == self.bits.len() {
+            let there = |&position: &u32| (position as usize) < count;
+            let mut keep = self.positions.iter().map(there);
+            self.bits.retain(|_| keep.next().unwrap_or(false));
+            self.positions.retain(there);
+        }
+    }
+}
+
 fn split<F: Float>(xs: &[F], layout: Layout) -> Result<Decimals> {
     let mut integers = Vec::with_capacity(xs.len());
     let mut exponents = Vec::new();
@@ -522,11 +536,12 @@ fn encode_decimal_pages(pages: &[Decimals], layout: Layout) -> Result<Paged> {
 }
 
 /// Decode some pages, and pass each to `join` with the biased exponent of all values if they
-/// do not have their own.
+/// do not have their own. Only the first `limit` values are needed.
 fn decode_decimal_pages<'a>(
     layout: u8,
     mut shared: &'a [u8],
     pages: &'a [ColumnData],
+    mut limit: usize,
     mut join: impl FnMut(&Decimals, Option<u8>) -> Result<()>,
 ) -> Result<()> {
     fn paged<'a, T: Number>(
@@ -550,14 +565,18 @@ fn decode_decimal_pages<'a>(
     let mut decimals = Decimals::default();
     for page in &pages {
         decimals.integers.clear();
-        integers.read(page, &mut decimals.integers)?;
+        let all = integers.read_start(page, limit, &mut decimals.integers)?;
         decimals.exponents = exponents
             .as_mut()
             .and_then(Iterator::next)
             .unwrap_or_default();
         decimals.positions = positions.next().unwrap_or_default();
         decimals.bits = bits.next().unwrap_or_default();
+        if !all {
+            decimals.cut();
+        }
         join(&decimals, places)?;
+        limit = limit.saturating_sub(decimals.integers.len());
     }
     Ok(())
 }
@@ -565,7 +584,7 @@ fn decode_decimal_pages<'a>(
 /// The values of every page.
 fn decode_each<F: Float>(layout: u8, shared: &[u8], pages: &[ColumnData]) -> Result<Vec<Vec<F>>> {
     let mut out = Vec::with_capacity(pages.len());
-    decode_decimal_pages(layout, shared, pages, |decimals, places| {
+    decode_decimal_pages(layout, shared, pages, usize::MAX, |decimals, places| {
         let mut page = Vec::new();
         join(decimals, places, &mut page)?;
         out.push(page);
@@ -574,10 +593,15 @@ fn decode_each<F: Float>(layout: u8, shared: &[u8], pages: &[ColumnData]) -> Res
     Ok(out)
 }
 
-/// The values of all pages, one after the other.
-fn decode_all<F: Float>(layout: u8, shared: &[u8], pages: &[ColumnData]) -> Result<Vec<F>> {
+/// The values of all pages, one after the other. Only the first `limit` are needed.
+fn decode_all<F: Float>(
+    layout: u8,
+    shared: &[u8],
+    pages: &[ColumnData],
+    limit: usize,
+) -> Result<Vec<F>> {
     let mut out = Vec::new();
-    decode_decimal_pages(layout, shared, pages, |decimals, places| {
+    decode_decimal_pages(layout, shared, pages, limit, |decimals, places| {
         if out.is_empty() {
             // The other pages have as many values, or fewer.
             out.reserve_exact(decimals.integers.len() * pages.len());
@@ -590,7 +614,7 @@ fn decode_all<F: Float>(layout: u8, shared: &[u8], pages: &[ColumnData]) -> Resu
 /// Fill `out` with the values of all pages. If they share nothing, every page is a block.
 fn decode_into<F: Float>(shared: &[u8], pages: &[ColumnData], mut out: &mut [F]) -> Result<()> {
     if let Some((&layout, shared)) = shared.split_first() {
-        decode_decimal_pages(layout, shared, pages, |decimals, places| {
+        decode_decimal_pages(layout, shared, pages, usize::MAX, |decimals, places| {
             join(decimals, places, &mut out)
         })?;
     } else {
@@ -708,8 +732,26 @@ impl BlockCoder for DecimalFloat {
             return self.plain.decode_joined(body, pages);
         }
         Ok(match self.data_type {
-            DataType::F32 => ColumnData::F32(decode_all(layout, body, pages)?),
-            _ => ColumnData::F64(decode_all(layout, body, pages)?),
+            DataType::F32 => ColumnData::F32(decode_all(layout, body, pages, usize::MAX)?),
+            _ => ColumnData::F64(decode_all(layout, body, pages, usize::MAX)?),
+        })
+    }
+
+    fn decode_start(
+        &self,
+        shared: &[u8],
+        pages: &[ColumnData],
+        count: usize,
+    ) -> Result<ColumnData> {
+        let Some((&layout, body)) = shared.split_first() else {
+            return self.decode_joined(shared, pages);
+        };
+        if layout == PLAIN {
+            return self.plain.decode_start(body, pages, count);
+        }
+        Ok(match self.data_type {
+            DataType::F32 => ColumnData::F32(decode_all(layout, body, pages, count)?),
+            _ => ColumnData::F64(decode_all(layout, body, pages, count)?),
         })
     }
 

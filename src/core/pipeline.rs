@@ -189,6 +189,23 @@ impl Pipeline {
         first.decode_joined(shared.pop().unwrap_or_default(), &pages)
     }
 
+    /// Like [`decode_joined`](Pipeline::decode_joined), but only the first `count` values are
+    /// needed. May return more.
+    pub(crate) fn decode_start(
+        &self,
+        shared: &[u8],
+        pages: Vec<Vec<u8>>,
+        count: usize,
+    ) -> Result<ColumnData> {
+        let Some((StageCoder::Block(first), stages)) = self.stages.split_first() else {
+            return self.decode_joined(shared, pages);
+        };
+        let mut shared = split_shared(shared, self.block_stages())?;
+        let pages = pages.into_iter().map(ColumnData::Bytes).collect();
+        let pages = decode_stages(stages, &mut shared, pages)?;
+        first.decode_start(shared.pop().unwrap_or_default(), &pages, count)
+    }
+
     /// Like [`decode_joined`](Pipeline::decode_joined), but writes the values to `out`, which
     /// they must fill.
     #[cfg(feature = "arrow")]

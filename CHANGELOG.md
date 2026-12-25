@@ -14,14 +14,16 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - On Linux, the first read of a table in Python takes 19 to 42 % less CPU time (four tables).
   Numbers are decoded straight into the arrays, whose memory comes in large blocks with pages
   of 2 MB. The process needs no more memory than before, and gives nearly all of it back.
+- Reading a single row takes up to 30 % less time. Numbers are decoded only up to the last row
+  that is needed, not to the end of the page.
 - The CLI is half as large: 58 instead of 114 MB with SQL, and 8 MB without.
 
 ### Added
 - Python wheels for x86-64 contain a second library for CPUs with AVX2, which reads about 20 %
   faster. `import pyprotium` chooses the right one.
 - The README says how to compile the CLI and your own programs for CPUs with AVX2.
-- `BlockCoder::decode_joined` and `BlockCoder::decode_into`, which a coder can implement to
-  save copies.
+- `BlockCoder::decode_joined`, `decode_into` and `decode_start`, which a coder can implement to
+  save copies, or to stop early.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
 - [`data/`](data/README.md): two tables of real 4G measurements (CC BY 4.0) for tests and
   benchmarks. They are in the repository, not in the package.

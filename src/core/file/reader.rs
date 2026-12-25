@@ -1017,7 +1017,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
                     self.row_numbers(stripe_idx, group, rows)?;
                 }
             }
-            let first = self.read_pages(col_idx, stripe_idx, location, 1, 1, &[0])?;
+            let first = self.read_pages(col_idx, stripe_idx, location, (1, 1), &[0], 1)?;
             return take_rows(&first, &vec![0; count]);
         }
         let page_rows = match location.pages {
@@ -1041,14 +1041,12 @@ impl<R: Read + Seek> ProtiumReader<R> {
             if pages.is_empty() {
                 pages.push(0);
             }
-            let column = self.read_pages(
-                col_idx,
-                stripe_idx,
-                location,
-                stored_rows,
-                page_rows,
-                &pages,
-            )?;
+            let end = |(rows, &start): (&Range<usize>, &usize)| {
+                start * page_rows + rows.start % page_rows + rows.len()
+            };
+            let end = ranges().zip(&starts).last().map_or(0, end);
+            let stored = (stored_rows, page_rows);
+            let column = self.read_pages(col_idx, stripe_idx, location, stored, &pages, end)?;
             if count == column.row_count() {
                 return Ok(column);
             }
@@ -1082,14 +1080,8 @@ impl<R: Read + Seek> ProtiumReader<R> {
             needed[0] |= ids.is_empty();
         }
         let pages: Vec<usize> = (0..page_count).filter(|&page| needed[page]).collect();
-        let table = self.read_pages(
-            col_idx,
-            stripe_idx,
-            location,
-            stored_rows,
-            page_rows,
-            &pages,
-        )?;
+        let stored = (stored_rows, page_rows);
+        let table = self.read_pages(col_idx, stripe_idx, location, stored, &pages, stored_rows)?;
         if pages.len() < page_count {
             // How many rows are left out before every page.
             let mut skipped = vec![0; page_count];
@@ -1170,32 +1162,58 @@ impl<R: Read + Seek> ProtiumReader<R> {
     }
 
     /// Read and decode some pages of a column, which stores `rows` rows in pages of
-    /// `page_rows`. Returns the rows of these pages one after the other.
+    /// `page_rows`. Returns the rows of these pages one after the other. Only the first `end`
+    /// of them are needed, and the others can be missing.
     fn read_pages(
         &mut self,
         col_idx: usize,
         stripe_idx: usize,
         location: &ColumnLocation,
-        rows: usize,
-        page_rows: usize,
+        (rows, page_rows): (usize, usize),
         pages: &[usize],
+        end: usize,
     ) -> Result<LogicalColumn> {
         let leaves = self.leaf_parts(col_idx, stripe_idx, location, pages)?;
         let spec = &self.meta.schema.columns[col_idx];
         let fields = spec.logical_type.physical_fields();
         let pipelines = self.meta.pipelines(col_idx)?;
-        let leaves = leaves.into_iter().zip(&fields).zip(pipelines);
-        let leaves = leaves.map(|((parts, field), pipeline)| {
-            decode_leaf(pipeline, parts).map_err(|e| ProtiumError::Schema {
+        let of_page = |&page: &usize| page_rows.min(rows - page * page_rows);
+        let mut rows: usize = pages.iter().map(of_page).sum();
+
+        let nullable = matches!(spec.logical_type, LogicalType::Nullable { .. });
+        let cut = end < rows && ends_with_numbers(&spec.logical_type);
+        // How many values of the last leaf are needed.
+        let mut count = end;
+        let mut decoded = Vec::with_capacity(leaves.len());
+        for (i, ((parts, field), pipeline)) in
+            leaves.into_iter().zip(&fields).zip(pipelines).enumerate()
+        {
+            let last = i + 1 == fields.len();
+            let leaf = if cut && last {
+                decode_leaf_start(pipeline, parts, count)
+            } else {
+                decode_leaf(pipeline, parts)
+            };
+            let mut leaf = leaf.map_err(|e| ProtiumError::Schema {
                 column: spec.name.clone(),
                 reason: format!("leaf '{}': {e}", field.role),
-            })
-        });
-        let leaves = leaves.collect::<Result<_>>()?;
-
-        let of_page = |&page: &usize| page_rows.min(rows - page * page_rows);
-        let rows = pages.iter().map(of_page).sum();
-        LogicalColumn::compose(leaves, &spec.logical_type, rows)
+            })?;
+            if cut && nullable && i == 0 {
+                let ColumnData::U8(flags) = &mut leaf else {
+                    return Err(in_column(&spec.name, wrong_flags()));
+                };
+                if flags.len() != rows {
+                    return Err(in_column(&spec.name, wrong_flags()));
+                }
+                flags.truncate(end);
+                count = flags.iter().filter(|&&flag| flag != 0).count();
+            }
+            decoded.push(leaf);
+        }
+        if cut {
+            rows = end;
+        }
+        LogicalColumn::compose(decoded, &spec.logical_type, rows)
             .map_err(|e| in_column(&spec.name, e))
     }
 
@@ -1338,6 +1356,42 @@ fn decode_leaf(pipeline: &Pipeline, mut parts: Vec<Vec<u8>>) -> Result<ColumnDat
         return pipeline.decode(ColumnData::Bytes(page));
     }
     pipeline.decode_joined(&shared, pages)
+}
+
+/// Like [`decode_leaf`], but returns only the first `count` values.
+fn decode_leaf_start(
+    pipeline: &Pipeline,
+    mut parts: Vec<Vec<u8>>,
+    count: usize,
+) -> Result<ColumnData> {
+    let pages = parts.split_off(1);
+    let shared = parts.pop().unwrap_or_default();
+    pipeline
+        .decode_start(&shared, pages, count)?
+        .slice(0, count)
+}
+
+fn wrong_flags() -> ProtiumError {
+    ProtiumError::Format("the null flags do not match the rows".into())
+}
+
+/// Whether the last leaf of a column has a number for every row that is not null. Then the
+/// first rows do not need the rest of that leaf.
+fn ends_with_numbers(lt: &LogicalType) -> bool {
+    let inner = match lt {
+        LogicalType::Nullable { inner } => inner,
+        other => other,
+    };
+    match inner {
+        LogicalType::Primitive { data_type } => *data_type != DataType::Bytes,
+        LogicalType::Date { .. }
+        | LogicalType::Datetime { .. }
+        | LogicalType::Time { .. }
+        | LogicalType::Duration { .. }
+        // The number of an entry.
+        | LogicalType::Dictionary { .. } => true,
+        _ => false,
+    }
 }
 
 /// Like [`decode_leaf`], but writes the values to `out`.

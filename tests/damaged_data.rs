@@ -166,6 +166,21 @@ fn damaged_blocks() {
 /// Joining the pages and filling memory with them must give the same values, or both fail.
 fn join_and_fill(coder: &dyn BlockCoder, shared: &[u8], pages: &[ColumnData], count: usize) {
     let joined = coder.decode_joined(shared, pages);
+    // The first values are the same when the others are left out.
+    for part in [0, 1, count / 7, count / 2 + 1, count, count + 1] {
+        let start = coder.decode_start(shared, pages, part);
+        if let Ok(joined) = &joined {
+            let start = start.unwrap();
+            assert!(start.len() >= part.min(joined.len()), "{}", coder.id());
+            let joined = joined.slice(0, start.len()).unwrap();
+            assert_eq!(
+                format!("{start:?}"),
+                format!("{joined:?}"),
+                "{}",
+                coder.id()
+            );
+        }
+    }
     macro_rules! fill {
         ($($name:ident($ty:ty)),*) => {
             match coder.accepted_input_type() {
