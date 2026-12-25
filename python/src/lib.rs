@@ -25,7 +25,9 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayData, RecordBatch, RecordBatchOptions, make_array};
 use arrow::compute::concat;
-use arrow::datatypes::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
+use arrow::datatypes::{
+    DataType as ArrowDataType, Field as ArrowField, FieldRef, Schema as ArrowSchema,
+};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
@@ -599,10 +601,11 @@ fn without_struct_offsets(data: &ArrayData, offset: usize, len: usize) -> ArrayD
 /// Accepts a pyarrow Table, a pyarrow RecordBatch, or a pandas DataFrame
 /// (converted with `pyarrow.Table.from_pandas`). Returns the batches plus the
 /// table's Arrow schema (carrying the nullable flags that drive Protium's
-/// `Nullable` wrapping).
+/// `Nullable` wrapping). Times and decimals get the units and scales of `target`.
 fn coerce_to_batches(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
+    target: Option<&Schema>,
 ) -> PyResult<(Arc<ArrowSchema>, Vec<RecordBatch>)> {
     let pa = py.import("pyarrow")?;
     let table_cls = pa.getattr("Table")?;
@@ -633,7 +636,10 @@ fn coerce_to_batches(
     // equivalents that Protium supports: LargeUtf8->Utf8, LargeBinary->Binary,
     // LargeList->List, LargeString in nested fields, etc. Done entirely on the
     // pyarrow side via `Table.cast`, so the main crate is untouched.
-    let table = normalize_table(py, &table)?;
+    let mut table = normalize_table(py, &table)?;
+    if let Some(target) = target {
+        table = with_units_of(&table, target)?;
+    }
 
     // Combine chunks so each column is a single contiguous array, then split
     // into one RecordBatch (the whole table). For streaming the caller asks
@@ -657,6 +663,58 @@ fn coerce_to_batches(
     };
 
     Ok((arrow_schema, batches))
+}
+
+/// Convert times and decimals to the units and scales of `target`. pyarrow raises an error if
+/// that would change a value. Other differences are left for the writer to reject.
+fn with_units_of<'py>(table: &Bound<'py, PyAny>, target: &Schema) -> PyResult<Bound<'py, PyAny>> {
+    fn field_like(from: &FieldRef, to: Option<&FieldRef>) -> FieldRef {
+        let like = to.map_or(from.data_type().clone(), |to| {
+            type_like(from.data_type(), to.data_type())
+        });
+        Arc::new(from.as_ref().clone().with_data_type(like))
+    }
+    fn type_like(from: &ArrowDataType, to: &ArrowDataType) -> ArrowDataType {
+        use ArrowDataType as T;
+        match (from, to) {
+            (T::Timestamp(..), T::Timestamp(..))
+            | (T::Time32(_) | T::Time64(_), T::Time32(_) | T::Time64(_))
+            | (T::Duration(_), T::Duration(_))
+            | (T::Decimal128(..) | T::Decimal256(..), T::Decimal128(..) | T::Decimal256(..)) => {
+                to.clone()
+            }
+            (T::List(from), T::List(to)) => T::List(field_like(from, Some(to))),
+            (T::Map(from, sorted), T::Map(to, _)) => T::Map(field_like(from, Some(to)), *sorted),
+            (T::Struct(from), T::Struct(to)) => {
+                let fields = from.iter().enumerate();
+                T::Struct(
+                    fields
+                        .map(|(i, from)| field_like(from, to.get(i)))
+                        .collect(),
+                )
+            }
+            _ => from.clone(),
+        }
+    }
+
+    let py = table.py();
+    let schema = ArrowSchema::from_pyarrow_bound(&table.getattr("schema")?)?;
+    let target = decode_dictionaries(&schema_to_arrow(target), |_| true);
+    let mut table = table.clone();
+    for (i, from) in schema.fields().iter().enumerate() {
+        let to = target.field_with_name(from.name()).ok().cloned();
+        let field = field_like(from, to.map(Arc::new).as_ref());
+        if field.data_type() != from.data_type() {
+            let column = table
+                .call_method1("column", (i,))?
+                .call_method1("cast", (field.data_type().to_pyarrow(py)?,))
+                .map_err(|e| {
+                    PyValueError::new_err(format!("column '{}': {}", from.name(), e.value(py)))
+                })?;
+            table = table.call_method1("set_column", (i, field.to_pyarrow(py)?, column))?;
+        }
+    }
+    Ok(table)
 }
 
 /// Cast a pyarrow Table so every column uses a type the Protium Arrow bridge
@@ -854,7 +912,7 @@ fn optimize_schema(
     zstd_level: Option<i32>,
     threads: Option<usize>,
 ) -> PyResult<String> {
-    let (arrow_schema, batches) = coerce_to_batches(py, table)?;
+    let (arrow_schema, batches) = coerce_to_batches(py, table, None)?;
     let source = schema_from_arrow(&arrow_schema).map_err(protium_err)?;
     let options = OptimizeOptions {
         sample_rows,
@@ -900,7 +958,8 @@ const DEFAULT_SAMPLE_ROWS: usize = 100_000;
 ///     rows, which takes longer and rarely saves more than a percent.
 /// schema : str, optional
 ///     Encodings chosen before, by `optimize_schema` or ``protium optimize-schema``.
-///     The optimizer does not run then.
+///     The optimizer does not run then. Times and decimals are converted to the units
+///     and scales of the schema, or it is an error if that would change a value.
 /// threads : int, optional
 ///     Use at most this many threads. The default is one per CPU.
 #[pyfunction]
@@ -921,7 +980,9 @@ fn write_table(
     schema: Option<&str>,
     threads: Option<usize>,
 ) -> PyResult<()> {
-    let (arrow_schema, batches) = coerce_to_batches(py, table)?;
+    let schema = schema.map(|json| Schema::from_json(json.as_bytes()).map_err(protium_err));
+    let schema = schema.transpose()?;
+    let (arrow_schema, batches) = coerce_to_batches(py, table, schema.as_ref())?;
     let source = schema_from_arrow(&arrow_schema).map_err(protium_err)?;
     let options = OptimizeOptions {
         sample_rows,
@@ -932,7 +993,7 @@ fn write_table(
     // Other Python threads can run while this one works.
     py.allow_threads(|| {
         let schema = match schema {
-            Some(json) => Schema::from_json(json.as_bytes()).map_err(protium_err)?,
+            Some(schema) => schema,
             None if optimize => options.choose(&source, &batches).map_err(protium_err)?,
             None => source.clone(),
         };
