@@ -62,10 +62,10 @@ trailer           [length of the footer: u64] [CRC32C of the footer: u32] [copy 
 | Flag | Meaning |
 |---|---|
 | `0x01` | The schema is not in the file. In its place are 36 bytes: its hash, and the CRC32C of these 32 bytes as a `u32`. |
-| `0x02` | There are [column groups](#column-groups). |
 
 To open a file, read the header, the schema, the trailer (the last 21 bytes) and the footer.
-The copy of the header is there to notice files that were not written to the end.
+The copy of the header is there to notice files that were not written to the end. Nothing
+that is written depends on what follows, so a writer never has to go back.
 
 The hash of a schema is the BLAKE3 hash of its JSON in a canonical form: without whitespace
 between tokens, with the keys of all objects in Unicode normalization form C and sorted by
@@ -166,7 +166,7 @@ The parts of a column in a stripe are
 2. for every page the pages of all leaves that are cut.
 
 Writers put them into the file in this order, so that a page is in one piece. But a reader
-must use the [locations](#kind-1-locations). Parts can also be in several places of the
+must use the [locations](#kind-128-locations). Parts can also be in several places of the
 file at the same time: equal leaves are stored once.
 
 ## Footer
@@ -192,13 +192,16 @@ compressed if its two lengths are equal.
 
 ## Metadata blocks
 
-A block has one kind of information about some columns, for all stripes. The blocks of the
-kinds 1 to 4 have the number of columns that the footer says. The first one of its kind
-starts with the first column, and the others go on where the one before stopped. Together
-they have all columns. All kinds but the first may be missing. The entries of the columns
-follow each other without anything in between.
+A block has one kind of information about some columns, for all stripes. The kinds from 128
+on are needed to read the data, and the ones below only say something about it. A file has
+blocks with locations, and the other kinds may be missing.
 
-### Kind 1: locations
+For all kinds but the column groups, a block has the number of columns that the footer says.
+The first one of its kind starts with the first column, and the others go on where the one
+before stopped. Together they have all columns. The entries of the columns follow each other
+without anything in between.
+
+### Kind 128: locations
 
 Where the parts of a column are. For every stripe:
 
@@ -230,7 +233,21 @@ for every location with a length above 0:
 
 There is one such list per column. It goes on from stripe to stripe.
 
-### Kind 2: statistics
+### Kind 129: column groups
+
+One block, whose number of columns is 0 in the footer. For every stripe:
+
+```text
+number of groups, and for every group:
+    number of columns, and the position of each in the schema
+    number of distinct rows
+    number of pages of the row numbers
+    locations: like those of a column with one leaf
+    CRC32C: u32 of each part
+    section with the coders of the row numbers as JSON, like a list in `encodings`
+```
+
+### Kind 1: statistics
 
 First a byte for every leaf and stripe: all stripes of the first leaf, then all stripes of
 the second one, and so on. Its bits are
@@ -268,7 +285,7 @@ A **value** is stored in this way:
 | `decimal128`, `decimal256` | 16 or 32 bytes, big-endian |
 | `uuid` | 16 bytes |
 
-### Kind 3: value sets
+### Kind 2: value sets
 
 All different values of a leaf, if there are few. For every leaf and stripe, in the order of
 the statistics:
@@ -280,7 +297,7 @@ number of values, and the values in ascending order
 The number is 0 if there is no set. Integers, dates and times after the first one are stored
 as a varint with the difference to the one before. NaN and infinite values are left out.
 
-### Kind 4: Bloom filters
+### Kind 3: Bloom filters
 
 For every leaf and stripe, in the order of the statistics, a byte with the number of hash
 functions, or 0 if there is no filter. Then for every filter the location of its bits, and
@@ -303,20 +320,6 @@ hash(bytes):                                  all arithmetic wraps at 2^64
         h = (h ^ k) * m
     if 1 to 7 bytes are left: h = (h ^ (these as an integer)) * m
     h = h ^ (h >> 47);  h = h * m;  h = h ^ (h >> 47)
-```
-
-### Kind 5: column groups
-
-One block, whose number of columns is 0 in the footer. For every stripe:
-
-```text
-number of groups, and for every group:
-    number of columns, and the position of each in the schema
-    number of distinct rows
-    number of pages of the row numbers
-    locations: like those of a column with one leaf
-    CRC32C: u32 of each part
-    section with the coders of the row numbers as JSON, like a list in `encodings`
 ```
 
 ## Column groups

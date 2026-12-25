@@ -24,9 +24,9 @@
 //!   of an embedded schema; the reader resolves the hash via a caller-provided
 //!   closure. Emitted by [`ProtiumWriter::with_catalog_ref`].
 //!
-//! Bit 1 of the flags (`0x02`) says that some stripes store columns that repeat
-//! together as a table of their distinct rows and a row number per row. See
-//! [`Schema::with_column_groups`].
+//! The header is final when it is written, and so is everything after it: writing a file
+//! never goes back. What a writer learns later is in the metadata blocks at the end, which
+//! say on their own whether a reader has to know them.
 //!
 //! Every physical column, the schema, the metadata blocks and the footer carry a CRC32C,
 //! and readers reject any bytes whose CRC fails — errors include the column/stripe
@@ -37,7 +37,7 @@
 //! ```text
 //! [0..7]          magic = b"PROTIUM"
 //! [7]             version: u8
-//! [8]             flags: u8  (0x00 = self-contained, 0x02 = with column groups)
+//! [8]             flags: u8  (0x00 = self-contained, 0x01 = catalog)
 //! [9..13]         schema_len: u32 LE        (length of the COMPRESSED schema bytes)
 //! [13..13+S]      zstd-compressed schema JSON
 //! [body_start..]  stripes laid out in order; each stripe is a contiguous run
@@ -111,12 +111,9 @@ const FLAGS_INCOMPAT_MASK: u8 = 0b0000_1111;
 /// header carries a hash slot instead of an embedded schema.
 const FLAG_EXTERNAL_SCHEMA: u8 = 0b0000_0001;
 
-/// Incompatible flag: some stripes have column groups.
-const FLAG_COLUMN_GROUPS: u8 = 0b0000_0010;
-
 /// Incompatible flags this build understands. A set incompatible bit outside
 /// this set means the file uses a feature we cannot read.
-const KNOWN_INCOMPAT_FLAGS: u8 = FLAG_EXTERNAL_SCHEMA | FLAG_COLUMN_GROUPS;
+const KNOWN_INCOMPAT_FLAGS: u8 = FLAG_EXTERNAL_SCHEMA;
 
 /// Build the file header: magic + version (1) + flags (1).
 fn file_header(flags: u8) -> [u8; HEADER_LEN] {

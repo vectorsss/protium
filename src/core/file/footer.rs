@@ -26,11 +26,13 @@
 //! The blocks are next to each other in this order, and the last one ends where the
 //! footer starts. Those of one kind together cover all columns, each going on where the
 //! one before stopped. A block is compressed with zstd, or stored as it is if its two
-//! lengths are equal. Readers ignore kinds that they do not know.
+//! lengths are equal. Readers ignore kinds that they do not know below [`NEEDED`], and
+//! refuse files with others.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, OnceLock};
 
+use super::parts::Body;
 use super::values::{
     ValueType, read_array, read_bytes, read_sorted, read_value, write_bytes, write_sorted,
     write_value,
@@ -51,21 +53,25 @@ pub(super) const WRITER: &str = concat!("protium ", env!("CARGO_PKG_VERSION"));
 /// enough that reading one column of many does not take long.
 const BLOCK_SIZE: usize = 32 * 1024;
 
+/// The first kind of metadata block that is needed to read the data. The kinds below only
+/// say something about it, and a reader may ignore them.
+const NEEDED: u8 = 128;
+
 /// What a metadata block holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum BlockKind {
-    /// Where the leaves are: [`write_locations`].
-    Locations = 1,
     /// Bounds and null counts: [`write_statistics`].
-    Statistics = 2,
+    Statistics = 1,
     /// The distinct values of leaves that have few: [`write_value_sets`].
-    ValueSets = 3,
+    ValueSets = 2,
     /// Where the Bloom filters are: [`write_bloom_locations`].
-    BloomFilters = 4,
+    BloomFilters = 3,
+    /// Where the leaves are: [`write_locations`].
+    Locations = NEEDED,
     /// The column groups of all stripes: [`write_groups`]. One block, which belongs to no
     /// column.
-    Groups = 5,
+    Groups = NEEDED + 1,
 }
 
 // ---------------------------------------------------------------------------
@@ -669,15 +675,14 @@ impl<W: Write> BlockWriter<'_, W> {
 ///
 /// The Bloom filters of one column are adjacent across stripes, because a query
 /// needs all of them for the few columns it compares.
-pub(super) fn write_tail<W: Write + Seek>(
-    dst: &mut W,
-    body_start: u64,
+pub(super) fn write_tail<W: Write>(
+    mut body: Body<W>,
     stripes: &[StripeIndex],
     writer: &str,
     page_rows: usize,
     schema_crc32c: Option<u32>,
     header: &[u8; HEADER_LEN],
-) -> Result<()> {
+) -> Result<W> {
     let columns = stripes.first().map_or(0, |s| s.columns.len());
     let mut blooms = Vec::with_capacity(columns);
     for column in 0..columns {
@@ -687,22 +692,17 @@ pub(super) fn write_tail<W: Write + Seek>(
                 locations.push(None);
                 continue;
             };
-            let bits_location = LeafLocation {
-                offset: dst.stream_position()? - body_start,
-                length: bits.len() as u64,
-                crc32c: crc32c::crc32c(bits),
-            };
-            dst.write_all(bits)?;
             locations.push(Some(BloomLocation {
-                bits: bits_location,
+                bits: body.add(bits)?,
                 k: *k,
             }));
         }
         blooms.push(locations);
     }
 
+    let mut dst = body.end();
     let mut blocks = BlockWriter {
-        dst,
+        dst: &mut dst,
         entries: Vec::new(),
         count: 0,
     };
@@ -736,11 +736,7 @@ pub(super) fn write_tail<W: Write + Seek>(
         blocks.write(BlockKind::Groups, 0, &raw)?;
     }
 
-    let BlockWriter {
-        dst,
-        entries,
-        count,
-    } = blocks;
+    let BlockWriter { entries, count, .. } = blocks;
     let mut footer = schema_crc32c.unwrap_or(0).to_le_bytes().to_vec();
     write_bytes(&mut footer, writer.as_bytes());
     write_varint(&mut footer, page_rows as u64);
@@ -755,7 +751,7 @@ pub(super) fn write_tail<W: Write + Seek>(
     dst.write_all(&crc32c::crc32c(&footer).to_le_bytes())?;
     dst.write_all(header)?;
     dst.flush()?;
-    Ok(())
+    Ok(dst)
 }
 
 // ---------------------------------------------------------------------------
@@ -1003,7 +999,18 @@ impl Footer {
                 k if k == BlockKind::BloomFilters as u8 => {
                     add(&mut footer.bloom_filters, columns, block);
                 }
-                k if k == BlockKind::Groups as u8 => footer.groups = Some(block),
+                k if k == BlockKind::Groups as u8 => {
+                    if footer.groups.replace(block).is_some() {
+                        return Err(invalid());
+                    }
+                }
+                NEEDED.. => {
+                    return Err(ProtiumError::Format(format!(
+                        "the file needs something that this version of protium does not know \
+                         (metadata kind {kind}). It was written by {}",
+                        footer.writer
+                    )));
+                }
                 _ => {}
             }
         }
@@ -1237,19 +1244,9 @@ mod tests {
     }
 
     fn write(stripes: &[StripeIndex]) -> Vec<u8> {
-        let mut file = Cursor::new(vec![0; BODY]);
-        file.set_position(BODY as u64);
-        write_tail(
-            &mut file,
-            0,
-            stripes,
-            "test 1",
-            PAGE_ROWS,
-            Some(42),
-            &HEADER,
-        )
-        .unwrap();
-        file.into_inner()
+        let mut body = Body::new(Vec::new());
+        body.add(&[0; BODY]).unwrap();
+        write_tail(body, stripes, "test 1", PAGE_ROWS, Some(42), &HEADER).unwrap()
     }
 
     /// Where the footer is, without the trailer.
@@ -1326,23 +1323,20 @@ mod tests {
         }
     }
 
-    /// Later versions may add blocks that this one does not know.
-    #[test]
-    fn unknown_blocks_are_ignored() {
-        let stripes = stripes(6, 2);
-        let file = write(&stripes);
-        let footer = footer_range(&file);
-        let blocks_start = open(&file, 6).unwrap().blocks_start as usize;
+    /// `file` with 6 columns and 2 stripes, and another metadata block.
+    fn with_block(file: &[u8], kind: u8) -> Vec<u8> {
+        let footer = footer_range(file);
+        let blocks_start = open(file, 6).unwrap().blocks_start as usize;
 
         // CRC32C, "test 1" with its length, rows per page, 2 stripes with row counts of 2
         // bytes, and the number of blocks.
         let count_at = footer.start + 4 + 7 + 1 + 1 + 2 * 2;
         let mut changed = file[footer.clone()].to_vec();
         changed[count_at - footer.start] += 1;
-        let unknown = [200, 0, 3, 3, 0, 0, 0, 0];
+        let block = [kind, 0, 3, 3, 0, 0, 0, 0];
         changed.splice(
             count_at - footer.start + 1..count_at - footer.start + 1,
-            unknown,
+            block,
         );
 
         let mut new = file[..blocks_start].to_vec();
@@ -1352,7 +1346,24 @@ mod tests {
         new.extend((changed.len() as u64).to_le_bytes());
         new.extend([0; 4]);
         new.extend(HEADER);
-        check(&new, &stripes);
+        new
+    }
+
+    /// Later versions may add blocks that this one does not know.
+    #[test]
+    fn unknown_blocks_are_ignored_unless_they_are_needed() {
+        let stripes = stripes(6, 2);
+        let file = write(&stripes);
+        for kind in [0, 4, NEEDED - 1] {
+            check(&with_block(&file, kind), &stripes);
+        }
+        for kind in [NEEDED + 2, 255] {
+            let error = open(&with_block(&file, kind), 6).err().unwrap().to_string();
+            let expected = format!("(metadata kind {kind}). It was written by test 1");
+            assert!(error.contains(&expected), "{error}");
+        }
+        // There is one list of column groups.
+        assert!(open(&with_block(&file, BlockKind::Groups as u8), 6).is_err());
     }
 
     #[test]

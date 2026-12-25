@@ -11,13 +11,13 @@ use super::footer::{
     ColumnEntry, ColumnLocation, Footer, GroupLocation, LeafEntry, LeafLocation, LeafParts,
     StripeIndex, Tail, write_schema, write_tail,
 };
-use super::parts::{StoredLeaves, read_parts};
+use super::parts::{Body, StoredLeaves, read_parts};
 use super::values::leaf_types;
 use super::writer::resolve_and_validate_pipelines;
 use super::{
-    CATALOG_SCHEMA_SLOT_LEN, FLAG_COLUMN_GROUPS, FLAG_EXTERNAL_SCHEMA, FLAGS_AT,
-    FLAGS_INCOMPAT_MASK, HEADER_LEN, KNOWN_INCOMPAT_FLAGS, MAGIC, MAX_FORMAT_VERSION,
-    SchemaResolver, TRAILER_LEN, VERSION_AT, check_crc32c, file_header, in_column,
+    CATALOG_SCHEMA_SLOT_LEN, FLAG_EXTERNAL_SCHEMA, FLAGS_AT, FLAGS_INCOMPAT_MASK, HEADER_LEN,
+    KNOWN_INCOMPAT_FLAGS, MAGIC, MAX_FORMAT_VERSION, SchemaResolver, TRAILER_LEN, VERSION_AT,
+    check_crc32c, file_header, in_column,
 };
 use crate::coders::zstd_coder::decompress_frame;
 use crate::core::coder::{ColumnData, DataType, MAX_RUN};
@@ -305,8 +305,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
             let mut used = HashSet::new();
             let mut pipelines = Vec::with_capacity(groups.len());
             for group in groups {
-                let valid = flags & FLAG_COLUMN_GROUPS != 0
-                    && group.distinct <= row_count
+                let valid = group.distinct <= row_count
                     && group.columns.iter().all(|&column| {
                         used.insert(column)
                             && schema
@@ -752,7 +751,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
     /// Errors if `columns` is empty, or any name is absent / requested twice.
     ///
     /// [`Schema::project`]: crate::Schema::project
-    pub fn project_to<W: Write + Seek>(
+    pub fn project_to<W: Write>(
         &mut self,
         columns: &[&str],
         mut dst: W,
@@ -795,11 +794,10 @@ impl<R: Read + Seek> ProtiumReader<R> {
         let groups: Vec<_> = groups.collect();
 
         // --- Write the self-contained header ---
-        let grouped = groups.iter().any(|groups| !groups.is_empty());
-        let header = file_header(if grouped { FLAG_COLUMN_GROUPS } else { 0 });
+        let header = file_header(0);
         dst.write_all(&header)?;
         let schema_crc32c = write_schema(&mut dst, &subset)?;
-        let new_body_start = dst.stream_position()?;
+        let mut body = Body::new(dst);
 
         // --- Copy leaf bytes verbatim, recomputing offsets, reusing metadata ---
         let meta = Arc::clone(&self.meta);
@@ -812,7 +810,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
                 let stats = self.stripe_column_stats(stripe_idx, name)?;
                 let location = &meta.footer.locations(&mut self.inner, column)?[stripe_idx];
                 let leaves = read_leaves(&mut self.inner, body_start, &location.leaves)?;
-                let parts = stored.write(&mut dst, new_body_start, &leaves)?;
+                let parts = stored.write(&mut body, &leaves)?;
                 let mut leaves = Vec::with_capacity(parts.len());
                 for (leaf, (parts, stats)) in parts.into_iter().zip(stats).enumerate() {
                     leaves.push(LeafEntry {
@@ -829,7 +827,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
             for group in &mut groups {
                 let numbers = std::slice::from_ref(&group.row_numbers);
                 let numbers = read_leaves(&mut self.inner, body_start, numbers)?;
-                let parts = stored.write(&mut dst, new_body_start, &numbers)?;
+                let parts = stored.write(&mut body, &numbers)?;
                 if let Some(parts) = parts.first() {
                     group.row_numbers = LeafParts::clone(parts);
                 }
@@ -842,16 +840,14 @@ impl<R: Read + Seek> ProtiumReader<R> {
         }
 
         write_tail(
-            &mut dst,
-            new_body_start,
+            body,
             &new_stripes,
             // It encoded the data, which is copied as it is.
             &meta.footer.writer,
             meta.footer.page_rows,
             Some(schema_crc32c),
             &header,
-        )?;
-        Ok(dst)
+        )
     }
 
     /// Read all columns across all stripes into a `name → LogicalColumn` map.

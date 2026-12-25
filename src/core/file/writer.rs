@@ -3,16 +3,14 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::Write;
 use std::sync::Arc;
 
 use super::footer::{
     ColumnEntry, GroupLocation, LeafEntry, LeafParts, StripeIndex, WRITER, write_schema, write_tail,
 };
-use super::parts::StoredLeaves;
-use super::{
-    FLAG_COLUMN_GROUPS, FLAG_EXTERNAL_SCHEMA, FLAGS_AT, HEADER_LEN, file_header, in_column,
-};
+use super::parts::{Body, StoredLeaves};
+use super::{FLAG_EXTERNAL_SCHEMA, HEADER_LEN, file_header, in_column};
 use crate::core::coder::DataType;
 use crate::core::error::{ProtiumError, Result};
 use crate::core::footer_stats::{
@@ -69,19 +67,18 @@ pub(super) fn resolve_and_validate_pipelines(
 /// [`finish`]: ProtiumWriter::finish
 ///
 /// If the schema has [column groups](Schema::with_column_groups), their data is kept in
-/// memory until the last column of a group is written, and [`finish`] overwrites a byte
-/// of the header, so a file opened for appending does not work.
-pub struct ProtiumWriter<W: Write + Seek> {
-    inner: W,
+/// memory until the last column of a group is written.
+///
+/// The file is written from its start to its end, so `W` can also be a pipe or a socket.
+pub struct ProtiumWriter<W: Write> {
+    body: Body<W>,
     schema: Schema,
     pipelines: Vec<Vec<Pipeline>>,
     column_index: HashMap<String, usize>,
-    body_start: u64,
     current_written: Vec<Option<ColumnEntry>>,
     current_row_count: Option<usize>,
     stripes: Vec<StripeIndex>,
     stored: StoredLeaves,
-    finished: bool,
     /// The file header, echoed verbatim at the end of the file as a completeness
     /// sentinel, so the reader can detect truncation.
     end_magic: [u8; HEADER_LEN],
@@ -216,18 +213,17 @@ impl ColumnSummary {
     }
 }
 
-impl<W: Write + Seek> fmt::Debug for ProtiumWriter<W> {
+impl<W: Write> fmt::Debug for ProtiumWriter<W> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProtiumWriter")
             .field("schema", &self.schema)
             .field("current_row_count", &self.current_row_count)
             .field("stripes_so_far", &self.stripes.len())
-            .field("finished", &self.finished)
             .finish_non_exhaustive()
     }
 }
 
-impl<W: Write + Seek> ProtiumWriter<W> {
+impl<W: Write> ProtiumWriter<W> {
     /// Open a writer for a self-contained file: its header holds the schema as
     /// zstd-compressed JSON. This is the default.
     pub fn new(mut inner: W, schema: Schema, registry: &CoderRegistry) -> Result<Self> {
@@ -304,16 +300,15 @@ impl<W: Write + Seek> ProtiumWriter<W> {
     }
 
     /// Finish initialization after the version-specific header has been
-    /// written. Computes `body_start`, builds the column-name index, and
+    /// written. Builds the column-name index, and
     /// constructs the writer.
     fn finish_init(
-        mut inner: W,
+        inner: W,
         schema: Schema,
         pipelines: Vec<Vec<Pipeline>>,
         end_magic: [u8; HEADER_LEN],
         schema_crc32c: Option<u32>,
     ) -> Result<Self> {
-        let body_start = inner.stream_position()?;
         let column_index = schema
             .columns
             .iter()
@@ -329,16 +324,14 @@ impl<W: Write + Seek> ProtiumWriter<W> {
         let groups = groups.collect();
 
         Ok(Self {
-            inner,
+            body: Body::new(inner),
             schema,
             pipelines,
             column_index,
-            body_start,
             current_written: vec![None; n],
             current_row_count: None,
             stripes: Vec::new(),
             stored: StoredLeaves::default(),
-            finished: false,
             end_magic,
             schema_crc32c,
             stats_enabled: true,
@@ -564,9 +557,6 @@ impl<W: Write + Seek> ProtiumWriter<W> {
 
     /// The index of a column that the current stripe does not have yet.
     fn unwritten_column(&self, name: &str) -> Result<usize> {
-        if self.finished {
-            return Err(ProtiumError::Format("writer already finished".into()));
-        }
         let idx = *self
             .column_index
             .get(name)
@@ -616,9 +606,7 @@ impl<W: Write + Seek> ProtiumWriter<W> {
         summary: ColumnSummary,
     ) -> Result<()> {
         let EncodedColumn { pages, leaves } = encoded;
-        let parts = self
-            .stored
-            .write(&mut self.inner, self.body_start, &leaves)?;
+        let parts = self.stored.write(&mut self.body, &leaves)?;
         self.current_written[idx] = Some(summary.entry(pages, parts));
         Ok(())
     }
@@ -722,9 +710,7 @@ impl<W: Write + Seek> ProtiumWriter<W> {
             (Some(separate), _) => separate,
             (None, Some(table)) => {
                 let row_numbers = std::slice::from_ref(&table.row_numbers);
-                let row_numbers =
-                    self.stored
-                        .write(&mut self.inner, self.body_start, row_numbers)?;
+                let row_numbers = self.stored.write(&mut self.body, row_numbers)?;
                 let row_numbers = row_numbers.first().map(|parts| LeafParts::clone(parts));
                 self.current_groups.push(GroupLocation {
                     columns: columns.clone(),
@@ -789,9 +775,6 @@ impl<W: Write + Seek> ProtiumWriter<W> {
     /// been written in the current stripe. After this call the writer
     /// accepts `write_column` again for the next stripe.
     pub fn finish_stripe(&mut self) -> Result<()> {
-        if self.finished {
-            return Err(ProtiumError::Format("writer already finished".into()));
-        }
         for (i, loc) in self.current_written.iter().enumerate() {
             let waiting = self
                 .group_slot(i)
@@ -830,23 +813,13 @@ impl<W: Write + Seek> ProtiumWriter<W> {
         }
 
         let stripes = std::mem::take(&mut self.stripes);
-        if stripes.iter().any(|stripe| !stripe.groups.is_empty()) {
-            self.end_magic[FLAGS_AT] |= FLAG_COLUMN_GROUPS;
-            let end = self.inner.stream_position()?;
-            self.inner.seek(SeekFrom::Start(FLAGS_AT as u64))?;
-            self.inner.write_all(&self.end_magic[FLAGS_AT..])?;
-            self.inner.seek(SeekFrom::Start(end))?;
-        }
         write_tail(
-            &mut self.inner,
-            self.body_start,
+            self.body,
             &stripes,
             WRITER,
             self.page_rows,
             self.schema_crc32c,
             &self.end_magic,
-        )?;
-        self.finished = true;
-        Ok(self.inner)
+        )
     }
 }

@@ -214,7 +214,7 @@ fn every_type_comes_back() {
     for stripe in [ROWS, 700] {
         let plain = write(&columns, &[], stripe);
         let grouped = write(&columns, std::slice::from_ref(&names), stripe);
-        assert_eq!((plain[8], grouped[8]), (0, 2));
+        assert!(open(&plain).stripe_column_groups(0).is_empty());
         assert!(grouped.len() < plain.len());
         let mut reader = open(&grouped);
         let groups = reader.stripe_column_groups(0);
@@ -351,7 +351,7 @@ fn useless_groups_are_not_used() {
             writer.finish().unwrap().into_inner()
         };
         let (plain, grouped) = (write(&[]), write(&[vec!["a", "b"], vec!["c", "d"]]));
-        assert_eq!(grouped[8], 0);
+        assert!(open(&grouped).stripe_column_groups(0).is_empty());
         // Only the schema has the names of the groups.
         let body = |bytes: &[u8]| {
             let (header, body, _) = open(bytes).region_sizes();
@@ -407,20 +407,18 @@ fn slices_keep_groups() {
     columns.push(row_numbers());
     let bytes = write(&columns, &[vec!["utf8", "i8", "sometimes"]], 1000);
     let by_name: HashMap<_, _> = columns.iter().map(|(n, _, c)| (*n, c)).collect();
-    for (names, flags, group) in [
+    for (names, group) in [
         (
             vec!["sometimes", "alone", "utf8"],
-            2,
             vec!["utf8", "sometimes"],
         ),
-        (vec!["i8"], 2, vec!["i8"]),
-        (vec!["alone", "f64"], 0, vec![]),
+        (vec!["i8"], vec!["i8"]),
+        (vec!["alone", "f64"], vec![]),
     ] {
         let slice = open(&bytes)
             .project_to(&names, Cursor::new(Vec::new()), &CoderRegistry::default())
             .unwrap()
             .into_inner();
-        assert_eq!(slice[8], flags);
         let mut reader = open(&slice);
         let groups = reader.stripe_column_groups(1);
         assert_eq!(groups.first().map_or(vec![], |g| g.0.clone()), group);
@@ -444,7 +442,6 @@ fn groups_work_with_a_catalog() {
         writer.write_column(name, column.clone()).unwrap();
     }
     let bytes = writer.finish().unwrap().into_inner();
-    assert_eq!(bytes[8], 3);
     let resolve = |_: &blake3::Hash| Ok(schema.clone());
     let mut reader =
         ProtiumReader::new_with_resolver(Cursor::new(&bytes), &registry, resolve).unwrap();
@@ -618,4 +615,21 @@ fn groups_are_reused_with_the_schema() {
         open(&read("c.protium")).schema().column_groups,
         [["cell", "constant"]]
     );
+}
+
+/// `Vec` cannot seek, like a pipe or a socket.
+#[test]
+fn a_file_is_written_from_start_to_end() {
+    let columns = all_types();
+    let names: Vec<&str> = columns.iter().map(|c| c.0).collect();
+    let schema = schema(&columns, std::slice::from_ref(&names));
+    let registry = CoderRegistry::default();
+    let mut writer = ProtiumWriter::new(Vec::new(), schema, &registry).unwrap();
+    for (name, _, column) in &columns {
+        writer.write_column(name, column.clone()).unwrap();
+    }
+    let bytes = writer.finish().unwrap();
+    assert!(bytes == write(&columns, std::slice::from_ref(&names), ROWS));
+    let slice = open(&bytes).project_to(&names[1..], Vec::new(), &registry);
+    assert_eq!(open(&slice.unwrap()).row_count(), ROWS as u64);
 }

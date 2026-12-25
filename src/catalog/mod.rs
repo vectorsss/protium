@@ -195,7 +195,7 @@ impl Catalog {
     /// let hash = catalog.add_schema(&schema)?;
     /// ProtiumWriter::with_catalog_ref(file, schema, hash, registry)
     /// ```
-    pub fn open_writer<W: std::io::Write + std::io::Seek>(
+    pub fn open_writer<W: std::io::Write>(
         &self,
         file: W,
         schema: Schema,

@@ -34,10 +34,9 @@ impl StoredLeaves {
 
     /// Write the leaves of a column that the file does not have yet. Returns where all of
     /// them are.
-    pub(super) fn write<W: Write + Seek>(
+    pub(super) fn write<W: Write>(
         &mut self,
-        dst: &mut W,
-        body_start: u64,
+        dst: &mut Body<W>,
         leaves: &[EncodedLeaf],
     ) -> Result<Vec<Arc<LeafParts>>> {
         let mut seen = HashSet::new();
@@ -49,28 +48,17 @@ impl StoredLeaves {
             .map(|leaf| (leaf, LeafParts::default()))
             .collect();
 
-        let mut offset = dst.stream_position()? - body_start;
-        let mut write = |bytes: &[u8]| -> Result<LeafLocation> {
-            let location = LeafLocation {
-                offset,
-                length: bytes.len() as u64,
-                crc32c: crc32c::crc32c(bytes),
-            };
-            dst.write_all(bytes)?;
-            offset += location.length;
-            Ok(location)
-        };
         for (leaf, parts) in &mut new {
-            parts.shared = write(&leaf.shared)?;
+            parts.shared = dst.add(&leaf.shared)?;
             if let [page] = &leaf.pages[..] {
-                parts.pages.push(write(page)?);
+                parts.pages.push(dst.add(page)?);
             }
         }
         let pages = leaves.iter().map(|leaf| leaf.pages.len()).max();
         for page in 0..pages.unwrap_or(0) {
             for (leaf, parts) in &mut new {
                 if leaf.pages.len() > 1 {
-                    parts.pages.push(write(&leaf.pages[page])?);
+                    parts.pages.push(dst.add(&leaf.pages[page])?);
                 }
             }
         }
@@ -80,6 +68,37 @@ impl StoredLeaves {
         }
         let place = |leaf: &EncodedLeaf| self.0.get(&leaf.hash).cloned();
         Ok(leaves.iter().filter_map(place).collect())
+    }
+}
+
+/// The rest of a file after its schema. It only grows, and knows how long it is.
+#[derive(Debug)]
+pub(super) struct Body<W> {
+    dst: W,
+    length: u64,
+}
+
+impl<W: Write> Body<W> {
+    /// `dst` has everything that comes before the body.
+    pub(super) fn new(dst: W) -> Self {
+        Self { dst, length: 0 }
+    }
+
+    /// Write bytes, and return where they are.
+    pub(super) fn add(&mut self, bytes: &[u8]) -> Result<LeafLocation> {
+        self.dst.write_all(bytes)?;
+        let location = LeafLocation {
+            offset: self.length,
+            length: bytes.len() as u64,
+            crc32c: crc32c::crc32c(bytes),
+        };
+        self.length += location.length;
+        Ok(location)
+    }
+
+    /// The file, for what comes after the body.
+    pub(super) fn end(self) -> W {
+        self.dst
     }
 }
 
