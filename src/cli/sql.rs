@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::error::DataFusionError;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use protium::sql::ProtiumTableProvider;
 
@@ -97,7 +99,11 @@ pub fn run(query: &str, files: &[String]) -> anyhow::Result<()> {
     let batches = runtime
         .block_on(async {
             let df = ctx.sql(query).await?;
-            df.collect().await
+            let schema = Arc::new(df.schema().as_arrow().clone());
+            let mut batches = df.collect().await?;
+            // Shows the columns, also of a result without rows.
+            batches.push(RecordBatch::new_empty(schema));
+            Ok::<_, DataFusionError>(batches)
         })
         .context("executing SQL query")?;
 

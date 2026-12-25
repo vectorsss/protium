@@ -388,3 +388,18 @@ fn sql_smoke_hits_1() {
         t0.elapsed().as_secs_f64()
     );
 }
+
+#[test]
+fn sql_shows_the_columns_of_empty_results() {
+    let tmp = write_id_file(10);
+    let dir = TempDir::new().unwrap();
+    let protium = copy_to_named(&tmp, &dir, "nums.protium");
+    for condition in ["id > 100", "id % 20 = 15"] {
+        let query = format!("SELECT id AS number FROM nums WHERE {condition}");
+        protium_cmd()
+            .args(["sql", &query, protium.to_str().unwrap()])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("| number |"));
+    }
+}
