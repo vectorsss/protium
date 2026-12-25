@@ -19,6 +19,7 @@ pyprotium built from python/, and the protium CLI.
 import glob
 import multiprocessing
 import os
+import statistics
 import sys
 import tempfile
 
@@ -191,7 +192,8 @@ def compare(names, root):
                  "lz4: Parquet", "Protium", "smaller by",
                  "zstd-3, encodings chosen by size: Parquet", "Protium", "smaller by"], rows)
     for pair, percent in gains.items():
-        print(f"{pair[0]}: Protium is {min(percent):.0f} to {max(percent):.0f} % smaller")
+        print(f"{pair[0]}: Protium is smaller by {statistics.median(percent):.0f} % (median), "
+              f"{min(percent):.0f} to {max(percent):.0f} %")
 
     print("\n### Protium and Vortex, sizes in MB\n")
     labels = ["vortex compact", "protium zstd", "protium chosen"]
