@@ -1,9 +1,12 @@
 name: CI
 
+# Not for changes of documents alone: nothing here reads them.
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
 
 env:
