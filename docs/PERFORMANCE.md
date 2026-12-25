@@ -353,16 +353,27 @@ into Arrow with one thread:
 - **Reading** takes Protium 0.6 to 1.2 times as long as Parquet with zstd, and 0.8 to 1.6
   times with lz4. Optimized files take 0.8 to 1.5 times as long as Vortex `compact`.
 - **These times are from the Apple M1 Max.** The next table is from a Linux server with an
-  AMD EPYC 7642. The C library of Linux returns large buffers to the system, so every read of
-  a large table gets new memory, which takes 30 to 40 % of the CPU time. Vortex has the same
-  cost, while pyarrow keeps its memory. The last column is without this cost, see
-  [`BENCHMARKS.md`](BENCHMARKS.md) §10.
+  AMD EPYC 7642. There, the system needs a good part of the time to clear new memory. pyarrow
+  keeps its memory for the next read. Protium gives it back, but asks for pages of 2 MB, which
+  take less time. Vortex gets pages of 4 KB again for every read. In the last column, the C
+  library keeps the memory, which helps Vortex most, see [`BENCHMARKS.md`](BENCHMARKS.md) §10.
 
   | reading on the server, times as long, median and range | for every x86-64 CPU | with AVX2 | with AVX2, memory kept |
   |---|---:|---:|---:|
-  | Protium against Parquet, zstd-3 | 1.5 (0.8 to 2.3) | 1.3 (0.6 to 2.0) | 0.9 (0.6 to 1.1) |
-  | Protium against Parquet, lz4 | 2.1 (0.9 to 3.1) | 1.7 (0.8 to 2.7) | 1.2 (0.8 to 1.4) |
-  | Protium optimized against Vortex `compact` | 1.1 (0.9 to 1.5) | 1.0 (0.8 to 1.3) | 0.9 (0.7 to 1.4) |
+  | Protium against Parquet, zstd-3 | 1.2 (0.8 to 1.6) | 1.0 (0.7 to 1.4) | 1.0 (0.7 to 1.3) |
+  | Protium against Parquet, lz4 | 1.6 (0.9 to 2.1) | 1.3 (0.8 to 1.7) | 1.3 (0.8 to 1.7) |
+  | Protium optimized against Vortex `compact` | 1.0 (0.7 to 1.4) | 0.8 (0.6 to 1.2) | 1.2 (1.0 to 1.5) |
+
+  These are the fastest of several reads in a process. Many programs read a table only once.
+  The next table is about the first read, with one thread: the CPU time in milliseconds, and by
+  how many MiB the process grows, while it has the table and after it has dropped it.
+
+  | first read on the server, with AVX2, zstd-3 | table, MiB | Parquet: ms | MiB with the table | MiB after it | Protium: ms | MiB with the table | MiB after it |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | Vienna, phone, 4G | 90 | 80 | 160 | 175 | 63 | 90 | 8 |
+  | Vienna, scanner, 5G | 216 | 134 | 328 | 379 | 130 | 216 | 11 |
+  | UCC, simulated 4G | 29 | 14 | 38 | 50 | 22 | 29 | 5 |
+  | DTU 4G | 5 | 7 | 8 | 22 | 4 | 5 | 5 |
 
   Wheels of the Python package contain both libraries and choose by the CPU. For other builds,
   see [the README](../README.md#faster-builds-for-x86-64).
