@@ -170,38 +170,79 @@ pub(super) fn compress_pages<T: Number>(
     Ok((shared, out))
 }
 
+/// Decompresses the pages of [`compress_pages`], one after the other.
+pub(super) struct PageReader<'a, T: Number> {
+    coder: &'a str,
+    chunks: Vec<ChunkDecompressor<T>>,
+}
+
+impl<'a, T: Number> PageReader<'a, T> {
+    pub(super) fn new(coder: &'a str, mut shared: &[u8]) -> Result<Self> {
+        let damaged = |e: PcoError| corrupted(coder, e);
+        let (file, _) = FileDecompressor::new(&FORMAT[..]).map_err(damaged)?;
+        let mut chunks = Vec::new();
+        while !shared.is_empty() {
+            let (chunk, rest) = file.chunk_decompressor(shared).map_err(damaged)?;
+            chunks.push(chunk);
+            shared = rest;
+        }
+        Ok(Self { coder, chunks })
+    }
+
+    /// Append the values of a page to `out`.
+    pub(super) fn read(&mut self, mut src: &[u8], out: &mut Vec<T>) -> Result<()> {
+        while !src.is_empty() {
+            let (number, count) = self.start_of_part(&mut src);
+            let chunk = number
+                .and_then(|number| self.chunks.get_mut(usize::try_from(number).ok()?))
+                .ok_or_else(|| corrupted(self.coder, "a page of an unknown chunk"))?;
+            read_page(self.coder, chunk, count, &mut src, out)?;
+        }
+        Ok(())
+    }
+
+    /// The number of a chunk, and how many of its values follow.
+    fn start_of_part(&self, src: &mut &[u8]) -> (Option<u64>, u64) {
+        let number = match self.chunks.len() {
+            0 | 1 => Some(0),
+            _ => read_varint(src),
+        };
+        (number, read_varint(src).map_or(0, |n| n.saturating_add(1)))
+    }
+}
+
 /// The inverse of [`compress_pages`], for some of the pages.
 pub(super) fn decompress_pages<T: Number>(
     coder: &str,
-    mut shared: &[u8],
+    shared: &[u8],
     pages: &[&[u8]],
 ) -> Result<Vec<Vec<T>>> {
-    let damaged = |e: PcoError| corrupted(coder, e);
-    let (file, _) = FileDecompressor::new(&FORMAT[..]).map_err(damaged)?;
-    let mut chunks = Vec::new();
-    while !shared.is_empty() {
-        let (chunk, rest) = file.chunk_decompressor(shared).map_err(damaged)?;
-        chunks.push(chunk);
-        shared = rest;
-    }
-    let several = chunks.len() > 1;
-    let decompress = |mut src: &[u8]| {
+    let mut reader = PageReader::new(coder, shared)?;
+    let pages = pages.iter().map(|page| {
         let mut out = Vec::new();
-        while !src.is_empty() {
-            let number = if several {
-                read_varint(&mut src)
-            } else {
-                Some(0)
-            };
-            let chunk = number
-                .and_then(|number| chunks.get_mut(usize::try_from(number).ok()?))
-                .ok_or_else(|| corrupted(coder, "a page of an unknown chunk"))?;
-            let count = read_varint(&mut src).map_or(0, |n| n.saturating_add(1));
-            read_page(coder, chunk, count, &mut src, &mut out)?;
-        }
+        reader.read(page, &mut out)?;
         Ok(out)
-    };
-    pages.iter().copied().map(decompress).collect()
+    });
+    pages.collect()
+}
+
+/// Like [`decompress_pages`], but joins the values of the pages.
+pub(super) fn decompress_joined<T: Number>(
+    coder: &str,
+    shared: &[u8],
+    pages: &[&[u8]],
+) -> Result<Vec<T>> {
+    let mut reader = PageReader::new(coder, shared)?;
+    let mut out = Vec::new();
+    if let Some(mut first) = pages.first().copied() {
+        // The other pages have as many values, or fewer. The number may be damaged.
+        let count = reader.start_of_part(&mut first).1.min(CHUNK as u64) as usize;
+        out.reserve_exact(count * pages.len());
+    }
+    for page in pages {
+        reader.read(page, &mut out)?;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -271,6 +312,8 @@ mod tests {
             let bytes: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
             let back = decompress_pages::<i64>("test", &shared, &bytes).unwrap();
             assert_eq!(back, pages);
+            let joined = decompress_joined::<i64>("test", &shared, &bytes).unwrap();
+            assert_eq!(joined, pages.concat());
             for (page, values) in bytes.iter().zip(&pages) {
                 let back = decompress_pages::<i64>("test", &shared, &[page]).unwrap();
                 assert_eq!(&back[0], values);

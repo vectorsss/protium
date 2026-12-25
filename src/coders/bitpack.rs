@@ -126,8 +126,12 @@ impl NonBlockCoder for BitpackFixed {
             });
         };
         let mut bytes = &bytes[..];
-        let count = take_count(self.id(), &mut bytes)?;
-        unpack_as(self.data_type, bytes, count, self.width, self.id())
+        let block = Block {
+            count: take_count(self.id(), &mut bytes)?,
+            width: self.width,
+            bytes,
+        };
+        unpack_as(self.data_type, &[block], self.id())
     }
 }
 
@@ -148,6 +152,31 @@ impl BitpackAuto {
             });
         }
         Ok(Self { data_type })
+    }
+}
+
+impl BitpackAuto {
+    fn block<'a>(&self, input: &'a ColumnData) -> Result<Block<'a>> {
+        let mut bytes = input.as_bytes(self.id())?;
+        let count = take_count(self.id(), &mut bytes)?;
+        let Some((&width, packed)) = bytes.split_first() else {
+            return Err(ProtiumError::Corrupted {
+                coder: self.id().into(),
+                reason: "missing width byte".into(),
+            });
+        };
+        let width = u32::from(width);
+        if width > MAX_WIDTH {
+            return Err(ProtiumError::Corrupted {
+                coder: self.id().into(),
+                reason: format!("width {width} exceeds max {MAX_WIDTH}"),
+            });
+        }
+        Ok(Block {
+            count,
+            width,
+            bytes: packed,
+        })
     }
 }
 
@@ -187,28 +216,20 @@ impl BlockCoder for BitpackAuto {
     }
 
     fn decode_block(&self, input: &ColumnData) -> Result<ColumnData> {
-        let ColumnData::Bytes(bytes) = input else {
-            return Err(ProtiumError::RuntimeType {
-                coder: self.id().into(),
-                expected: DataType::Bytes,
-            });
-        };
-        let mut bytes = &bytes[..];
-        let count = take_count(self.id(), &mut bytes)?;
-        let Some((&width, packed)) = bytes.split_first() else {
-            return Err(ProtiumError::Corrupted {
-                coder: self.id().into(),
-                reason: "missing width byte".into(),
-            });
-        };
-        let width = u32::from(width);
-        if width > MAX_WIDTH {
-            return Err(ProtiumError::Corrupted {
-                coder: self.id().into(),
-                reason: format!("width {width} exceeds max {MAX_WIDTH}"),
-            });
+        unpack_as(self.data_type, &[self.block(input)?], self.id())
+    }
+
+    fn decode_joined(&self, shared: &[u8], pages: &[ColumnData]) -> Result<ColumnData> {
+        if !shared.is_empty() {
+            // This is an error.
+            return ColumnData::concat(self.decode_pages(shared, pages)?);
         }
-        unpack_as(self.data_type, packed, count, width, self.id())
+        let blocks = pages.iter().map(|page| self.block(page));
+        unpack_as(
+            self.data_type,
+            &blocks.collect::<Result<Vec<_>>>()?,
+            self.id(),
+        )
     }
 }
 
@@ -280,22 +301,35 @@ macro_rules! impl_packed {
 }
 impl_packed!(i8, i16, i32, i64, u8, u16, u32, u64);
 
-fn unpack_as(
-    data_type: DataType,
-    bytes: &[u8],
+/// Packed values.
+struct Block<'a> {
     count: usize,
     width: u32,
-    coder: &'static str,
-) -> Result<ColumnData> {
+    bytes: &'a [u8],
+}
+
+/// The values of all blocks, one after the other.
+fn unpack_as(data_type: DataType, blocks: &[Block], coder: &'static str) -> Result<ColumnData> {
+    fn all<T: Packed>(blocks: &[Block], coder: &'static str) -> Result<Vec<T>> {
+        let mut out = Vec::new();
+        for (i, block) in blocks.iter().enumerate() {
+            unpack(block, coder, &mut out)?;
+            if i == 0 && blocks.len() > 1 {
+                // The other blocks have as many values, or fewer.
+                out.reserve_exact(out.len() * (blocks.len() - 1) + 8);
+            }
+        }
+        Ok(out)
+    }
     Ok(match data_type {
-        DataType::I8 => ColumnData::I8(unpack(bytes, count, width, coder)?),
-        DataType::I16 => ColumnData::I16(unpack(bytes, count, width, coder)?),
-        DataType::I32 => ColumnData::I32(unpack(bytes, count, width, coder)?),
-        DataType::I64 => ColumnData::I64(unpack(bytes, count, width, coder)?),
-        DataType::U8 => ColumnData::U8(unpack(bytes, count, width, coder)?),
-        DataType::U16 => ColumnData::U16(unpack(bytes, count, width, coder)?),
-        DataType::U32 => ColumnData::U32(unpack(bytes, count, width, coder)?),
-        DataType::U64 => ColumnData::U64(unpack(bytes, count, width, coder)?),
+        DataType::I8 => ColumnData::I8(all(blocks, coder)?),
+        DataType::I16 => ColumnData::I16(all(blocks, coder)?),
+        DataType::I32 => ColumnData::I32(all(blocks, coder)?),
+        DataType::I64 => ColumnData::I64(all(blocks, coder)?),
+        DataType::U8 => ColumnData::U8(all(blocks, coder)?),
+        DataType::U16 => ColumnData::U16(all(blocks, coder)?),
+        DataType::U32 => ColumnData::U32(all(blocks, coder)?),
+        DataType::U64 => ColumnData::U64(all(blocks, coder)?),
         _ => {
             return Err(ProtiumError::RuntimeType {
                 coder: coder.into(),
@@ -325,14 +359,17 @@ fn pack_into(xs: &[u64], width: u32, out: &mut Vec<u8>) {
     out.extend_from_slice(&pending.to_le_bytes()[..bits.div_ceil(8) as usize]);
 }
 
-fn unpack<T: Packed>(
-    bytes: &[u8],
-    count: usize,
-    width: u32,
-    coder: &'static str,
-) -> Result<Vec<T>> {
+/// Append the values of a block to `out`.
+fn unpack<T: Packed>(block: &Block, coder: &'static str, out: &mut Vec<T>) -> Result<()> {
+    let &Block {
+        count,
+        width,
+        bytes,
+    } = block;
+    let start = out.len();
     if width == 0 && count <= MAX_RUN {
-        return Ok(vec![T::default(); count]);
+        out.resize(start + count, T::default());
+        return Ok(());
     }
     // In `u128`, because a damaged count can be anything.
     let needed = (count as u128 * u128::from(width)).div_ceil(8);
@@ -346,27 +383,27 @@ fn unpack<T: Packed>(
         });
     }
     let bytes = &bytes[..needed as usize];
-    let mut out = Vec::with_capacity(count.next_multiple_of(8));
+    out.reserve_exact(count.next_multiple_of(8));
     // With a constant width the compiler makes much faster code. These are the widths of
     // flags, lengths and row numbers in dictionaries.
     let all_bits = match width {
-        1 => unpack_flags(bytes, &mut out),
-        2 => unpack_eights(bytes, 2, &mut out),
-        3 => unpack_eights(bytes, 3, &mut out),
-        4 => unpack_eights(bytes, 4, &mut out),
-        5 => unpack_eights(bytes, 5, &mut out),
-        6 => unpack_eights(bytes, 6, &mut out),
-        7 => unpack_eights(bytes, 7, &mut out),
-        8 => unpack_eights(bytes, 8, &mut out),
-        9 => unpack_eights(bytes, 9, &mut out),
-        10 => unpack_eights(bytes, 10, &mut out),
-        11 => unpack_eights(bytes, 11, &mut out),
-        12 => unpack_eights(bytes, 12, &mut out),
-        13 => unpack_eights(bytes, 13, &mut out),
-        14 => unpack_eights(bytes, 14, &mut out),
-        15 => unpack_eights(bytes, 15, &mut out),
-        16 => unpack_eights(bytes, 16, &mut out),
-        width => unpack_eights(bytes, width as usize, &mut out),
+        1 => unpack_flags(bytes, out),
+        2 => unpack_eights(bytes, 2, out),
+        3 => unpack_eights(bytes, 3, out),
+        4 => unpack_eights(bytes, 4, out),
+        5 => unpack_eights(bytes, 5, out),
+        6 => unpack_eights(bytes, 6, out),
+        7 => unpack_eights(bytes, 7, out),
+        8 => unpack_eights(bytes, 8, out),
+        9 => unpack_eights(bytes, 9, out),
+        10 => unpack_eights(bytes, 10, out),
+        11 => unpack_eights(bytes, 11, out),
+        12 => unpack_eights(bytes, 12, out),
+        13 => unpack_eights(bytes, 13, out),
+        14 => unpack_eights(bytes, 14, out),
+        15 => unpack_eights(bytes, 15, out),
+        16 => unpack_eights(bytes, 16, out),
+        width => unpack_eights(bytes, width as usize, out),
     };
     // `MAX` has all the bits that a value can have.
     if all_bits > T::MAX {
@@ -375,8 +412,8 @@ fn unpack<T: Packed>(
             reason: format!("a value of {width} bits is above {}", T::MAX),
         });
     }
-    out.truncate(count);
-    Ok(out)
+    out.truncate(start + count);
+    Ok(())
 }
 
 /// Append the bits of `bytes` as values, the lowest one of every byte first. Returns all
@@ -432,6 +469,17 @@ fn unpack_eights<T: Packed>(bytes: &[u8], width: usize, out: &mut Vec<T>) -> u64
 mod tests {
     use super::*;
 
+    fn unpack<T: Packed>(bytes: &[u8], count: usize, width: u32) -> Result<Vec<T>> {
+        let mut out = vec![T::from_bits(7); 3];
+        let block = Block {
+            count,
+            width,
+            bytes,
+        };
+        super::unpack(&block, "test", &mut out)?;
+        Ok(out.split_off(3))
+    }
+
     #[test]
     fn every_width_comes_back() {
         for width in 1..=64 {
@@ -444,13 +492,13 @@ mod tests {
                 let mut packed = Vec::new();
                 pack_into(&values, width, &mut packed);
                 assert_eq!(packed.len(), packed_byte_len(values.len(), width));
-                let unpacked: Vec<u64> = unpack(&packed, values.len(), width, "test").unwrap();
+                let unpacked: Vec<u64> = unpack(&packed, values.len(), width).unwrap();
                 assert_eq!(unpacked, values, "{width} bits");
                 // Bytes behind the values do not matter.
                 packed.extend([0xff; 80]);
-                let unpacked: Vec<u64> = unpack(&packed, values.len(), width, "test").unwrap();
+                let unpacked: Vec<u64> = unpack(&packed, values.len(), width).unwrap();
                 assert_eq!(unpacked, values, "{width} bits");
-                let fits = unpack::<i16>(&packed, values.len(), width, "test").is_ok();
+                let fits = unpack::<i16>(&packed, values.len(), width).is_ok();
                 assert_eq!(fits, width <= 15);
             }
         }

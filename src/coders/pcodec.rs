@@ -1,6 +1,8 @@
 use pco::ChunkConfig;
 
-use super::pco_chunks::{self, compress, compress_pages, decompress, decompress_pages};
+use super::pco_chunks::{
+    self, compress, compress_pages, decompress, decompress_joined, decompress_pages,
+};
 use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType, EncodedPages};
 use crate::core::error::{ProtiumError, Result};
 
@@ -87,11 +89,8 @@ impl Pcodec {
     }
 }
 
-fn not_bytes() -> ProtiumError {
-    ProtiumError::RuntimeType {
-        coder: ID.into(),
-        expected: DataType::Bytes,
-    }
+fn all_bytes(pages: &[ColumnData]) -> Result<Vec<&[u8]>> {
+    pages.iter().map(|page| page.as_bytes(ID)).collect()
 }
 
 impl BlockCoder for Pcodec {
@@ -104,9 +103,7 @@ impl BlockCoder for Pcodec {
     }
 
     fn decode_block(&self, input: &ColumnData) -> Result<ColumnData> {
-        let ColumnData::Bytes(src) = input else {
-            return Err(not_bytes());
-        };
+        let src = input.as_bytes(ID)?;
         Ok(with_variant!(self.data_type, Numbers => Numbers(decompress(ID, src)?)))
     }
 
@@ -125,16 +122,20 @@ impl BlockCoder for Pcodec {
     }
 
     fn decode_pages(&self, shared: &[u8], pages: &[ColumnData]) -> Result<Vec<ColumnData>> {
-        let mut slices = Vec::with_capacity(pages.len());
-        for page in pages {
-            let ColumnData::Bytes(bytes) = page else {
-                return Err(not_bytes());
-            };
-            slices.push(&bytes[..]);
-        }
+        let pages = all_bytes(pages)?;
         Ok(with_variant!(self.data_type, Numbers => {
-            let pages = decompress_pages(ID, shared, &slices)?;
+            let pages = decompress_pages(ID, shared, &pages)?;
             pages.into_iter().map(Numbers).collect()
+        }))
+    }
+
+    fn decode_joined(&self, shared: &[u8], pages: &[ColumnData]) -> Result<ColumnData> {
+        if let ([page], []) = (pages, shared) {
+            return self.decode_block(page);
+        }
+        let pages = all_bytes(pages)?;
+        Ok(with_variant!(self.data_type, Numbers => {
+            Numbers(decompress_joined(ID, shared, &pages)?)
         }))
     }
 }
