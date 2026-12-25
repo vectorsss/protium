@@ -6,7 +6,10 @@ mod random;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use protium::{CoderRegistry, CoderSpec, ColumnData, DataType, EncodedPages, StageCoder, f16};
+use protium::{
+    BlockCoder, CoderRegistry, CoderSpec, ColumnData, DataType, EncodedPages, NumbersMut,
+    StageCoder, f16,
+};
 use random::Random;
 
 /// Values that suit at least some of the coders, of type `t`.
@@ -160,6 +163,42 @@ fn damaged_blocks() {
     }
 }
 
+/// Joining the pages and filling memory with them must give the same values, or both fail.
+fn join_and_fill(coder: &dyn BlockCoder, shared: &[u8], pages: &[ColumnData], count: usize) {
+    let joined = coder.decode_joined(shared, pages);
+    macro_rules! fill {
+        ($($name:ident($ty:ty)),*) => {
+            match coder.accepted_input_type() {
+                $(DataType::$name => {
+                    let mut out = vec![<$ty>::default(); count];
+                    let filled = coder.decode_into(shared, pages, NumbersMut::$name(&mut out));
+                    filled.map(|()| ColumnData::$name(out))
+                })*
+                DataType::Bytes => return,
+            }
+        };
+    }
+    let filled = fill!(
+        I8(i8),
+        I16(i16),
+        I32(i32),
+        I64(i64),
+        U8(u8),
+        U16(u16),
+        U32(u32),
+        U64(u64),
+        F16(f16),
+        F32(f32),
+        F64(f64)
+    );
+    // Debug output treats all NaN as equal.
+    match (joined, filled) {
+        (Ok(joined), Ok(filled)) => assert_eq!(format!("{joined:?}"), format!("{filled:?}")),
+        (Ok(joined), Err(_)) => assert_ne!(joined.len(), count, "{}", coder.id()),
+        (Err(_), filled) => assert!(filled.is_err(), "{}", coder.id()),
+    }
+}
+
 #[test]
 fn damaged_pages() {
     let registry = CoderRegistry::default();
@@ -179,6 +218,7 @@ fn damaged_pages() {
                     continue;
                 }
                 with_shared_parts.push(id);
+                join_and_fill(&*coder, &shared, &pages, 3 * sample.len());
                 for _ in 0..150 {
                     let mut shared = shared.clone();
                     let mut pages = pages.clone();
@@ -193,6 +233,7 @@ fn damaged_pages() {
                         continue;
                     }
                     let _ = coder.decode_pages(&shared, &pages);
+                    join_and_fill(&*coder, &shared, &pages, 3 * sample.len());
                     check_memory(id);
                 }
             }

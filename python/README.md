@@ -155,6 +155,11 @@ rows = pyprotium.read_table("big.protium", row_range=(1_000_000, 1_000_100))
 `read_table` returns a Table with one chunk per stripe. It uses one thread; pass `threads=8`
 to use up to eight.
 
+On Linux, the columns of numbers of a large table share blocks of memory. A block is in use as
+long as one of its columns is, so a single column that you keep can hold up to 32 MiB of others.
+Copy it to keep only the column, for example with `pyarrow.compute.take`, or read only the
+columns that you need.
+
 ## Scope & limitations
 
 - **Dictionary** columns are written/read through their decoded form; the

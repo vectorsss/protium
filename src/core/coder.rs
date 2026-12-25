@@ -227,6 +227,130 @@ impl ColumnData {
     }
 }
 
+/// Room for the numbers of a column, for example in a larger array. The counterpart of
+/// [`ColumnData`] for a caller that has the memory already.
+#[derive(Debug)]
+pub enum NumbersMut<'a> {
+    /// Room for `i8` values.
+    I8(&'a mut [i8]),
+    /// Room for `i16` values.
+    I16(&'a mut [i16]),
+    /// Room for `i32` values.
+    I32(&'a mut [i32]),
+    /// Room for `i64` values.
+    I64(&'a mut [i64]),
+    /// Room for `u8` values.
+    U8(&'a mut [u8]),
+    /// Room for `u16` values.
+    U16(&'a mut [u16]),
+    /// Room for `u32` values.
+    U32(&'a mut [u32]),
+    /// Room for `u64` values.
+    U64(&'a mut [u64]),
+    /// Room for `f16` values.
+    F16(&'a mut [half::f16]),
+    /// Room for `f32` values.
+    F32(&'a mut [f32]),
+    /// Room for `f64` values.
+    F64(&'a mut [f64]),
+}
+
+/// Evaluates `$body` with `$values` as the numbers in a [`NumbersMut`], whatever their type.
+macro_rules! for_numbers {
+    ($numbers:expr, $values:ident => $body:expr) => {
+        for_numbers!($numbers, $values => $body,
+            [I8, I16, I32, I64, U8, U16, U32, U64, F16, F32, F64])
+    };
+    ($numbers:expr, $values:ident => $body:expr, [$($name:ident),*]) => {
+        match $numbers {
+            $($crate::core::coder::NumbersMut::$name($values) => $body,)*
+        }
+    };
+}
+pub(crate) use for_numbers;
+
+#[cfg(feature = "arrow")]
+impl<'a> NumbersMut<'a> {
+    /// `bytes` as numbers of the machine. `None` for the type `Bytes`, and if the address or
+    /// the length of `bytes` does not fit.
+    pub(crate) fn from_bytes(data_type: DataType, bytes: &'a mut [u8]) -> Option<Self> {
+        use zerocopy::FromBytes;
+        Some(match data_type {
+            DataType::I8 => Self::I8(<[i8]>::mut_from_bytes(bytes).ok()?),
+            DataType::I16 => Self::I16(<[i16]>::mut_from_bytes(bytes).ok()?),
+            DataType::I32 => Self::I32(<[i32]>::mut_from_bytes(bytes).ok()?),
+            DataType::I64 => Self::I64(<[i64]>::mut_from_bytes(bytes).ok()?),
+            DataType::U8 => Self::U8(bytes),
+            DataType::U16 => Self::U16(<[u16]>::mut_from_bytes(bytes).ok()?),
+            DataType::U32 => Self::U32(<[u32]>::mut_from_bytes(bytes).ok()?),
+            DataType::U64 => Self::U64(<[u64]>::mut_from_bytes(bytes).ok()?),
+            DataType::F16 => Self::F16(<[half::f16]>::mut_from_bytes(bytes).ok()?),
+            DataType::F32 => Self::F32(<[f32]>::mut_from_bytes(bytes).ok()?),
+            DataType::F64 => Self::F64(<[f64]>::mut_from_bytes(bytes).ok()?),
+            DataType::Bytes => return None,
+        })
+    }
+}
+
+impl NumbersMut<'_> {
+    /// The type of the numbers.
+    pub fn data_type(&self) -> DataType {
+        match self {
+            Self::I8(_) => DataType::I8,
+            Self::I16(_) => DataType::I16,
+            Self::I32(_) => DataType::I32,
+            Self::I64(_) => DataType::I64,
+            Self::U8(_) => DataType::U8,
+            Self::U16(_) => DataType::U16,
+            Self::U32(_) => DataType::U32,
+            Self::U64(_) => DataType::U64,
+            Self::F16(_) => DataType::F16,
+            Self::F32(_) => DataType::F32,
+            Self::F64(_) => DataType::F64,
+        }
+    }
+
+    /// For how many numbers there is room.
+    pub fn len(&self) -> usize {
+        for_numbers!(self, values => values.len())
+    }
+
+    /// Whether there is no room at all.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Copy `values`, which must have the same type and fill the room.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the type or the number of values differs.
+    pub fn copy_from(self, values: &ColumnData) -> Result<()> {
+        let (wanted, room) = (self.data_type(), self.len());
+        match (self, values) {
+            (Self::I8(out), ColumnData::I8(v)) if out.len() == v.len() => out.copy_from_slice(v),
+            (Self::I16(out), ColumnData::I16(v)) if out.len() == v.len() => out.copy_from_slice(v),
+            (Self::I32(out), ColumnData::I32(v)) if out.len() == v.len() => out.copy_from_slice(v),
+            (Self::I64(out), ColumnData::I64(v)) if out.len() == v.len() => out.copy_from_slice(v),
+            (Self::U8(out), ColumnData::U8(v)) if out.len() == v.len() => out.copy_from_slice(v),
+            (Self::U16(out), ColumnData::U16(v)) if out.len() == v.len() => out.copy_from_slice(v),
+            (Self::U32(out), ColumnData::U32(v)) if out.len() == v.len() => out.copy_from_slice(v),
+            (Self::U64(out), ColumnData::U64(v)) if out.len() == v.len() => out.copy_from_slice(v),
+            (Self::F16(out), ColumnData::F16(v)) if out.len() == v.len() => out.copy_from_slice(v),
+            (Self::F32(out), ColumnData::F32(v)) if out.len() == v.len() => out.copy_from_slice(v),
+            (Self::F64(out), ColumnData::F64(v)) if out.len() == v.len() => out.copy_from_slice(v),
+            _ => {
+                return Err(ProtiumError::Format(format!(
+                    "{} values of type {:?} for {room} places of type {wanted:?}",
+                    values.len(),
+                    values.data_type()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Core coder trait — identity and type signature.
 ///
 /// All coders implement this trait.  The sub-traits [`NonBlockCoder`] and
@@ -317,6 +441,14 @@ pub trait BlockCoder: Coder {
         } else {
             self.decode_pages(shared, pages)?
         })
+    }
+
+    /// Like [`decode_joined`](BlockCoder::decode_joined), but writes the values to `out`. It is
+    /// an error if they do not fill it, or if there are more.
+    ///
+    /// The default copies them. A coder for numbers can write them there right away.
+    fn decode_into(&self, shared: &[u8], pages: &[ColumnData], out: NumbersMut<'_>) -> Result<()> {
+        out.copy_from(&self.decode_joined(shared, pages)?)
     }
 }
 

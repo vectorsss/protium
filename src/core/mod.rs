@@ -35,7 +35,7 @@ pub(crate) mod varint;
 pub use canonicalize::{canonicalize_json, schema_hash};
 pub use coder::{
     AccessPattern, BlockCoder, Coder, CoderKind, ColumnData, DataType, EncodedPages, NonBlockCoder,
-    StageCoder,
+    NumbersMut, StageCoder,
 };
 pub use error::{ProtiumError, Result};
 pub use file::{
