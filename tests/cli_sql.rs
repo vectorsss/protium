@@ -358,19 +358,12 @@ fn sql_nullable_column() {
 
 #[test]
 fn sql_smoke_hits_1() {
-    // Look for hits_1.protium relative to the manifest directory or current dir.
-    let candidates = [
-        PathBuf::from("hits_1.protium"),
-        PathBuf::from("../hits_1.protium"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hits_1.protium"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hits_1.protium"),
-    ];
-
-    let protium_path = candidates.iter().find(|p| p.exists());
-    let Some(protium_path) = protium_path else {
+    // scripts/fetch-fixtures.sh puts it there.
+    let protium_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hits_1.protium");
+    if !protium_path.exists() {
         eprintln!("sql_smoke_hits_1: hits_1.protium not found — skipping");
         return;
-    };
+    }
 
     use std::time::Instant;
     let t0 = Instant::now();

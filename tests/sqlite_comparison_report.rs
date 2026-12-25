@@ -848,11 +848,7 @@ fn sqlite_comparison_report() {
         "# With real ClickBench data (10 k rows from Parquet):"
     )
     .unwrap();
-    writeln!(
-        &mut report,
-        "PROTIUM_PARQUET_PATH=../parquets/hits_1.parquet \\"
-    )
-    .unwrap();
+    writeln!(&mut report, "PROTIUM_PARQUET_PATH=hits_1.parquet \\").unwrap();
     writeln!(
         &mut report,
         "  cargo test --test sqlite_comparison_report --release --all-features -- --nocapture"

@@ -448,9 +448,10 @@ fn stats_with_catalog() {
 
 #[test]
 fn stats_nonexistent_file() {
+    let dir = tempfile::tempdir().unwrap();
     protium_cmd()
         .arg("stats")
-        .arg("/tmp/protium_stats_does_not_exist_abc123.protium")
+        .arg(dir.path().join("missing.protium"))
         .assert()
         .failure()
         .stderr(predicate::str::contains("error"));
