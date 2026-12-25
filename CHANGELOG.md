@@ -35,7 +35,9 @@ This will be 0.1.0, the first release.
 - Checksums over the schema, the footer and every page.
 - Files say which version wrote them.
 - Files are written from start to end, so they can go into a pipe or an upload.
-- A description of every byte in `docs/FORMAT.md`.
+- A description of every byte in `docs/FORMAT.md`, and of how later versions may add to it.
+- Files of later versions can be read as far as this one understands them: a column with an
+  unknown type or coder does not hide the others.
 - Reading and copying single columns without touching the others, and reading any range of
   rows without decoding whole stripes.
 

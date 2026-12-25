@@ -1020,6 +1020,7 @@ fn avro_values_to_logical_column(
     use apache_avro::types::Value as AV;
 
     match lt {
+        LogicalType::Unknown { reason } => Err(ProtiumError::Format(reason.clone())),
         // ----------------------------------------------------------------
         // Primitive
         // ----------------------------------------------------------------
@@ -1727,6 +1728,10 @@ fn protium_schema_to_avsc_json(schema: &Schema) -> Result<String> {
 
 fn protium_lt_to_avro_json(lt: &LogicalType, context: &str) -> Result<serde_json::Value> {
     match lt {
+        LogicalType::Unknown { reason } => Err(ProtiumError::Schema {
+            column: context.into(),
+            reason: reason.clone(),
+        }),
         LogicalType::Primitive { data_type } => Ok(serde_json::Value::String(
             protium_dt_to_avro_type_name(*data_type).to_string(),
         )),

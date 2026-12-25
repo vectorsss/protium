@@ -633,6 +633,7 @@ impl<'a> LeafSelection<'a> {
 /// `None` for types whose min/max cannot be used for pruning.
 fn value_leaf(lt: &LogicalType) -> Option<usize> {
     match lt {
+        LogicalType::Unknown { .. } => None,
         LogicalType::Primitive { .. }
         | LogicalType::Bool
         | LogicalType::Date { .. }

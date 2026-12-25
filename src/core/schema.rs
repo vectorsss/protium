@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use std::hash::Hash;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::coder::{ColumnData, DataType};
 use super::error::{ProtiumError, Result};
@@ -369,6 +370,15 @@ pub enum LogicalType {
     ///
     /// Physical leaf: `[uuid: Bytes]`, 16 bytes per row in the order of the text form.
     Uuid,
+
+    /// A type that this version does not know, or a column that is described in another way
+    /// than it knows: the file is from a later version. Such a column cannot be read, but
+    /// the others can. Only a whole column has this type, and it is never written.
+    #[serde(skip)]
+    Unknown {
+        /// What this version does not understand.
+        reason: String,
+    },
 }
 
 /// One physical (leaf) column produced by decomposing a logical type.
@@ -546,6 +556,7 @@ impl LogicalType {
                 });
                 result
             }
+            Self::Unknown { .. } => Vec::new(),
         }
     }
 
@@ -840,12 +851,15 @@ impl ColumnSpec {
 
     fn validate(&self) -> Result<()> {
         if self.name.is_empty() {
-            return Err(ProtiumError::Schema {
-                column: String::new(),
-                reason: "empty column name".into(),
-            });
+            return Err(empty_name());
         }
         match &self.logical_type {
+            LogicalType::Unknown { reason } => {
+                return Err(ProtiumError::Schema {
+                    column: self.name.clone(),
+                    reason: reason.clone(),
+                });
+            }
             LogicalType::Struct { .. } => {
                 if !self.encodings.is_empty() {
                     return Err(ProtiumError::Schema {
@@ -880,6 +894,13 @@ impl ColumnSpec {
             }
         }
         Ok(())
+    }
+}
+
+fn empty_name() -> ProtiumError {
+    ProtiumError::Schema {
+        column: String::new(),
+        reason: "empty column name".into(),
     }
 }
 
@@ -1125,11 +1146,63 @@ impl Schema {
         Ok(schema)
     }
 
+    /// Read the schema of a file. Columns that this version does not understand, because a
+    /// later one wrote them, get the type [`LogicalType::Unknown`] instead of an error, so
+    /// that the others can be read.
+    pub(crate) fn from_file(json: &[u8]) -> Result<Self> {
+        let error = match Self::from_json(json) {
+            Ok(schema) => return Ok(schema),
+            Err(error) => error,
+        };
+        let mut rest: Value = serde_json::from_slice(json)?;
+        let columns = rest.get_mut("columns").and_then(Value::as_array_mut);
+        let Some(columns) = columns.map(std::mem::take) else {
+            return Err(error);
+        };
+        let mut unknown = false;
+        let mut read = |column: Value| {
+            let name = column.get("name").and_then(Value::as_str);
+            let name = name.unwrap_or_default().to_owned();
+            let spec = serde_json::from_value::<ColumnSpec>(column).map_err(|e| e.to_string());
+            let valid = spec.and_then(|spec| match spec.validate() {
+                Ok(()) => Ok(spec),
+                Err(ProtiumError::Schema { reason, .. }) => Err(reason),
+                Err(e) => Err(e.to_string()),
+            });
+            valid.unwrap_or_else(|reason| {
+                unknown = true;
+                ColumnSpec {
+                    name,
+                    logical_type: LogicalType::Unknown { reason },
+                    encodings: Vec::new(),
+                }
+            })
+        };
+        let columns: Vec<_> = columns.into_iter().map(&mut read).collect();
+        let mut schema: Schema = serde_json::from_value(rest)?;
+        schema.columns = columns;
+        // What is wrong is not a column.
+        if !unknown || schema.version != CURRENT_SCHEMA_VERSION {
+            return Err(error);
+        }
+        schema.validate_names()?;
+        Ok(schema)
+    }
+
     /// Validate all column specs and check for duplicate column names.
     pub fn validate(&self) -> Result<()> {
-        let mut seen = HashSet::new();
         for col in &self.columns {
             col.validate()?;
+        }
+        self.validate_names()
+    }
+
+    fn validate_names(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        for col in &self.columns {
+            if col.name.is_empty() {
+                return Err(empty_name());
+            }
             if !seen.insert(col.name.as_str()) {
                 return Err(ProtiumError::Schema {
                     column: col.name.clone(),
@@ -1206,7 +1279,11 @@ impl Schema {
     }
 }
 
-fn build_physical_pipelines(spec: &ColumnSpec, registry: &CoderRegistry) -> Result<Vec<Pipeline>> {
+/// Build the physical [`Pipeline`]s for a column.
+pub(super) fn build_physical_pipelines(
+    spec: &ColumnSpec,
+    registry: &CoderRegistry,
+) -> Result<Vec<Pipeline>> {
     build_pipelines_for_type(&spec.logical_type, &spec.encodings, &spec.name, registry)
 }
 
@@ -1217,6 +1294,10 @@ fn build_pipelines_for_type(
     registry: &CoderRegistry,
 ) -> Result<Vec<Pipeline>> {
     match lt {
+        LogicalType::Unknown { reason } => Err(ProtiumError::Schema {
+            column: column_name.into(),
+            reason: reason.clone(),
+        }),
         LogicalType::Struct { fields } => {
             let mut result = Vec::new();
             for field_spec in fields {
@@ -1913,6 +1994,7 @@ impl LogicalColumn {
             )));
         }
         match lt {
+            LogicalType::Unknown { reason } => Err(schema_error(reason)),
             LogicalType::Primitive { data_type } => {
                 let mut it = parts.into_iter();
                 let v = take_part(&mut it)?;
@@ -2228,6 +2310,7 @@ fn parts_logical_row_count(parts: &[ColumnData], lt: &LogicalType) -> Result<usi
         ));
     }
     match lt {
+        LogicalType::Unknown { reason } => Err(schema_error(reason)),
         // Primitive leaf: row count = length of the single leaf.
         LogicalType::Primitive { .. }
         | LogicalType::Bool

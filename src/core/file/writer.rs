@@ -24,32 +24,31 @@ use crate::core::registry::{CoderRegistry, CoderSpec};
 use crate::core::rows::{
     DistinctRows, GROUP_OVERHEAD, distinct_rows, encode_row_numbers, number_values, take_rows,
 };
-use crate::core::schema::{ColumnSpec, LogicalColumn, Schema};
+use crate::core::schema::{ColumnSpec, LogicalColumn, Schema, build_physical_pipelines};
 
-/// Validate the schema's pipelines and return them. Shared between the
-/// self-contained and catalog-mode writer constructors.
+/// Build the pipelines of all columns.
 pub(super) fn resolve_and_validate_pipelines(
     schema: &Schema,
     registry: &CoderRegistry,
 ) -> Result<Vec<Vec<Pipeline>>> {
-    let pipelines = schema.resolve_all(registry)?;
-    for (spec, col_pipes) in schema.columns.iter().zip(pipelines.iter()) {
-        for (field, pipe) in spec
-            .logical_type
-            .physical_fields()
-            .iter()
-            .zip(col_pipes.iter())
-        {
-            if pipe.output_type() != DataType::Bytes {
-                return Err(ProtiumError::Schema {
-                    column: spec.name.clone(),
-                    reason: format!(
-                        "physical field '{}' pipeline must terminate in Bytes, got {:?}",
-                        field.role,
-                        pipe.output_type()
-                    ),
-                });
-            }
+    let columns = schema.columns.iter();
+    columns.map(|spec| file_pipelines(spec, registry)).collect()
+}
+
+/// Build the pipelines of a column, which must return bytes.
+pub(super) fn file_pipelines(spec: &ColumnSpec, registry: &CoderRegistry) -> Result<Vec<Pipeline>> {
+    let pipelines = build_physical_pipelines(spec, registry)?;
+    let fields = spec.logical_type.physical_fields();
+    for (field, pipeline) in fields.iter().zip(&pipelines) {
+        if pipeline.output_type() != DataType::Bytes {
+            return Err(ProtiumError::Schema {
+                column: spec.name.clone(),
+                reason: format!(
+                    "physical field '{}' pipeline must terminate in Bytes, got {:?}",
+                    field.role,
+                    pipeline.output_type()
+                ),
+            });
         }
     }
     Ok(pipelines)

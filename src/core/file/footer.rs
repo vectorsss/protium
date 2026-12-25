@@ -656,11 +656,14 @@ impl<W: Write> BlockWriter<'_, W> {
         columns: usize,
         column: impl Fn(&mut Vec<u8>, usize),
     ) -> Result<()> {
+        let block_size = BLOCK_SIZE;
+        #[cfg(test)]
+        let block_size = super::future::block_size().unwrap_or(block_size);
         let mut raw = Vec::new();
         let mut first = 0;
         for next in 1..=columns {
             column(&mut raw, next - 1);
-            if raw.len() >= BLOCK_SIZE || next == columns {
+            if raw.len() >= block_size || next == columns {
                 self.write(kind, next - first, &raw)?;
                 raw.clear();
                 first = next;
@@ -1036,6 +1039,10 @@ impl Footer {
 
     pub(super) fn stripes(&self) -> usize {
         self.row_counts.len()
+    }
+
+    pub(super) fn leaf_count(&self, column: usize) -> usize {
+        self.leaf_types[column].len()
     }
 
     /// One entry per stripe.

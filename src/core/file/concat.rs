@@ -11,6 +11,7 @@ pub(super) fn concat_logical_columns(
 ) -> Result<LogicalColumn> {
     use LogicalColumn as LC;
     match lt {
+        LogicalType::Unknown { reason } => Err(schema_err(reason)),
         LogicalType::Primitive { .. } => {
             let pieces = pieces.into_iter().map(|p| match p {
                 LC::Primitive(d) => Ok(d),

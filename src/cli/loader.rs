@@ -1175,6 +1175,7 @@ pub fn json_values_to_logical_column(
     lt: &LogicalType,
 ) -> anyhow::Result<LogicalColumn> {
     match lt {
+        LogicalType::Unknown { reason } => bail!("{reason}"),
         // ----------------------------------------------------------------
         // Leaf types
         // ----------------------------------------------------------------
@@ -1619,6 +1620,7 @@ pub fn strings_to_logical_column(
     nulls: &[String],
 ) -> anyhow::Result<LogicalColumn> {
     match lt {
+        LogicalType::Unknown { reason } => bail!("{reason}"),
         LogicalType::Primitive { data_type } => {
             let cd = parse_primitive_vec(values, *data_type)?;
             Ok(LogicalColumn::Primitive(cd))

@@ -1,5 +1,6 @@
 //! `protium verify` — read all columns from a `.protium` file and verify integrity.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
 
@@ -39,14 +40,14 @@ pub fn run(path: &Path, catalog_dir: Option<&Path>) -> anyhow::Result<()> {
     let stripe_count = reader.stripe_count();
 
     let mut ok = 0usize;
-    let mut errors = 0usize;
+    let mut failed = HashSet::new();
 
     for spec in &schema.columns {
         match reader.read_column(&spec.name) {
             Ok(_) => ok += 1,
             Err(e) => {
                 eprintln!("  FAIL column '{}': {e}", spec.name);
-                errors += 1;
+                failed.insert(&spec.name);
             }
         }
     }
@@ -55,15 +56,15 @@ pub fn run(path: &Path, catalog_dir: Option<&Path>) -> anyhow::Result<()> {
         for spec in &schema.columns {
             if let Err(e) = reader.stripe_column_filter(si, &spec.name) {
                 eprintln!("  FAIL stripe {si} filters of column '{}': {e}", spec.name);
-                errors += 1;
+                failed.insert(&spec.name);
             }
         }
     }
 
-    if errors > 0 {
+    if !failed.is_empty() {
         anyhow::bail!(
             "{} column(s) failed verification in '{}'",
-            errors,
+            failed.len(),
             path.display()
         );
     }

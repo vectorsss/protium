@@ -13,7 +13,7 @@ use super::footer::{
 };
 use super::parts::{Body, StoredLeaves, read_parts};
 use super::values::leaf_types;
-use super::writer::resolve_and_validate_pipelines;
+use super::writer::{file_pipelines, resolve_and_validate_pipelines};
 use super::{
     CATALOG_SCHEMA_SLOT_LEN, FLAG_EXTERNAL_SCHEMA, FLAGS_AT, FLAGS_INCOMPAT_MASK, HEADER_LEN,
     KNOWN_INCOMPAT_FLAGS, MAGIC, MAX_FORMAT_VERSION, SchemaResolver, TRAILER_LEN, VERSION_AT,
@@ -27,7 +27,7 @@ use crate::core::pages::{EncodedLeaf, paged_leaves};
 use crate::core::pipeline::Pipeline;
 use crate::core::registry::CoderRegistry;
 use crate::core::rows::{can_group, take_rows};
-use crate::core::schema::{LogicalColumn, Schema, build_single_pipeline};
+use crate::core::schema::{LogicalColumn, LogicalType, Schema, build_single_pipeline};
 
 /// Reads a `.protium` file column-by-column, stripe-by-stripe.
 ///
@@ -108,7 +108,8 @@ impl fmt::Debug for FileMetadata {
 
 struct MetadataInner {
     schema: Schema,
-    pipelines: Vec<Vec<Pipeline>>,
+    /// For every column its pipelines, or why this version cannot read it.
+    pipelines: Vec<std::result::Result<Vec<Pipeline>, String>>,
     body_start: u64,
     /// Total file size in bytes at open time. Used by
     /// [`ProtiumReader::region_sizes`] and to detect a replaced file in
@@ -117,12 +118,39 @@ struct MetadataInner {
     footer: Footer,
     /// The column groups of every stripe.
     groups: Vec<Vec<GroupLocation>>,
-    /// Pipelines of the row numbers, per stripe and group.
-    group_pipelines: Vec<Vec<Pipeline>>,
+    /// Pipelines of the row numbers, per stripe and group, or why this version cannot read
+    /// them.
+    group_pipelines: Vec<Vec<std::result::Result<Pipeline, String>>>,
     /// On-disk format generation.
     version: u8,
     /// Whether the schema is stored externally (catalog mode).
     external_schema: bool,
+}
+
+impl MetadataInner {
+    /// The pipelines of a column, or an error if this version cannot read it.
+    fn pipelines(&self, column: usize) -> Result<&[Pipeline]> {
+        let pipelines = self.pipelines[column].as_deref();
+        pipelines.map_err(|reason| self.not_readable(&self.schema.columns[column].name, reason))
+    }
+
+    /// What this version does not know about the type of a column, or `None`.
+    fn unknown_type(&self, column: usize) -> Option<&str> {
+        match &self.schema.columns[column].logical_type {
+            LogicalType::Unknown { reason } => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn not_readable(&self, column: &str, reason: &str) -> ProtiumError {
+        ProtiumError::Schema {
+            column: column.into(),
+            reason: format!(
+                "this version of protium cannot read it: {reason}. The file was written by {}",
+                self.footer.writer
+            ),
+        }
+    }
 }
 
 impl<R: Read + Seek> fmt::Debug for ProtiumReader<R> {
@@ -239,7 +267,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
                 return Err(ProtiumError::Format("file truncated: no schema".into()));
             }
             let schema_bytes = read_range(&mut inner, start, start + schema_len)?;
-            let schema = decompress_frame(&schema_bytes).and_then(|json| Schema::from_json(&json));
+            let schema = decompress_frame(&schema_bytes).and_then(|json| Schema::from_file(&json));
             (schema, Some(schema_bytes))
         };
         let body_start = inner.stream_position()?;
@@ -288,7 +316,13 @@ impl<R: Read + Seek> ProtiumReader<R> {
             })?;
         }
         let schema = schema?;
-        let pipelines = schema.resolve_all(registry)?;
+        // A file of a later version may have coders and types that this one does not know.
+        // The other columns can be read.
+        let pipelines = schema
+            .columns
+            .iter()
+            .map(|spec| file_pipelines(spec, registry).map_err(reason_of));
+        let pipelines = pipelines.collect();
         let types = schema.columns.iter().map(|c| leaf_types(&c.logical_type));
         let paged = schema.columns.iter().map(|c| paged_leaves(&c.logical_type));
         let footer = Footer::parse(
@@ -318,13 +352,9 @@ impl<R: Read + Seek> ProtiumReader<R> {
                         "stripe {s_idx} has a column group that is not valid"
                     )));
                 }
-                let pipeline = build_single_pipeline(
-                    DataType::U32,
-                    &group.encoding,
-                    "<column group>",
-                    registry,
-                )?;
-                pipelines.push(pipeline);
+                let pipeline =
+                    build_single_pipeline(DataType::U32, &group.encoding, COLUMN_GROUP, registry);
+                pipelines.push(pipeline.map_err(reason_of));
             }
             group_pipelines.push(pipelines);
         }
@@ -493,7 +523,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
     }
 
     fn leaf_count(&self, column: usize) -> usize {
-        self.meta.pipelines[column].len()
+        self.meta.footer.leaf_count(column)
     }
 
     /// The index of a column, after checking that `stripe_idx` exists too.
@@ -512,7 +542,17 @@ impl<R: Read + Seek> ProtiumReader<R> {
                 self.stripe_count()
             )));
         }
-        Ok(col_idx)
+        match self.meta.unknown_type(col_idx) {
+            Some(reason) => Err(self.meta.not_readable(column_name, reason)),
+            None => Ok(col_idx),
+        }
+    }
+
+    /// The columns with a type that this version knows. What the metadata says about the
+    /// others cannot be understood.
+    fn known_columns(&self) -> impl Iterator<Item = usize> + use<R> {
+        let meta = Arc::clone(&self.meta);
+        (0..meta.pipelines.len()).filter(move |&column| meta.unknown_type(column).is_none())
     }
 
     /// Bytes of all Bloom filters.
@@ -523,7 +563,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
     pub fn bloom_filter_bytes(&mut self) -> Result<u64> {
         let meta = &self.meta;
         let mut total = 0;
-        for column in 0..meta.pipelines.len() {
+        for column in self.known_columns() {
             let blooms = meta.footer.bloom_filters(&mut self.inner, column)?;
             let blooms = blooms.into_iter().flatten().flatten();
             total += blooms.map(|bloom| bloom.bits.length).sum::<u64>();
@@ -551,7 +591,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
                 }
             }
         };
-        for column in 0..meta.pipelines.len() {
+        for column in self.known_columns() {
             let locations = meta.footer.locations(&mut self.inner, column)?;
             let leaves = locations.iter().flat_map(|location| &location.leaves);
             leaves.for_each(&mut count);
@@ -595,17 +635,19 @@ impl<R: Read + Seek> ProtiumReader<R> {
     ///
     /// Useful for `protium stats` and any other tool that needs to understand
     /// the storage breakdown of a `.protium` file without reading the column data.
+    /// Columns of a [type that this version does not know](LogicalType::Unknown) are left
+    /// out.
     ///
     /// # Errors
     ///
     /// Returns an error if the metadata of a column cannot be read.
     pub fn column_byte_sizes(&mut self) -> Result<Vec<(String, u64)>> {
         let meta = &self.meta;
-        let columns = meta.schema.columns.iter().enumerate();
-        columns
-            .map(|(column, spec)| {
+        self.known_columns()
+            .map(|column| {
                 let locations = meta.footer.locations(&mut self.inner, column)?;
-                Ok((spec.name.clone(), total_length(locations)))
+                let name = &meta.schema.columns[column].name;
+                Ok((name.clone(), total_length(locations)))
             })
             .collect()
     }
@@ -942,6 +984,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
         let ranges = || ranges.iter().filter(|rows| !rows.is_empty());
         let count: usize = ranges().map(|rows| rows.len()).sum();
         let meta = Arc::clone(&self.meta);
+        meta.pipelines(col_idx)?;
         let location = &meta.footer.locations(&mut self.inner, col_idx)?[stripe_idx];
         let groups = &meta.groups[stripe_idx];
         let group = groups
@@ -1092,7 +1135,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
         // Leaf-path names (dotted), so that errors tell which leaf of a nested type is
         // damaged.
         let fields = spec.logical_type.physical_fields();
-        let pipelines = &self.meta.pipelines[col_idx];
+        let pipelines = self.meta.pipelines(col_idx)?;
         let mut leaves = Vec::with_capacity(fields.len());
         for ((leaf, field), pipeline) in location.leaves.iter().zip(&fields).zip(pipelines) {
             let count = if leaf.pages.len() == 1 {
@@ -1175,6 +1218,9 @@ impl<R: Read + Seek> ProtiumReader<R> {
             }
         }
         let pipeline = &self.meta.group_pipelines[stripe_idx][group_idx];
+        let pipeline = pipeline
+            .as_ref()
+            .map_err(|reason| self.meta.not_readable(COLUMN_GROUP, reason))?;
         let ids = match decode_leaf(pipeline, bytes)? {
             ColumnData::U32(ids) if ids.len() == wanted => Arc::new(ids),
             _ => return Err(invalid(&format!("{stripe_rows} row numbers"))),
@@ -1186,6 +1232,14 @@ impl<R: Read + Seek> ProtiumReader<R> {
         }
         self.row_numbers.insert((stripe_idx, group_idx, pages), ids);
         Ok(exact)
+    }
+}
+
+/// Why something in the schema cannot be used, without the name of the column.
+fn reason_of(error: ProtiumError) -> String {
+    match error {
+        ProtiumError::Schema { reason, .. } => reason,
+        error => error.to_string(),
     }
 }
 

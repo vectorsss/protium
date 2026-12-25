@@ -145,6 +145,7 @@ fn parquet_field(name: &str, lt: &LogicalType, repetition: Repetition) -> Result
     };
     let required = Repetition::REQUIRED;
     match lt {
+        LogicalType::Unknown { reason } => return Err(unsupported(reason)),
         LogicalType::Dictionary { inner } => return parquet_field(name, inner, repetition),
         LogicalType::Nullable { .. } if repetition == Repetition::OPTIONAL => {
             return Err(unsupported("a nullable value inside another one"));

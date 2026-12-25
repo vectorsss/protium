@@ -111,6 +111,7 @@ pub(super) fn leaf_types(lt: &LogicalType) -> Vec<Option<ValueType>> {
             leaves.push(None);
             leaves
         }
+        LogicalType::Unknown { .. } => Vec::new(),
     }
 }
 

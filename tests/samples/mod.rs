@@ -79,6 +79,7 @@ pub fn data(name: &str, lt: &LogicalType, rows: Range<u64>) -> LogicalColumn {
         data(name, lt, rows.start..rows.start + count)
     };
     match lt {
+        LT::Unknown { .. } => unreachable!("it is never written"),
         LT::Primitive { data_type } => LC::Primitive(match data_type {
             DataType::I8 => integers!(I8, i8),
             DataType::I16 => integers!(I16, i16),

@@ -75,7 +75,7 @@ fn is_uuid(field: &ArrowField) -> bool {
 /// null if the value it refers to is.
 pub(super) fn allows_nulls(lt: &LogicalType) -> bool {
     match lt {
-        LogicalType::Nullable { .. } => true,
+        LogicalType::Nullable { .. } | LogicalType::Unknown { .. } => true,
         LogicalType::Dictionary { inner } => allows_nulls(inner),
         LogicalType::Union { variants } => variants.iter().any(|(_, v)| allows_nulls(v)),
         _ => false,
@@ -151,6 +151,9 @@ pub fn schema_from_arrow(arrow_schema: &ArrowSchema) -> Result<Schema> {
 /// Convert a Protium `LogicalType` to an Arrow `DataType`.
 pub fn logical_type_to_arrow(lt: &LogicalType) -> ArrowDataType {
     match lt {
+        // Reading the column is an error. With this type nobody takes it for a column
+        // without values before that, as with Arrow's `Null`.
+        LogicalType::Unknown { .. } => ArrowDataType::Binary,
         LogicalType::Primitive { data_type } => protium_data_type_to_arrow(*data_type),
         LogicalType::Utf8 => ArrowDataType::Utf8,
         LogicalType::Binary => ArrowDataType::Binary,

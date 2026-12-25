@@ -114,6 +114,10 @@ impl CoderRegistry {
 
     /// Register a factory function under `id`.
     ///
+    /// The ID is stored in files, and later versions of this crate will add coders. So give
+    /// your own coders a name with a dot, such as `com.example.shiny`: no coder of this crate
+    /// ever has one.
+    ///
     /// The factory receives the full [`CoderSpec`] (for parameter access) and
     /// the `input_type` flowing into this stage, and must return a boxed
     /// [`StageCoder`].

@@ -40,6 +40,7 @@ use crate::{CoderSpec, DataType, DateUnit, LogicalType};
 /// the default encoding policy.
 pub fn default_encodings(lt: &LogicalType) -> Vec<Vec<CoderSpec>> {
     match lt {
+        LogicalType::Unknown { .. } => Vec::new(),
         LogicalType::Primitive { data_type } => vec![prim_coders(*data_type)],
         LogicalType::Utf8 => vec![prim_coders(DataType::U32), text_coders()],
         LogicalType::Binary => vec![prim_coders(DataType::U32), data_coders()],

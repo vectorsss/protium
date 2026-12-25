@@ -321,6 +321,8 @@ pub(crate) fn logical_type_to_duckdb(
 
         Utf8 => Ok(LogicalTypeHandle::from(LogicalTypeId::Varchar)),
         Binary => Ok(LogicalTypeHandle::from(LogicalTypeId::Blob)),
+        // A query that reads the column fails, but others do not.
+        Unknown { .. } => Ok(LogicalTypeHandle::from(LogicalTypeId::Blob)),
 
         // recursive nullable wrapper — DuckDB columns are always nullable, unwrap the inner type
         Nullable { inner } => logical_type_to_duckdb(inner),

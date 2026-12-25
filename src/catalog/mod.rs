@@ -128,7 +128,7 @@ impl Catalog {
             ))
         })?;
         check_hash(hash, &bytes, &path)?;
-        Schema::from_json(&bytes).map_err(|e| {
+        Schema::from_file(&bytes).map_err(|e| {
             ProtiumError::Format(format!(
                 "catalog schema at hash {} failed to deserialize: {e}",
                 hash.to_hex()

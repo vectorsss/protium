@@ -62,7 +62,15 @@ pub fn run(
         group_bytes: reader.group_bytes(),
         groups: column_groups(&reader),
     };
-    let schema = reader.schema().clone();
+    let mut schema = reader.schema().clone();
+    schema.columns.retain(|spec| match &spec.logical_type {
+        LogicalType::Unknown { reason } => {
+            let name = &spec.name;
+            eprintln!("warning: column '{name}' has a type that is not known: {reason}");
+            false
+        }
+        _ => true,
+    });
 
     if meta.row_count == 0 || meta.stripe_count == 0 {
         print_empty(&meta, as_json)?;
@@ -957,6 +965,7 @@ fn fmt_number_f64(n: f64) -> String {
 /// Produce a short display string for a `LogicalType`.
 pub fn fmt_logical_type(lt: &LogicalType) -> String {
     match lt {
+        LogicalType::Unknown { .. } => "unknown".to_string(),
         LogicalType::Primitive { data_type } => format!("{data_type:?}"),
         LogicalType::Bool => "Bool".to_string(),
         LogicalType::Utf8 => "Utf8".to_string(),

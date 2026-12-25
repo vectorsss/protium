@@ -59,6 +59,8 @@ mod concat;
 #[cfg(test)]
 mod damage;
 mod footer;
+#[cfg(test)]
+mod future;
 mod parts;
 mod reader;
 mod values;

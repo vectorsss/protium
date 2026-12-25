@@ -14,6 +14,7 @@ without looking at the code of this library. It covers format version 1.
 9. [Column groups](#column-groups)
 10. [Coders](#coders)
 11. [Buffers of `protium::compress`](#buffers-of-protiumcompress)
+12. [How the format can grow](#how-the-format-can-grow)
 
 ## Compatibility
 
@@ -21,20 +22,18 @@ From version 0.1.0 on, every version of this library reads the files of all vers
 before it. `tests/files/` has files with every type and every coder, which are never
 changed, and `tests/archive.rs` reads them.
 
-A reader must refuse what it does not know in these places, because it cannot understand
-the data without it:
+Later versions may write files that this one does not understand. A file says itself how much
+of it a reader can still use:
 
-- the version in the header;
-- the lower four bits of the flags in the header;
-- the `version` in the schema, the `kind` of a type, and the `id` of a coder.
+| What the reader does not know | What it does |
+|---|---|
+| the version, or one of the lower four bits of the flags in the header; the `version` in the schema; the kind of a metadata block, from 128 on | It refuses the file. |
+| anything in the `logical_type` or the `encodings` of a column | It refuses to read this column. It must not leave it out silently. |
+| one of the upper four bits of the flags; a key in the schema; the kind of a metadata block below 128 | It ignores it. |
 
-It ignores the rest, which can only add something:
-
-- the upper four bits of the flags in the header;
-- unknown keys in the schema;
-- metadata blocks of an unknown kind.
-
-The meaning of a coder ID never changes. A coder with another layout gets another ID.
+The meaning of a name or number never changes once a version of this library has written it.
+[How the format can grow](#how-the-format-can-grow) says which of these ways new things
+take.
 
 ## Conventions
 
@@ -569,3 +568,31 @@ for every coder:
 number of values: varint
 the output of the last coder
 ```
+
+## How the format can grow
+
+The rules for new versions. They keep as much as possible readable for programs that are
+older than a file.
+
+| New | How |
+|---|---|
+| Something about the data, such as other statistics, an index, notes of the user, or a copy of the schema at the end | A kind of metadata block below 128. |
+| Something that changes what the rows are, such as rows that are deleted | A kind of metadata block from 128 on. |
+| Something that changes how the footer or the schema is read, such as encryption | One of the lower four bits of the flags. |
+| A better way to encode values, also with other pages or with bytes that stripes share | A coder with a new ID. |
+| A type that older programs may take for the one that it is stored as, such as an IP address in a `u32` | The known type, and a new key next to it in the schema. |
+| A type for which that would be wrong | A new `kind`. |
+| Another layout for most of this | A new version. |
+
+- A column with a type or a coder that did not exist in 0.1.0 may need metadata that older
+  programs cannot take apart. So each of its metadata blocks has no other columns.
+- What a known type, coder or kind of metadata block looks like does not change, not even
+  where a value or a bit is still free. In particular a parameter that a reader needs makes a
+  new coder: readers ignore parameters that they do not know.
+- The parts of a file do not have to fill the body, and may be in any order. So writers can
+  align them, and a file can grow at its end: new parts, all metadata blocks with the old and
+  the new stripes, a footer and a trailer after the old one, whose bytes are then unused.
+- A program that copies a file leaves out what it does not know. It must not copy it,
+  because it cannot tell whether it is still true.
+- Names with a dot, such as `com.example.shiny`, belong to others and never get a meaning
+  here. Use them for coders, kinds of types and keys in the schema of your own.
