@@ -1,0 +1,5 @@
+# The tests compare these files byte by byte.
+/tests/files/** -text
+/tests/data/** -text
+*.protium binary
+*.parquet binary
