@@ -30,13 +30,11 @@
 //! - [`crate::optimizer::candidates::LeafCandidate`] — a candidate pipeline for a single physical leaf.
 //! - [`crate::optimizer::candidates::structural_candidates`] / [`crate::optimizer::candidates::data_candidates`] — generate
 //!   heuristic candidate sets for structural and data leaves.
-//! - [`crate::optimizer::picker::measure_pipeline`] — measure one leaf pipeline.
-//! - [`crate::optimizer::picker::pick_best_leaf`] — pick best encoding for one physical leaf.
 
 pub mod candidates;
 mod groups;
-pub mod picker;
-pub mod recursive;
+mod picker;
+mod recursive;
 
 use std::cmp::Reverse;
 
@@ -126,7 +124,6 @@ pub fn reshape_to_schema_type(lc: LogicalColumn, target: &LogicalType) -> Result
 }
 
 pub use candidates::{LeafCandidate, data_candidates, structural_candidates};
-pub use picker::{measure_pipeline, pick_best_leaf};
 
 // ---------------------------------------------------------------------------
 // Public measurement primitive (promoted from examples/compare_codecs.rs)

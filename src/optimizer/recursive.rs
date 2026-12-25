@@ -9,7 +9,6 @@
 //!
 //! [`optimize_column`] wraps this into a full [`ColumnSpec`].
 
-use crate::core::schema::{lengths, lengths_and_data};
 use std::hash::Hash;
 
 use foldhash::HashSet;
@@ -23,6 +22,8 @@ type Result<T> = std::result::Result<T, ProtiumError>;
 
 use super::measure_encoding;
 use super::picker::pick_best_leaf;
+use crate::core::pages::{PAGE_ROWS, count_pages, element_ends, page_ends};
+use crate::core::schema::{lengths, lengths_and_data};
 
 /// Upper bound on the number of distinct values for which a column is still a
 /// dictionary candidate. The actual limit is `min(row_count / 2, MAX)`: a
@@ -36,7 +37,7 @@ const DICT_CARDINALITY_MAX: usize = 65_536;
 /// dominates and dictionary encoding cannot pay for the extra index leaf.
 const DICT_MIN_ROWS: usize = 64;
 
-/// Recursively pick optimal encodings for `lt` using `lc` as sample data.
+/// Pick the encodings of a value of type `lt`, with `lc` as sample data.
 ///
 /// Returns:
 /// - The (possibly updated) `LogicalType`.  For `Struct`, the returned type
@@ -45,29 +46,18 @@ const DICT_MIN_ROWS: usize = 64;
 /// - The flat list of encoding vectors (`Vec<Vec<CoderSpec>>`) matching
 ///   `lt.expected_encodings_len()`.
 ///
-/// Both outputs together are sufficient to construct a valid `ColumnSpec` or
-/// `FieldSpec` for `lt`.
-pub fn optimize_type(
-    lt: LogicalType,
-    lc: LogicalColumn,
-    terminal: &CoderSpec,
-    registry: &CoderRegistry,
-    context: &str,
-) -> Result<(LogicalType, Vec<Vec<CoderSpec>>)> {
-    // Top-level entry: dictionary promotion is allowed.
-    optimize_type_inner(lt, lc, terminal, registry, context, true)
-}
-
-/// Internal worker for [`optimize_type`].
-///
 /// `dict_allowed` is `false` in positions where a `Dictionary<T>` leaf would be
 /// structurally illegal — notably **Map keys**, which the writer requires to be
 /// `Primitive`/`Utf8`/`Binary`. The flag is reset to `true` whenever recursion
 /// descends into a position that *can* hold a dictionary (struct fields, list /
 /// map values, nullable / union inner).
-fn optimize_type_inner(
+///
+/// `ends` says after how many values the pages end. Encodings are measured on the same
+/// pages as in a file: some of them depend on where a page starts.
+fn optimize_type(
     lt: LogicalType,
     lc: LogicalColumn,
+    ends: &[usize],
     terminal: &CoderSpec,
     registry: &CoderRegistry,
     context: &str,
@@ -80,15 +70,15 @@ fn optimize_type_inner(
         (LogicalType::Primitive { data_type }, LogicalColumn::Primitive(cd)) => {
             // Plain variant (always valid).
             let plain_lt = LogicalType::Primitive { data_type };
-            let plain_coders = pick_best_leaf("values", cd.clone(), terminal, registry, context)?;
+            let plain_coders =
+                pick_best_leaf("values", cd.clone(), ends, terminal, registry, context)?;
             let plain = (plain_lt, vec![plain_coders]);
 
             if dict_allowed && is_dict_candidate(&cd) {
                 let dict_col = LogicalColumn::dict_encode_primitive(cd.clone())?;
-                let inner = LogicalType::Primitive { data_type };
                 let col = LogicalColumn::Primitive(cd);
                 return pick_dictionary_if_smaller(
-                    plain, col, inner, dict_col, terminal, registry, context,
+                    plain, col, dict_col, ends, terminal, registry, context,
                 );
             }
             Ok(plain)
@@ -99,21 +89,15 @@ fn optimize_type_inner(
         // ----------------------------------------------------------------
         (LogicalType::Utf8, LogicalColumn::Utf8(strings)) => {
             let [lengths, bytes] = lengths_and_data(strings.clone());
-            let len_enc = pick_best_leaf("lengths", lengths, terminal, registry, context)?;
-            let data_enc = pick_best_leaf("data", bytes, terminal, registry, context)?;
+            let [len_enc, data_enc] =
+                optimize_text(lengths, bytes, ends, terminal, registry, context)?;
             let plain = (LogicalType::Utf8, vec![len_enc, data_enc]);
 
             if dict_allowed && few_distinct(strings.iter(), strings.len()) {
                 let dict_col = LogicalColumn::dict_encode_utf8(&strings)?;
                 let col = LogicalColumn::Utf8(strings);
                 return pick_dictionary_if_smaller(
-                    plain,
-                    col,
-                    LogicalType::Utf8,
-                    dict_col,
-                    terminal,
-                    registry,
-                    context,
+                    plain, col, dict_col, ends, terminal, registry, context,
                 );
             }
             Ok(plain)
@@ -124,8 +108,8 @@ fn optimize_type_inner(
         // ----------------------------------------------------------------
         (LogicalType::Binary, LogicalColumn::Binary(blobs)) => {
             let [lengths, bytes] = lengths_and_data(blobs);
-            let len_enc = pick_best_leaf("lengths", lengths, terminal, registry, context)?;
-            let data_enc = pick_best_leaf("data", bytes, terminal, registry, context)?;
+            let [len_enc, data_enc] =
+                optimize_text(lengths, bytes, ends, terminal, registry, context)?;
             Ok((LogicalType::Binary, vec![len_enc, data_enc]))
         }
 
@@ -160,9 +144,10 @@ fn optimize_type_inner(
                     });
                 }
                 let field_ctx = format!("{context}.{}", spec_f.name);
-                let (updated_lt, encodings) = optimize_type_inner(
+                let (updated_lt, encodings) = optimize_type(
                     spec_f.logical_type,
                     col_lc,
+                    ends,
                     terminal,
                     registry,
                     &field_ctx,
@@ -177,16 +162,20 @@ fn optimize_type_inner(
         // recursive List
         // ----------------------------------------------------------------
         (LogicalType::List { inner }, LogicalColumn::List { offsets, values }) => {
-            let len_enc = pick_best_leaf(
-                "lengths",
-                ColumnData::U32(lengths(&offsets)),
+            let lengths = lengths(&offsets);
+            let inner_ends = element_ends(&lengths, ends, |n| n as usize);
+            let lengths = ColumnData::U32(lengths);
+            let len_enc = pick_best_leaf("lengths", lengths, ends, terminal, registry, context)?;
+            let inner_ctx = format!("{context}[item]");
+            let (updated_inner, inner_encs) = optimize_type(
+                *inner,
+                *values,
+                &inner_ends,
                 terminal,
                 registry,
-                context,
+                &inner_ctx,
+                true,
             )?;
-            let inner_ctx = format!("{context}[item]");
-            let (updated_inner, inner_encs) =
-                optimize_type_inner(*inner, *values, terminal, registry, &inner_ctx, true)?;
             let mut encodings = vec![len_enc];
             encodings.extend(inner_encs);
             Ok((
@@ -208,20 +197,31 @@ fn optimize_type_inner(
                 values,
             },
         ) => {
-            let len_enc = pick_best_leaf(
-                "lengths",
-                ColumnData::U32(lengths(&offsets)),
-                terminal,
-                registry,
-                context,
-            )?;
+            let lengths = lengths(&offsets);
+            let inner_ends = element_ends(&lengths, ends, |n| n as usize);
+            let lengths = ColumnData::U32(lengths);
+            let len_enc = pick_best_leaf("lengths", lengths, ends, terminal, registry, context)?;
             let key_ctx = format!("{context}[key]");
             let val_ctx = format!("{context}[value]");
             // Map keys must remain Primitive/Utf8/Binary — never promote to Dictionary.
-            let (updated_key, key_encs) =
-                optimize_type_inner(*key, *keys, terminal, registry, &key_ctx, false)?;
-            let (updated_value, val_encs) =
-                optimize_type_inner(*value, *values, terminal, registry, &val_ctx, true)?;
+            let (updated_key, key_encs) = optimize_type(
+                *key,
+                *keys,
+                &inner_ends,
+                terminal,
+                registry,
+                &key_ctx,
+                false,
+            )?;
+            let (updated_value, val_encs) = optimize_type(
+                *value,
+                *values,
+                &inner_ends,
+                terminal,
+                registry,
+                &val_ctx,
+                true,
+            )?;
             let mut encodings = vec![len_enc];
             encodings.extend(key_encs);
             encodings.extend(val_encs);
@@ -238,17 +238,19 @@ fn optimize_type_inner(
         // recursive Nullable
         // ----------------------------------------------------------------
         (LogicalType::Nullable { inner }, LogicalColumn::Nullable { present, value }) => {
-            let present_bytes = present_to_bytes(&present);
-            let pres_enc = pick_best_leaf(
-                "present",
-                ColumnData::U8(present_bytes),
+            let inner_ends = element_ends(&present, ends, usize::from);
+            let present = ColumnData::U8(present_to_bytes(&present));
+            let pres_enc = pick_best_leaf("present", present, ends, terminal, registry, context)?;
+            let inner_ctx = format!("{context}[nullable]");
+            let (updated_inner, inner_encs) = optimize_type(
+                *inner,
+                *value,
+                &inner_ends,
                 terminal,
                 registry,
-                context,
+                &inner_ctx,
+                true,
             )?;
-            let inner_ctx = format!("{context}[nullable]");
-            let (updated_inner, inner_encs) =
-                optimize_type_inner(*inner, *value, terminal, registry, &inner_ctx, true)?;
             let mut encodings = vec![pres_enc];
             encodings.extend(inner_encs);
             Ok((
@@ -281,12 +283,15 @@ fn optimize_type_inner(
                     ),
                 });
             }
-            let tag_enc = pick_best_leaf("tag", ColumnData::U8(tags), terminal, registry, context)?;
+            let variant_ends =
+                |i: usize| element_ends(&tags, ends, |tag| usize::from(usize::from(tag) == i));
+            let variant_ends: Vec<_> = (0..spec_variants.len()).map(variant_ends).collect();
+            let tags = ColumnData::U8(tags);
+            let tag_enc = pick_best_leaf("tag", tags, ends, terminal, registry, context)?;
             let mut encodings = vec![tag_enc];
             let mut new_variants = Vec::with_capacity(spec_variants.len());
-            for ((v_name, v_lt), (col_v_name, col_v_lc)) in
-                spec_variants.into_iter().zip(col_variants)
-            {
+            let variants = spec_variants.into_iter().zip(col_variants);
+            for (((v_name, v_lt), (col_v_name, col_v_lc)), ends) in variants.zip(&variant_ends) {
                 if v_name != col_v_name {
                     return Err(ProtiumError::Schema {
                         column: context.into(),
@@ -297,7 +302,7 @@ fn optimize_type_inner(
                 }
                 let v_ctx = format!("{context}[union:{v_name}]");
                 let (updated_v_lt, v_encs) =
-                    optimize_type_inner(v_lt, col_v_lc, terminal, registry, &v_ctx, true)?;
+                    optimize_type(v_lt, col_v_lc, ends, terminal, registry, &v_ctx, true)?;
                 encodings.extend(v_encs);
                 new_variants.push((v_name, updated_v_lt));
             }
@@ -316,6 +321,7 @@ fn optimize_type_inner(
             let enc = pick_best_leaf(
                 "bool",
                 ColumnData::U8(present_to_bytes(&values)),
+                ends,
                 terminal,
                 registry,
                 context,
@@ -330,10 +336,22 @@ fn optimize_type_inner(
         (LogicalType::Decimal128 { precision, scale }, LogicalColumn::Decimal128 { values }) => {
             let highs: Vec<i64> = values.iter().map(|&v| (v >> 64) as i64).collect();
             let lows: Vec<i64> = values.iter().map(|&v| v as i64).collect();
-            let high_enc =
-                pick_best_leaf("high", ColumnData::I64(highs), terminal, registry, context)?;
-            let low_enc =
-                pick_best_leaf("low", ColumnData::I64(lows), terminal, registry, context)?;
+            let high_enc = pick_best_leaf(
+                "high",
+                ColumnData::I64(highs),
+                ends,
+                terminal,
+                registry,
+                context,
+            )?;
+            let low_enc = pick_best_leaf(
+                "low",
+                ColumnData::I64(lows),
+                ends,
+                terminal,
+                registry,
+                context,
+            )?;
             Ok((
                 LogicalType::Decimal128 { precision, scale },
                 vec![high_enc, low_enc],
@@ -352,6 +370,7 @@ fn optimize_type_inner(
             let enc = pick_best_leaf(
                 "values",
                 ColumnData::I32(values),
+                ends,
                 terminal,
                 registry,
                 context,
@@ -376,6 +395,7 @@ fn optimize_type_inner(
             let enc = pick_best_leaf(
                 "values",
                 ColumnData::I64(values),
+                ends,
                 terminal,
                 registry,
                 context,
@@ -395,6 +415,7 @@ fn optimize_type_inner(
             let enc = pick_best_leaf(
                 "values",
                 ColumnData::I64(values),
+                ends,
                 terminal,
                 registry,
                 context,
@@ -412,11 +433,18 @@ fn optimize_type_inner(
             | LogicalType::Uuid),
             col,
         ) => {
+            let bytes: Vec<usize> = ends.iter().map(|end| end * 16).collect();
+            let ends = match lt {
+                LogicalType::Uuid => &bytes,
+                _ => ends,
+            };
             let encodings = lt
                 .physical_fields()
                 .iter()
                 .zip(col.decompose(&lt)?)
-                .map(|(field, leaf)| pick_best_leaf(&field.role, leaf, terminal, registry, context))
+                .map(|(field, leaf)| {
+                    pick_best_leaf(&field.role, leaf, ends, terminal, registry, context)
+                })
                 .collect::<Result<_>>()?;
             Ok((lt, encodings))
         }
@@ -436,12 +464,22 @@ fn optimize_type_inner(
             // a second Dictionary inside them is never a win and the inner leaf
             // (Utf8 / Primitive) must stay plain.
             let inner_ctx = format!("{context}[dict]");
-            let (updated_inner, inner_encs) =
-                optimize_type_inner(*inner, *dictionary, terminal, registry, &inner_ctx, false)?;
+            // The pages share the dictionary.
+            let whole = [dictionary.row_count()];
+            let (updated_inner, inner_encs) = optimize_type(
+                *inner,
+                *dictionary,
+                &whole,
+                terminal,
+                registry,
+                &inner_ctx,
+                false,
+            )?;
             // Optimize the indices leaf.
             let idx_enc = pick_best_leaf(
                 "indices",
                 ColumnData::U32(indices),
+                ends,
                 terminal,
                 registry,
                 context,
@@ -468,6 +506,25 @@ fn optimize_type_inner(
     }
 }
 
+/// The encodings of the lengths and the bytes of texts or byte strings.
+fn optimize_text(
+    lengths: ColumnData,
+    bytes: ColumnData,
+    ends: &[usize],
+    terminal: &CoderSpec,
+    registry: &CoderRegistry,
+    context: &str,
+) -> Result<[Vec<CoderSpec>; 2]> {
+    let byte_ends = match &lengths {
+        ColumnData::U32(lengths) => element_ends(lengths, ends, |n| n as usize),
+        _ => vec![bytes.len()],
+    };
+    Ok([
+        pick_best_leaf("lengths", lengths, ends, terminal, registry, context)?,
+        pick_best_leaf("data", bytes, &byte_ends, terminal, registry, context)?,
+    ])
+}
+
 /// Entry point: optimize a single top-level column.
 ///
 /// `lt` is the structural skeleton; `lc` is the sample data.  Returns a
@@ -479,7 +536,9 @@ pub fn optimize_column(
     terminal: &CoderSpec,
     registry: &CoderRegistry,
 ) -> Result<ColumnSpec> {
-    let (updated_lt, encodings) = optimize_type(lt, lc, terminal, registry, name)?;
+    let pages = count_pages(&lc, &lt, PAGE_ROWS).max(1);
+    let ends = page_ends(lc.row_count(), pages, PAGE_ROWS);
+    let (updated_lt, encodings) = optimize_type(lt, lc, &ends, terminal, registry, name, true)?;
     Ok(ColumnSpec::new(name, updated_lt, encodings))
 }
 
@@ -539,21 +598,24 @@ fn is_dict_candidate(cd: &ColumnData) -> bool {
 fn pick_dictionary_if_smaller(
     plain: (LogicalType, Vec<Vec<CoderSpec>>),
     col: LogicalColumn,
-    inner: LogicalType,
     dict_col: LogicalColumn,
+    ends: &[usize],
     terminal: &CoderSpec,
     registry: &CoderRegistry,
     context: &str,
 ) -> Result<(LogicalType, Vec<Vec<CoderSpec>>)> {
     let dict_lt = LogicalType::Dictionary {
-        inner: Box::new(inner),
+        inner: Box::new(plain.0.clone()),
     };
+    let dict_ctx = format!("{context}[dict-candidate]");
     let dict = optimize_type(
         dict_lt,
         dict_col.clone(),
+        ends,
         terminal,
         registry,
-        &format!("{context}[dict-candidate]"),
+        &dict_ctx,
+        true,
     )?;
     let size = |(lt, encodings): &(LogicalType, Vec<Vec<CoderSpec>>), col| {
         let spec = ColumnSpec::new(context, lt.clone(), encodings.clone());

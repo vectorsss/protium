@@ -7,13 +7,13 @@
 
 use crate::{CoderRegistry, CoderSpec, ColumnData, DataType, Pipeline, ProtiumError, Result};
 
-use crate::core::pages::{PAGE_ROWS, page_ends, split};
+use crate::core::pages::split;
 
 use super::candidates::{LeafCandidate, data_candidates, structural_candidates};
 use crate::schema::encodings::prim_coders;
 
-/// Encode `data` through the pipeline described by `coders` and return the
-/// number of output bytes.
+/// Encode `data` through the pipeline described by `coders`, cut into pages that end at
+/// `ends`, and return the number of output bytes.
 ///
 /// Returns `Err` if any stage fails (type mismatch, unknown coder, etc.).
 /// The pipeline must terminate with a `Bytes`-producing stage; otherwise an
@@ -22,6 +22,7 @@ pub fn measure_pipeline(
     input_type: DataType,
     coders: &[CoderSpec],
     data: ColumnData,
+    ends: &[usize],
     registry: &CoderRegistry,
 ) -> Result<usize> {
     // Build stages
@@ -42,14 +43,7 @@ pub fn measure_pipeline(
             ),
         });
     }
-    // The pages of nested values and of text have other lengths, but this is close enough
-    // to compare encodings.
-    let page = match input_type {
-        DataType::Bytes => 16 * PAGE_ROWS,
-        _ => PAGE_ROWS,
-    };
-    let ends = page_ends(data.len(), data.len().div_ceil(page).max(1), page);
-    let (shared, pages) = pipeline.encode_pages(split(data, &ends)?)?;
+    let (shared, pages) = pipeline.encode_pages(split(data, ends)?)?;
     Ok(shared.len() + pages.iter().map(Vec::len).sum::<usize>())
 }
 
@@ -62,12 +56,13 @@ pub fn pick_from_candidates(
     input_type: DataType,
     candidates: Vec<LeafCandidate>,
     data: ColumnData,
+    ends: &[usize],
     registry: &CoderRegistry,
     context_label: &str,
 ) -> Result<(String, Vec<CoderSpec>)> {
     let mut best: Option<(usize, String, Vec<CoderSpec>)> = None;
     for cand in candidates {
-        match measure_pipeline(input_type, &cand.coders, data.clone(), registry) {
+        match measure_pipeline(input_type, &cand.coders, data.clone(), ends, registry) {
             Ok(size) => {
                 if best.as_ref().is_none_or(|(s, _, _)| size < *s) {
                     best = Some((size, cand.label, cand.coders));
@@ -91,19 +86,22 @@ pub fn pick_from_candidates(
 pub fn pick_best_structural(
     role: &str,
     data: ColumnData,
+    ends: &[usize],
     terminal: &CoderSpec,
     registry: &CoderRegistry,
     context: &str,
 ) -> Result<Vec<CoderSpec>> {
     let input_type = data.data_type();
     let candidates = structural_candidates(role, &data, terminal);
-    let (_label, coders) = pick_from_candidates(input_type, candidates, data, registry, context)?;
+    let (_label, coders) =
+        pick_from_candidates(input_type, candidates, data, ends, registry, context)?;
     Ok(coders)
 }
 
 /// Pick the best encoding for a **data** leaf (values, dict values, raw data).
 pub fn pick_best_data(
     data: ColumnData,
+    ends: &[usize],
     terminal: &CoderSpec,
     registry: &CoderRegistry,
     context: &str,
@@ -115,17 +113,19 @@ pub fn pick_best_data(
         return Ok(prim_coders(input_type));
     }
     let candidates = data_candidates(&data, terminal);
-    let (_label, coders) = pick_from_candidates(input_type, candidates, data, registry, context)?;
+    let (_label, coders) =
+        pick_from_candidates(input_type, candidates, data, ends, registry, context)?;
     Ok(coders)
 }
 
-/// Pick the best encoding for a leaf given its role name.
+/// Pick the best encoding for a leaf given its role name. Its pages end at `ends`.
 ///
 /// Structural roles (`lengths`, `present`, `tag`, `indices`, `data`, `dict_data`) use role-driven heuristics; all other roles fall through
 /// to data-driven candidates.
 pub fn pick_best_leaf(
     role: &str,
     data: ColumnData,
+    ends: &[usize],
     terminal: &CoderSpec,
     registry: &CoderRegistry,
     context: &str,
@@ -135,11 +135,11 @@ pub fn pick_best_leaf(
         "lengths" | "present" | "tag" | "indices" | "data" | "dict_data" | "uuid"
     );
     let coders = if is_structural {
-        pick_best_structural(role, data.clone(), terminal, registry, context)?
+        pick_best_structural(role, data.clone(), ends, terminal, registry, context)?
     } else {
-        pick_best_data(data.clone(), terminal, registry, context)?
+        pick_best_data(data.clone(), ends, terminal, registry, context)?
     };
-    pick_zstd_level(coders, data, registry)
+    pick_zstd_level(coders, data, ends, registry)
 }
 
 /// The higher level to consider for zstd. Beyond it, text gets only a little smaller for
@@ -151,6 +151,7 @@ const HIGHER_LEVEL: i32 = 7;
 fn pick_zstd_level(
     coders: Vec<CoderSpec>,
     data: ColumnData,
+    ends: &[usize],
     registry: &CoderRegistry,
 ) -> Result<Vec<CoderSpec>> {
     let mut higher = coders.clone();
@@ -161,8 +162,8 @@ fn pick_zstd_level(
         _ => return Ok(coders),
     }
     let input_type = data.data_type();
-    let size = measure_pipeline(input_type, &coders, data.clone(), registry)?;
-    let smaller = measure_pipeline(input_type, &higher, data, registry)?;
+    let size = measure_pipeline(input_type, &coders, data.clone(), ends, registry)?;
+    let smaller = measure_pipeline(input_type, &higher, data, ends, registry)?;
     Ok(if smaller < size - size / 32 {
         higher
     } else {

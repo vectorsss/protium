@@ -1504,6 +1504,89 @@ fn datetimes_in_text_get_their_own_encoding() {
     assert!(!names.contains("datetime_text"));
 }
 
+/// Also for columns with several pages, which the default encodings suit well.
+#[test]
+fn optimized_columns_are_not_larger_than_with_default_encodings() {
+    let rows = 40_000u32;
+    let random = |i: u32| {
+        u64::from(i)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(23)
+    };
+    let time = |i: u32| {
+        let s = i * 2 + i % 3;
+        let (h, m, s) = (s / 3600 % 24, s / 60 % 60, s % 60);
+        format!(
+            "2023-02-02 {h:02}:{m:02}:{s:02}.{:06}",
+            random(i) % 1_000_000
+        )
+    };
+    let times = || LogicalColumn::utf8((0..rows).map(time)).unwrap();
+    let nullable = |value: LogicalColumn| {
+        // The value of every tenth row is missing.
+        let value = value.slice(0, (rows - rows / 10) as usize).unwrap();
+        LogicalColumn::Nullable {
+            present: (0..rows).map(|i| i % 10 != 0).collect(),
+            value: Box::new(value),
+        }
+    };
+    let list = |values: LogicalColumn| LogicalColumn::List {
+        offsets: (0..=rows).step_by(5).collect(),
+        values: Box::new(values),
+    };
+    let null = |inner: LogicalType| LogicalType::Nullable {
+        inner: Box::new(inner),
+    };
+    let ints = || LogicalColumn::Primitive(ColumnData::I64((0..rows).map(i64::from).collect()));
+    let floats = (0..rows).map(|i| (random(i) % 100_000) as f64 / 100.0);
+    let int = LogicalType::Primitive {
+        data_type: DataType::I64,
+    };
+    let columns = vec![
+        ("times", LogicalType::Utf8, times()),
+        ("times or null", null(LogicalType::Utf8), nullable(times())),
+        (
+            "times in lists",
+            LogicalType::List {
+                inner: Box::new(LogicalType::Utf8),
+            },
+            list(times()),
+        ),
+        (
+            "paths",
+            LogicalType::Utf8,
+            LogicalColumn::utf8((0..rows).map(|i| format!("/a/{}/b?q={i}", i % 77))).unwrap(),
+        ),
+        ("counter", int.clone(), ints()),
+        ("counter or null", null(int), nullable(ints())),
+        (
+            "prices",
+            LogicalType::Primitive {
+                data_type: DataType::F64,
+            },
+            LogicalColumn::Primitive(ColumnData::F64(floats.collect())),
+        ),
+        (
+            "ids",
+            LogicalType::Uuid,
+            LogicalColumn::Uuid((0..rows).map(|i| u128::from(random(i / 3)) << 40).collect()),
+        ),
+    ];
+    let registry = default_registry();
+    for (name, lt, column) in columns {
+        let encodings = protium::schema::encodings::default_encodings(&lt);
+        let default = ColumnSpec::new(name, lt.clone(), encodings);
+        let default = measure_encoding(&default, column.clone(), &registry).unwrap();
+        let schema = Optimizer::new()
+            .optimize(vec![(name.into(), lt, column.clone())])
+            .unwrap();
+        let spec = &schema.columns[0];
+        let column = reshape_to_schema_type(column, &spec.logical_type).unwrap();
+        let optimized = measure_encoding(spec, column, &registry).unwrap();
+        assert!(optimized <= default, "{name}: {optimized} > {default}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Several files
 // ---------------------------------------------------------------------------

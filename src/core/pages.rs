@@ -104,7 +104,7 @@ pub(crate) fn encode_column(
 
 /// How many pages a column of a stripe gets, or 0 if only its first row has to be stored
 /// because all others are equal.
-fn count_pages(column: &LogicalColumn, lt: &LogicalType, page_rows: usize) -> usize {
+pub(crate) fn count_pages(column: &LogicalColumn, lt: &LogicalType, page_rows: usize) -> usize {
     let rows = column.row_count();
     if rows <= 1 {
         return 1;
@@ -250,23 +250,12 @@ fn visit_ends(
     ends: Option<&[usize]>,
     out: &mut Vec<Option<Vec<usize>>>,
 ) -> Option<()> {
-    /// How many elements there are up to each of `ends`, where a row has `count` of them.
     fn elements<T: Copy>(
         rows: &[T],
         ends: Option<&[usize]>,
         count: impl Fn(T) -> usize,
     ) -> Option<Vec<usize>> {
-        let mut start = 0;
-        let mut total = 0;
-        let ends = ends?.iter().map(|&end| {
-            total += rows[start..end]
-                .iter()
-                .map(|&row| count(row))
-                .sum::<usize>();
-            start = end;
-            total
-        });
-        Some(ends.collect())
+        ends.map(|ends| element_ends(rows, ends, count))
     }
     let own = ends.map(<[usize]>::to_vec);
     match lt {
@@ -335,6 +324,23 @@ fn visit_ends(
         }
     }
     Some(())
+}
+
+/// How many elements there are up to each of `ends`, where a row has `count` of them.
+pub(crate) fn element_ends<T: Copy>(
+    rows: &[T],
+    ends: &[usize],
+    count: impl Fn(T) -> usize,
+) -> Vec<usize> {
+    let mut start = 0;
+    let mut total = 0;
+    let ends = ends.iter().map(|&end| {
+        let page = rows.get(start..end).unwrap_or_default();
+        total += page.iter().map(|&row| count(row)).sum::<usize>();
+        start = end;
+        total
+    });
+    ends.collect()
 }
 
 /// Cut a leaf at `ends`.
