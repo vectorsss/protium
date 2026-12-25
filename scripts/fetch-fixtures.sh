@@ -13,8 +13,7 @@
 # to hits_1.protium for the Arrow examples, if there is a release build of the CLI.
 #
 # DoNext: 5G/4G measurements of TU Dortmund, CC BY 4.0,
-# https://doi.org/10.17877/TUDODATA-2026-T6MYPO. Mobile/iperf and Mobile/neighboring are those
-# of version 1 of the dataset. Version 2 has other files for them.
+# https://doi.org/10.17877/TUDODATA-2026-T6MYPO, version 2.
 #
 # Drive tests, https://creativecommons.org/licenses/by/4.0/ unless it says otherwise:
 #   Vienna     TU Wien, https://doi.org/10.5281/zenodo.21372657
@@ -66,9 +65,9 @@ H-Bahn/iperf_data.csv 81634 22261436 fe4e114d2f65a11a01ed7957ce92d6fad31955cb69d
 H-Bahn/latency_data.csv 81631 440426239 2e579876c1701ba44f2727e57a90e05a3804f13182e7f6fbdb5c884dc981316a
 H-Bahn/neighboring_data.csv 81632 112316449 1e5d9e35c1b82433acff69ddce53c262c64e8068be66320176949c890376e54f
 Mobile/cell_data.csv 81638 455449414 73af3416395348367342e7209329441f7fdfbde8de675cdbcd44076e287f6253
-Mobile/iperf_data.csv 81639 73580541 630d8e9af3a197ef959016103a5356f469bdf8ec20829764e165c82187a7c95f
+Mobile/iperf_data.csv 134053 84513700 bb9b3e464650410d65dfc7d780a2c8ffcba045653c69546f4d999b24da32cbac
 Mobile/latency_data.csv 81637 415230144 0c5f75c5719c1b3ccb7a249b631ce7e891de003e02e712f473c97d84f7af6a8b
-Mobile/neighboring_data.csv 81636 334455015 64aa5b49a474b7d04e5a3fdb817407b60c95f97987766a3d3f7f7a2dbe4b7dcd
+Mobile/neighboring_data.csv 134054 256502529 7dc02b62d866c9b127daaa9120bf03b419869e663ee134d8c75eedf7568f2268
 static/cell_data.csv 121033 1792642268 ef6e201f06b178ad47d72dc49343c4fa5846d4e88e619608887737716455eefc
 static/latency_data.csv 121031 1061527707 f9868834484721a50c5aef9bac7a9be97f7f1d5be7f94bf1c790006c7ea270c3
 "
