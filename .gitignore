@@ -267,4 +267,4 @@ cell_data_best.json
 !/data/*.parquet
 
 # Files that every version must be able to read
-!tests/files/*.protium
+!/tests/fixtures/**

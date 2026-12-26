@@ -10,7 +10,7 @@ use crate::catalog::Catalog;
 use crate::core::error::Result;
 use crate::core::registry::CoderRegistry;
 
-#[path = "../../../tests/random/mod.rs"]
+#[path = "../../../tests/common/random.rs"]
 mod random;
 
 use random::Random;
@@ -76,7 +76,7 @@ fn read_all(file: &[u8], catalog: &Catalog) -> Result<()> {
 /// Files that are damaged in the first bytes, which have the schema, in the last ones,
 /// which have the metadata, or anywhere.
 fn damaged(name: &str, times: u64) {
-    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/files");
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/archive");
     let catalog = Catalog::open(&directory).unwrap();
     let file = std::fs::read(directory.join(name).with_extension("protium")).unwrap();
     read_all(&file, &catalog).unwrap();

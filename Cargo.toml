@@ -118,6 +118,14 @@ required-features = ["cli"]
 name = "datafusion_smoke"
 required-features = ["datafusion"]
 
+[[test]]
+name = "cli"
+required-features = ["cli"]
+
+[[test]]
+name = "sql"
+required-features = ["datafusion"]
+
 [[bench]]
 name = "coders"
 harness = false

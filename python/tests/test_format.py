@@ -14,7 +14,7 @@ for module in ("blake3", "crc32c", "lz4.block", "snappy", "zstandard"):
 import pyprotium
 from format_reader import File
 
-FILES = Path(__file__).parents[2] / "tests" / "files"
+FILES = Path(__file__).parents[2] / "tests" / "fixtures" / "archive"
 SAMPLES = sorted(path.stem for path in FILES.glob("*.protium"))
 FLOATS = {pa.float16(): "<u2", pa.float32(): "<u4", pa.float64(): "<u8"}
 
