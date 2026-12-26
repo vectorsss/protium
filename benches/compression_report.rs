@@ -2,9 +2,7 @@
 //!
 //! Runs every dataset × every compressor at 10k and 100k rows, measures
 //! encoded size, encode time, and decode time, and writes a Markdown
-//! report to `target/compression-report.md`. Also asserts a floor on the
-//! protium ratio for datasets where we have a principled lower bound —
-//! these catch regressions without depending on exact numbers.
+//! report to `target/compression-report.md`.
 //!
 //! Run with `cargo bench --bench compression_report`.
 
@@ -22,189 +20,7 @@ use protium::{
     Schema, StageCoder, Zstd,
 };
 
-// ===========================================================================
-// Dataset generators (deterministic)
-// ===========================================================================
-
-fn ts_uniform_i64(n: usize) -> Vec<i64> {
-    (0..n).map(|i| 1_700_000_000_i64 + i as i64 * 30).collect()
-}
-
-fn ts_jittered_i64(n: usize) -> Vec<i64> {
-    let mut rng = 0xCAFE_BABE_u32;
-    let mut t = 1_700_000_000_000_i64;
-    (0..n)
-        .map(|_| {
-            rng = rng.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            let jitter = ((rng >> 16) % 11) as i64 - 5;
-            t += 30_000 + jitter;
-            t
-        })
-        .collect()
-}
-
-fn rsrp_i32(n: usize) -> Vec<i32> {
-    // Narrow-range signal measurements around -80 dBm.
-    let mut rng = 0xDEAD_BEEF_u32;
-    (0..n)
-        .map(|_| {
-            rng = rng.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            -120 + ((rng >> 16) % 81) as i32
-        })
-        .collect()
-}
-
-fn ids_sorted_u32(n: usize) -> Vec<u32> {
-    let mut rng = 0x1337_4241_u32;
-    let mut v: u32 = 0;
-    (0..n)
-        .map(|_| {
-            rng = rng.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            v = v.saturating_add(1 + (rng >> 16) % 7);
-            v
-        })
-        .collect()
-}
-
-fn random_u64(n: usize) -> Vec<u64> {
-    let mut rng = 0xFEED_FACE_CAFE_BABE_u64;
-    (0..n)
-        .map(|_| {
-            rng = rng
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            rng
-        })
-        .collect()
-}
-
-fn temp_gauge_f64(n: usize) -> Vec<f64> {
-    // Slow sinusoidal drift, quantized to 0.1 — classic Gorilla sweet spot.
-    (0..n)
-        .map(|i| {
-            let t = i as f64 * 0.01;
-            ((20.0 + t.sin() * 2.0) * 10.0).round() / 10.0
-        })
-        .collect()
-}
-
-fn stock_prices_f64(n: usize) -> Vec<f64> {
-    let mut rng = 0x01BC_DEF0_u32;
-    let mut price: f64 = 100.0;
-    (0..n)
-        .map(|_| {
-            rng = rng.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            let delta = ((rng >> 16) as f64 / 32768.0 - 0.5) * 0.1;
-            price += delta;
-            price
-        })
-        .collect()
-}
-
-fn random_f64(n: usize) -> Vec<f64> {
-    // Floats in [0, 1000) — no structure adjacent values can exploit.
-    let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
-    (0..n)
-        .map(|_| {
-            rng = rng
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (rng as f64 / u64::MAX as f64) * 1000.0
-        })
-        .collect()
-}
-
-fn log_levels_utf8(n: usize) -> Vec<String> {
-    let levels = ["DEBUG", "INFO", "WARN", "ERROR", "FATAL"];
-    let weights = [2u32, 80, 10, 7, 1];
-    let total: u32 = weights.iter().sum();
-    let mut rng = 0x1234_u32;
-    (0..n)
-        .map(|_| {
-            rng = rng.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            let r = (rng >> 16) % total;
-            let mut acc = 0u32;
-            for (i, &w) in weights.iter().enumerate() {
-                acc += w;
-                if r < acc {
-                    return levels[i].to_string();
-                }
-            }
-            levels[1].to_string()
-        })
-        .collect()
-}
-
-fn user_agents_utf8(n: usize) -> Vec<String> {
-    let uas: Vec<String> = (0..100)
-        .map(|i| {
-            format!(
-                "Mozilla/5.0 (Client{i}) Gecko/20100101 Firefox/{}.0",
-                100 + i
-            )
-        })
-        .collect();
-    let mut rng = 0xC0FF_EE00_u32;
-    (0..n)
-        .map(|_| {
-            rng = rng.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            uas[((rng >> 16) as usize) % uas.len()].clone()
-        })
-        .collect()
-}
-
-fn log_messages_utf8(n: usize) -> Vec<String> {
-    // Realistic log-line shape: template with variable IDs/values.
-    let templates = [
-        "request_id={} completed status=200 latency_ms={}",
-        "user={} logged_in from_ip={} session={}",
-        "query_id={} rows={} duration_ms={}",
-        "cache miss key={} fallback=db duration_ms={}",
-        "connection timeout peer={} elapsed_ms={}",
-    ];
-    let mut rng = 0xFACE_FEED_u32;
-    (0..n)
-        .map(|i| {
-            rng = rng.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            let tmpl = templates[((rng >> 16) as usize) % templates.len()];
-            let mut out = String::with_capacity(tmpl.len() + 32);
-            let mut placeholders_seen = 0;
-            for part in tmpl.split("{}") {
-                out.push_str(part);
-                if placeholders_seen < tmpl.matches("{}").count() {
-                    rng = rng.wrapping_mul(1_103_515_245).wrapping_add(12345);
-                    out.push_str(&((i as u32).wrapping_add(rng >> 20) % 100000).to_string());
-                    placeholders_seen += 1;
-                }
-            }
-            out
-        })
-        .collect()
-}
-
-fn uuids_utf8(n: usize) -> Vec<String> {
-    let mut rng = 0x0123_4567_89AB_CDEF_u64;
-    (0..n)
-        .map(|_| {
-            let mut lcg = || {
-                rng = rng
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                rng
-            };
-            let a = lcg();
-            let b = lcg();
-            format!(
-                "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-                (a >> 32) & 0xffff_ffff,
-                (a >> 16) & 0xffff,
-                a & 0xffff,
-                (b >> 48) & 0xffff,
-                b & 0xffff_ffff_ffff
-            )
-        })
-        .collect()
-}
+mod datasets;
 
 // ===========================================================================
 // Raw-byte flattening (what the baselines compress)
@@ -471,7 +287,6 @@ struct Row {
     /// which is already its own column).
     protium_pco: Option<Measure>,
     protium_pco_label: Option<String>,
-    floor_ratio: Option<f64>,
 }
 
 // ===========================================================================
@@ -490,7 +305,7 @@ fn blk<T: 'static + BlockCoder>(c: T) -> StageCoder {
 // ===========================================================================
 
 fn row_ts_uniform(n: usize, iters: usize) -> Row {
-    let xs = ts_uniform_i64(n);
+    let xs = datasets::timestamps_uniform(n);
     let raw = flatten_i64(&xs);
     let pipeline = Pipeline::new(
         DataType::I64,
@@ -524,12 +339,11 @@ fn row_ts_uniform(n: usize, iters: usize) -> Row {
             iters,
         )),
         protium_pco_label: Some("dod+pcodec".into()),
-        floor_ratio: Some(500.0),
     }
 }
 
 fn row_ts_jittered(n: usize, iters: usize) -> Row {
-    let xs = ts_jittered_i64(n);
+    let xs = datasets::timestamps_with_noise(n);
     let raw = flatten_i64(&xs);
     let pipeline = Pipeline::new(
         DataType::I64,
@@ -563,7 +377,6 @@ fn row_ts_jittered(n: usize, iters: usize) -> Row {
             iters,
         )),
         protium_pco_label: Some("delta+pcodec".into()),
-        floor_ratio: Some(8.0),
     }
 }
 
@@ -572,7 +385,7 @@ fn row_rsrp(n: usize, iters: usize) -> Row {
     // does not apply directly (deltamin prepends a negative min, which
     // bitpack rejects). delta+leb128+zstd handles narrow signed ranges
     // well via zigzag inside leb128.
-    let xs = rsrp_i32(n);
+    let xs = datasets::signal_strengths(n);
     let raw = flatten_i32(&xs);
     let pipeline = Pipeline::new(
         DataType::I32,
@@ -606,12 +419,11 @@ fn row_rsrp(n: usize, iters: usize) -> Row {
             iters,
         )),
         protium_pco_label: Some("delta+pcodec".into()),
-        floor_ratio: Some(2.5),
     }
 }
 
 fn row_ids_sorted(n: usize, iters: usize) -> Row {
-    let xs = ids_sorted_u32(n);
+    let xs = datasets::sorted_ids(n);
     let raw = flatten_u32(&xs);
     let pipeline = Pipeline::new(
         DataType::U32,
@@ -629,12 +441,11 @@ fn row_ids_sorted(n: usize, iters: usize) -> Row {
         protium_label: "elias_fano".into(),
         protium_pco: None,
         protium_pco_label: None,
-        floor_ratio: Some(3.0),
     }
 }
 
 fn row_random_u64(n: usize, iters: usize) -> Row {
-    let xs = random_u64(n);
+    let xs = datasets::random_u64(n);
     let raw = flatten_u64(&xs);
     // Random u64 is hard. Pipeline is leb128+zstd; expected to barely beat 1x.
     let pipeline = Pipeline::new(
@@ -656,12 +467,11 @@ fn row_random_u64(n: usize, iters: usize) -> Row {
         protium_label: "leb128+zstd".into(),
         protium_pco: None, // swap would collapse to bare pcodec (same as pcodec column)
         protium_pco_label: None,
-        floor_ratio: Some(0.8),
     }
 }
 
 fn row_temp_gauge(n: usize, iters: usize) -> Row {
-    let xs = temp_gauge_f64(n);
+    let xs = datasets::measurements_gauge_f64(n);
     let raw = flatten_f64(&xs);
     let pipeline = Pipeline::new(
         DataType::F64,
@@ -682,12 +492,11 @@ fn row_temp_gauge(n: usize, iters: usize) -> Row {
         protium_label: "gorilla+zstd".into(),
         protium_pco: None, // gorilla→pcodec isn't a type chain; bare pcodec == pcodec column
         protium_pco_label: None,
-        floor_ratio: Some(10.0),
     }
 }
 
 fn row_stock_prices(n: usize, iters: usize) -> Row {
-    let xs = stock_prices_f64(n);
+    let xs = datasets::prices(n);
     let raw = flatten_f64(&xs);
     let pipeline = Pipeline::new(
         DataType::F64,
@@ -708,12 +517,11 @@ fn row_stock_prices(n: usize, iters: usize) -> Row {
         protium_label: "gorilla+zstd".into(),
         protium_pco: None,
         protium_pco_label: None,
-        floor_ratio: Some(1.2),
     }
 }
 
 fn row_random_f64(n: usize, iters: usize) -> Row {
-    let xs = random_f64(n);
+    let xs = datasets::random_f64(n);
     let raw = flatten_f64(&xs);
     let pipeline = Pipeline::new(
         DataType::F64,
@@ -734,12 +542,11 @@ fn row_random_f64(n: usize, iters: usize) -> Row {
         protium_label: "gorilla+zstd".into(),
         protium_pco: None,
         protium_pco_label: None,
-        floor_ratio: Some(0.8),
     }
 }
 
 fn row_log_levels(n: usize, iters: usize) -> Row {
-    let xs = log_levels_utf8(n);
+    let xs = datasets::log_levels(n);
     let raw = flatten_strings(&xs);
     let dict_lt = LogicalType::Dictionary {
         inner: Box::new(LogicalType::Utf8),
@@ -774,12 +581,11 @@ fn row_log_levels(n: usize, iters: usize) -> Row {
         protium_label: "Dict<Utf8>(bitpack_auto+zstd)".into(),
         protium_pco: Some(bench_protium_logical(&schema_pco, col, "s", iters)),
         protium_pco_label: Some("Dict<Utf8>(pcodec)".into()),
-        floor_ratio: Some(20.0),
     }
 }
 
 fn row_user_agents(n: usize, iters: usize) -> Row {
-    let xs = user_agents_utf8(n);
+    let xs = datasets::user_agents(n);
     let raw = flatten_strings(&xs);
     let dict_lt = LogicalType::Dictionary {
         inner: Box::new(LogicalType::Utf8),
@@ -814,12 +620,11 @@ fn row_user_agents(n: usize, iters: usize) -> Row {
         protium_label: "Dict<Utf8>(bitpack_auto+zstd)".into(),
         protium_pco: Some(bench_protium_logical(&schema_pco, col, "s", iters)),
         protium_pco_label: Some("Dict<Utf8>(pcodec)".into()),
-        floor_ratio: Some(20.0),
     }
 }
 
 fn row_log_messages(n: usize, iters: usize) -> Row {
-    let xs = log_messages_utf8(n);
+    let xs = datasets::log_messages(n);
     let raw = flatten_strings(&xs);
     let schema = Schema::new(vec![ColumnSpec::utf8(
         "s",
@@ -842,12 +647,11 @@ fn row_log_messages(n: usize, iters: usize) -> Row {
         protium_label: "Utf8(zstd L6 on data)".into(),
         protium_pco: None, // Utf8 data is Bytes; pcodec only consumes typed numerics
         protium_pco_label: None,
-        floor_ratio: Some(1.5),
     }
 }
 
 fn row_uuids(n: usize, iters: usize) -> Row {
-    let xs = uuids_utf8(n);
+    let xs = datasets::uuids(n);
     let raw = flatten_strings(&xs);
     let schema = Schema::new(vec![ColumnSpec::utf8(
         "s",
@@ -870,7 +674,6 @@ fn row_uuids(n: usize, iters: usize) -> Row {
         protium_label: "Utf8(zstd)".into(),
         protium_pco: None,
         protium_pco_label: None,
-        floor_ratio: Some(0.9),
     }
 }
 
@@ -1095,37 +898,16 @@ fn main() {
     )
     .unwrap();
 
-    let mut all_regressions: Vec<String> = Vec::new();
     for (n, iters) in [(10_000usize, 11usize), (100_000usize, 5usize)] {
         writeln!(&mut report, "\n## {n} rows\n").unwrap();
         let rows = collect_rows(n, iters);
         write_ratio_table(&mut report, &rows);
         write_encode_throughput_table(&mut report, &rows);
         write_decode_throughput_table(&mut report, &rows);
-
-        // Guardrail checks.
-        for r in &rows {
-            if let Some(floor) = r.floor_ratio {
-                let actual = ratio(r.raw_bytes, r.protium.encoded);
-                if actual < floor {
-                    all_regressions.push(format!(
-                        "{}: protium ratio {:.2}x fell below floor {:.2}x (pipeline: {})",
-                        r.dataset, actual, floor, r.protium_label
-                    ));
-                }
-            }
-        }
     }
 
     print!("{report}");
 
     std::fs::create_dir_all("target").ok();
     std::fs::write("target/compression-report.md", &report).expect("write report");
-
-    if !all_regressions.is_empty() {
-        panic!(
-            "compression regressions detected:\n  - {}",
-            all_regressions.join("\n  - ")
-        );
-    }
 }

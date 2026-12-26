@@ -5,3 +5,4 @@ mod decimal_float;
 mod pages;
 mod properties;
 mod roundtrip;
+mod sizes;

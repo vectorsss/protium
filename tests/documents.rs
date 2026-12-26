@@ -1,5 +1,6 @@
 //! The documents agree with the program: the `console` examples print what the documents show,
 //! `docs/CLI.md` describes the commands and options that there are, and links point to something.
+//! And no file of the tests is forgotten.
 //!
 //! The Rust examples are documentation tests, see the end of `src/lib.rs`.
 #![cfg(all(feature = "cli", feature = "datafusion"))]
@@ -287,4 +288,26 @@ fn links_between_the_documents_point_to_a_file_and_a_heading() {
         }
     }
     assert!(broken.is_empty(), "{broken:#?}");
+}
+
+// --- Tests ------------------------------------------------------------------
+
+/// The tests in a file that `main.rs` does not name would never run.
+#[test]
+fn every_file_of_the_tests_belongs_to_a_program() {
+    let mut forgotten = Vec::new();
+    for folder in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")).unwrap() {
+        let folder = folder.unwrap().path();
+        let Ok(program) = std::fs::read_to_string(folder.join("main.rs")) else {
+            continue;
+        };
+        for file in std::fs::read_dir(&folder).unwrap() {
+            let file = file.unwrap().path();
+            let name = file.file_stem().unwrap().to_str().unwrap();
+            if name != "main" && !program.contains(&format!("\nmod {name};\n")) {
+                forgotten.push(file);
+            }
+        }
+    }
+    assert!(forgotten.is_empty(), "{forgotten:#?}");
 }
