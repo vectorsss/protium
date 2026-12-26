@@ -93,3 +93,12 @@ pub use core::{
     StringColumn, TimeUnit, bloom_might_contain, canonicalize_json, f16, filter_might_contain_mmv,
     format_uuid, min_max_value_to_hash_bytes, parse_uuid, schema_hash,
 };
+
+/// `cargo test --all-features --doc` compiles and runs the examples of the documents.
+#[cfg(all(doctest, feature = "schema-parquet", feature = "datafusion"))]
+mod documents {
+    #[doc = include_str!("../README.md")]
+    mod readme {}
+    #[doc = include_str!("../docs/LIBRARY.md")]
+    mod library {}
+}

@@ -1,0 +1,50 @@
+name: Documents
+
+# Changes of documents alone do not run ci.yml. This runs the tests that read them: the
+# examples must work and print what the documents show, and the links must lead somewhere.
+on:
+  push:
+    branches: [main]
+    paths: ["**.md", "docs/**", ".github/workflows/docs.yml"]
+  pull_request:
+    paths: ["**.md", "docs/**", ".github/workflows/docs.yml"]
+  workflow_dispatch:
+
+# The same as in ci.yml, so that its cache can be used.
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
+# A new push to a branch replaces the run of the push before.
+concurrency:
+  group: documents-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  examples:
+    name: Examples and links
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore the cache of the tests
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Programs in the README and the library guide
+        run: cargo test --all-features --doc
+
+      - name: Commands in the README and the command line guide, and links
+        run: cargo test --all-features --test documents
