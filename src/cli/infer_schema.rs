@@ -1,4 +1,4 @@
-//! `protium infer-schema` — emit a Tier-1 default schema for an input file.
+//! `protium infer-schema` — write the schema that a file gets by default.
 
 use std::path::{Path, PathBuf};
 

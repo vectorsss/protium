@@ -19,6 +19,11 @@
 //! - [`Schema`] + [`CoderRegistry`] — a declarative, JSON-serializable schema.
 //! - [`ProtiumWriter`] / [`ProtiumReader`] — a versioned `.protium` file format.
 //!
+//! The [library guide](https://github.com/protium-data/protium/blob/main/docs/LIBRARY.md) explains
+//! them with complete programs, and [the format of the files][format] is described byte by byte.
+//!
+//! [format]: https://github.com/protium-data/protium/blob/main/docs/FORMAT.md
+//!
 //! # Feature flags
 //!
 //! | Feature | Module | Description |
@@ -27,6 +32,7 @@
 //! | `schema-csv` | `schema::csv` | CSV files |
 //! | `schema-json` | `schema::json` | JSON and NDJSON files |
 //! | `schema-parquet` | `schema::parquet` | Parquet files |
+//! | `schema-asn1` | `schema::asn1` | Records in BER and DER, with the ASN.1 modules that describe them |
 //! | `cli` | — | Enables the `protium` binary |
 //! | `arrow` | `arrow` | Arrow `ArrayRef` ↔ `LogicalColumn` bridge |
 //! | `datafusion` | `sql` | DataFusion `TableProvider` for `.protium` files |
@@ -87,3 +93,12 @@ pub use core::{
     StringColumn, TimeUnit, bloom_might_contain, canonicalize_json, f16, filter_might_contain_mmv,
     format_uuid, min_max_value_to_hash_bytes, parse_uuid, schema_hash,
 };
+
+/// `cargo test --all-features --doc` compiles and runs the examples of the documents.
+#[cfg(all(doctest, feature = "schema-parquet", feature = "datafusion"))]
+mod documents {
+    #[doc = include_str!("../README.md")]
+    mod readme {}
+    #[doc = include_str!("../docs/LIBRARY.md")]
+    mod library {}
+}

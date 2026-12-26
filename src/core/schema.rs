@@ -108,15 +108,13 @@ fn default_version() -> u32 {
 ///     ColumnSpec {
 ///         name: "id".into(),
 ///         logical_type: LogicalType::Primitive { data_type: DataType::I64 },
-///         encodings: vec![vec![CoderSpec::new("delta"), CoderSpec::new("leb128"), CoderSpec::new("zstd")]],
+///         encodings: vec![vec![CoderSpec::new("pcodec")]],
 ///     },
 ///     ColumnSpec {
 ///         name: "label".into(),
 ///         logical_type: LogicalType::Utf8,
-///         encodings: vec![
-///             vec![CoderSpec::new("delta"), CoderSpec::new("leb128"), CoderSpec::new("zstd")],
-///             vec![CoderSpec::new("zstd")],
-///         ],
+///         // One for the lengths of the texts, and one for their bytes.
+///         encodings: vec![vec![CoderSpec::new("pcodec")], vec![CoderSpec::new("zstd")]],
 ///     },
 /// ]);
 /// assert_eq!(schema.columns.len(), 2);
@@ -172,10 +170,9 @@ pub struct FieldSpec {
 
 /// Logical column type.
 ///
-/// The `serde(tag = "kind")` shape is wire-format-visible and frozen.
-/// The schema vocabulary is fully recursive: nullability, lists, and
-/// dictionaries compose via `Nullable`, `List`, `Map`, `Union`, and
-/// `Dictionary` rather than dedicated flat variants.
+/// The names in the JSON form, such as `kind`, are part of the file format and do not change.
+/// Types can contain each other in any way: a nullable list of structs is a `Nullable` with
+/// a `List` with a `Struct`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LogicalType {
@@ -183,7 +180,7 @@ pub enum LogicalType {
     ///
     /// Physical: one leaf `values: data_type`.
     Primitive {
-        /// The physical scalar type (`I8`..`U64`, `F32`, `F64`).
+        /// The physical scalar type (`I8`..`U64`, `F16`, `F32`, `F64`).
         data_type: DataType,
     },
     /// Variable-length UTF-8 strings.
@@ -205,10 +202,10 @@ pub enum LogicalType {
         /// Element type of the list.
         inner: Box<LogicalType>,
     },
-    /// Key→value map with shared lengths. Key restricted to Primitive/Utf8/Binary.
+    /// Key→value map with shared lengths.
     /// Physical: `lengths: U32` + key leaves (`"key."`) + value leaves (`"value."`).
     Map {
-        /// Key type (must be `Primitive`, `Utf8`, or `Binary`).
+        /// Key type: any but `Struct`, `List`, `Map`, `Union`, `Nullable` and `Dictionary`.
         key: Box<LogicalType>,
         /// Value type (any `LogicalType`).
         value: Box<LogicalType>,

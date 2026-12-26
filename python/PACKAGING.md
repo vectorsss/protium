@@ -1,84 +1,47 @@
-# Packaging pyprotium
+# Wheels and PyPI
 
-pyprotium ships as a compiled extension built with [maturin] + [PyO3]. The
-extension is built **abi3** (stable ABI, `cp39-abi3`), so one wheel per platform
-loads on every CPython >= 3.9 — no per-minor-version wheel needed.
+`pyprotium` is built with [maturin](https://www.maturin.rs/) and [PyO3](https://pyo3.rs/). One wheel
+per platform works with every CPython from 3.9 on (`abi3`).
 
-## What is in place
+## Wheels
 
-- **abi3 build.** `Cargo.toml` enables `pyo3`'s `abi3-py39` feature; `maturin`
-  then emits a `cp39-abi3` wheel. Verify locally:
+[pyprotium-wheels.yml](../.github/workflows/pyprotium-wheels.yml) builds wheels for Linux and macOS,
+each on x86-64 and ARM, and a source package. It runs for a tag `pyprotium-v*`, or when it is
+started by hand on GitHub. The settings are in `pyproject.toml`, under `[tool.cibuildwheel]`. The
+tests in `python/tests` run with every wheel. On pull requests, only the wheel for Linux on x86-64
+is built.
 
-  ```bash
-  cd python
-  maturin build --release      # → target/wheels/pyprotium-<v>-cp39-abi3-<platform>.whl
-  ```
+| Platform | Oldest version |
+|---|---|
+| Linux | glibc 2.28 (2018), or musl 1.2 |
+| macOS | 10.12 on x86-64, 11 on ARM |
 
-- **A faster library for CPUs with AVX2.** The library in every wheel runs on all
-  CPUs of its platform. Wheels for x86-64 also contain `_pyprotium_avx2`, which
-  reads about 20 % faster. `import pyprotium` uses it if the CPU supports it.
-  `build_avx2.py` compiles it and puts it into the package before the wheel is
-  built. To build such a wheel yourself:
+Wheels for x86-64 contain two libraries: one for every CPU, and `_pyprotium_avx2` for CPUs with
+AVX2, which reads about 20 % faster, more or less depending on the data. `import pyprotium` chooses.
+`build_avx2.py` compiles the second one into the package before the wheel is built:
 
-  ```bash
-  python build_avx2.py --release && maturin build --release
-  ```
+```bash
+python build_avx2.py --release && maturin build --release
+```
 
-  An x86-64 wheel is 7 MB with both libraries, and there is one package on PyPI.
+The wheel is then in `target/wheels/`, and has 7 MB with both libraries.
 
-- **Wheel matrix.** `.github/workflows/pyprotium-wheels.yml` has one runner per
-  platform: Linux and macOS, each on x86-64 and ARM.
-  `[tool.cibuildwheel]` in `pyproject.toml` configures the build, installs a Rust
-  toolchain inside the Linux containers, and runs the test suite against each
-  wheel. The wheels for Linux need glibc 2.28 (2018) or musl 1.2, those for macOS
-  version 10.12 on x86-64 and 11 on ARM.
+## Publish on PyPI
 
-- **CI workflow.** `.github/workflows/pyprotium-wheels.yml` runs the matrix on
-  demand (`workflow_dispatch`) and on a `pyprotium-v*` tag. It builds wheels +
-  an sdist and uploads them as artifacts. A `publish` job is wired but gated
-  (see below).
+`pyprotium` is not on PyPI yet. The job `publish` is there, but it fails until these steps are done:
 
-- **Per-PR smoke.** The existing `bindings` job in `ci.yml` builds the wheel
-  and runs `pytest` on every PR. The full matrix is reserved for the wheels workflow to keep PR
-  CI fast.
-
-## Publishing to PyPI — manual steps (NOT yet enabled)
-
-Publishing is intentionally **not** automated until the project is registered
-on PyPI. To enable it:
-
-1. **Register the project on PyPI** (or TestPyPI first) and choose one of:
-   - **Trusted publishing (recommended).** Configure a PyPI "trusted publisher"
-     for this GitHub repo + the `pyprotium-wheels.yml` workflow + the `pypi`
-     environment. The workflow already requests `id-token: write`, so no secret
-     is needed.
-   - **API token.** Create a PyPI API token and add it as the `PYPI_API_TOKEN`
-     repository secret.
-
-2. **Tag a release.** The publish job runs only on a `pyprotium-v*` tag:
+1. On PyPI, add a [trusted publisher](https://docs.pypi.org/trusted-publishers/) for the project
+   `pyprotium`: this repository, the workflow `pyprotium-wheels.yml` and the environment `pypi`. No
+   password is needed then.
+2. Set the same version in `python/pyproject.toml` and `python/Cargo.toml`, and describe the changes
+   in the changelog.
+3. Push the tag, which starts the workflow:
 
    ```bash
    git tag pyprotium-v0.1.0
    git push origin pyprotium-v0.1.0
    ```
 
-3. **Verify on TestPyPI first** (optional but recommended): point the
-   `gh-action-pypi-publish` step at TestPyPI (`repository-url:
-   https://test.pypi.org/legacy/`) for a dry run before the real index.
-
-Until step 1 is done the `publish` job will fail auth and is effectively a
-no-op; the build-wheels / build-sdist jobs still produce downloadable artifacts.
-
-## Local one-off publish (fallback)
-
-If you need to publish from a workstation instead of CI:
-
-```bash
-cd python
-maturin build --release
-# or build the full set of wheels with cibuildwheel locally, then:
-maturin upload target/wheels/*.whl     # prompts for credentials / token
-```
-
-[maturin]: https://www.maturin.rs/
-[PyO3]: https://pyo3.rs/
+A version on PyPI cannot be replaced. To try the steps first, add
+`repository-url: https://test.pypi.org/legacy/` to the step `Publish`, and a trusted publisher on
+[TestPyPI](https://test.pypi.org/).

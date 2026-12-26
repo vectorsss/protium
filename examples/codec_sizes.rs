@@ -1,4 +1,4 @@
-//! Sizes of single columns with the default pipelines: the table in section 4 of
+//! Sizes of single columns with the default pipelines: the table "Single arrays" in
 //! `docs/PERFORMANCE.md`.
 //!
 //! ```bash

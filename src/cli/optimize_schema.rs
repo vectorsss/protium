@@ -55,7 +55,7 @@ pub fn run(
     if let Some(out) = out_path {
         std::fs::write(out, json.as_bytes())
             .with_context(|| format!("writing schema to '{}'", out.display()))?;
-        eprintln!("optimised schema written to '{}'", out.display());
+        eprintln!("optimized schema written to '{}'", out.display());
     } else {
         println!("{json}");
     }

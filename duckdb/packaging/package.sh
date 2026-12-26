@@ -17,7 +17,7 @@
 # The C-API ABI version is the coupling point: a packaged extension only loads
 # into DuckDB builds that ship a compatible C-API. `Cargo.lock` is committed so
 # the `duckdb`/`libduckdb-sys` crate versions (which determine the ABI) are
-# reproducible. See `duckdb/packaging/matrix.md` for the supported matrix.
+# reproducible. See `duckdb/PACKAGING.md`.
 set -euo pipefail
 
 DUCKDB_DIR="$(cd "$(dirname "$0")/.." && pwd)"

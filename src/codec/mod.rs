@@ -1,9 +1,9 @@
 //! Simple typed compression API — protium's "zstd-style" surface.
 //!
-//! This module provides a high-level compression API that requires no
-//! knowledge of `Schema`, `Pipeline`, or `CoderRegistry`.  Two usage tiers:
+//! It compresses single arrays, without a schema or a file. There are three ways, and the
+//! first one is right for most programs.
 //!
-//! ## Tier 1 — self-describing (recommended)
+//! ## The default pipeline of the type
 //!
 //! ```rust
 //! use protium::{compress, decompress, ColumnData};
@@ -18,7 +18,9 @@
 //! definition in its header.  `decompress` reconstructs everything from the
 //! bytes alone — no out-of-band metadata.
 //!
-//! ## Tier 2 — custom pipeline, still self-describing
+//! ## Another pipeline
+//!
+//! The output has the same header, so `decompress` reads it too.
 //!
 //! ```rust
 //! use protium::{compress_with, decompress, ColumnData, DataType, Pipeline};
@@ -41,7 +43,9 @@
 //! assert_eq!(recovered, values);
 //! ```
 //!
-//! ## Tier 3 — bare bytes (expert path)
+//! ## Only the encoded bytes
+//!
+//! Without the header. The reader must know the pipeline.
 //!
 //! ```rust
 //! use protium::{compress_with_pipeline, decompress_with_pipeline, ColumnData, DataType, Pipeline};

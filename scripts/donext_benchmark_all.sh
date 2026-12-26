@@ -42,7 +42,7 @@ fi
 
 # --- discover the data CSVs (the *_data.csv files; skips static_locations etc.) ---
 FILES=()
-while IFS= read -r line; do FILES+=("$line"); done < <(find "$DIR" -type f -name '*_data.csv' | sort)
+while IFS= read -r line; do FILES+=("$line"); done < <(find -L "$DIR" -type f -name '*_data.csv' | sort)
 [[ ${#FILES[@]} -gt 0 ]] || { echo "no *_data.csv files under $DIR" >&2; exit 1; }
 
 echo "Benchmarking ${#FILES[@]} files from $DIR (first $MAX_ROWS rows each)…" >&2

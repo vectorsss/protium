@@ -42,7 +42,7 @@ steps below.
 | Rust 1.88 or later | everything |
 | Python 3.12 or later | the comparisons with other formats |
 | `curl` | the downloads |
-| `zstd` (the command) | DoNext, and the comparison with `csv.zst` (§1.5) |
+| `zstd` (the command) | DoNext, and the comparison with `csv.zst` |
 | 6 GB of disk space, and 5 GB more for all of DoNext | builds and data |
 | 8 GB of memory | one table at a time is in memory |
 
@@ -70,8 +70,8 @@ export DRIVE_TESTS="$HOME/drive-tests"          # any directory
 scripts/fetch-fixtures.sh --drive-tests "$DRIVE_TESTS"   # Vienna, Salzburg, UCC, DTU
 ```
 
-[benchmark-data](https://github.com/protium-data/benchmark-data) has the tables as they were published,
-but compressed, and names their authors and sources. Those of UCC and DTU are also in
+[benchmark-data](https://github.com/protium-data/benchmark-data) has the tables as they were
+published, but compressed, and names their authors and sources. Those of UCC and DTU are also in
 [`data/`](../data/README.md), as Parquet files for the tests.
 
 Every file must have the SHA-256 that is written in the script. Files that are complete are
@@ -106,7 +106,9 @@ export DONEXT="$HOME/DoNext"
 export PROTIUM_PARQUET_PATH="$PWD/hits_1.parquet"   # adds ClickBench to the comparisons
 ```
 
-Without `PROTIUM_PARQUET_PATH`, the scripts measure DoNext alone.
+Without `PROTIUM_PARQUET_PATH`, the scripts measure DoNext alone, and the report for
+[all formats](PERFORMANCE.md#all-formats-on-web-analytics) takes a small generated table instead of
+ClickBench.
 
 On x86-64, put `RUSTFLAGS="-C target-feature=+avx2,+bmi1,+bmi2,+lzcnt"` before both builds, or
 the times will be those for CPUs without AVX2. The packages of pyarrow and Vortex contain code
@@ -179,23 +181,23 @@ cargo test --test compression_report --release -- --nocapture # ratio and MB/s p
 
 The times are for an Apple M1 Max, without building.
 
-| `PERFORMANCE.md` | Command | Time |
+| In `PERFORMANCE.md` | Command | Time |
 |---|---|---:|
-| §1 | `PROTIUM_REPORT_MAX_ROWS=100000 cargo test --test format_comparison_report --release --all-features -- --nocapture` | 50 s |
-| §1.4, sizes | `python3 scripts/vortex_comparison.py parquet "$DONEXT"` | 8 s |
-| §1.4, without pcodec | see [section 8](#8-without-pcodec) | 18 s each |
-| §1.4, speed | `python3 scripts/vortex_comparison.py parquet-speed "$DONEXT"` | 55 s |
-| §1.5, csv.zst and Avro | `scripts/donext_benchmark_all.sh "$DONEXT" 100000` | 60 s |
-| §1.5, ORC | `python3 scripts/donext_format_comparison.py "$DONEXT" 100000` | 13 s |
-| §1.6, plain tables | `python3 scripts/vortex_comparison.py flat "$DONEXT"` | 9 s |
-| §1.6, measurement reports | `python3 scripts/vortex_comparison.py nested "$DONEXT"` | 22 s |
-| §1.6, reading | `python3 scripts/vortex_comparison.py read "$DONEXT"` | 25 s |
-| §1.6, writing | `python3 scripts/vortex_comparison.py write "$DONEXT"` | 85 s |
-| §1.6, small files | `python3 scripts/vortex_comparison.py small "$DONEXT"` | 45 s |
-| §1.7 | `python3 scripts/drive_tests.py "$DRIVE_TESTS"` | 26 s |
-| §2 and §3 | `python3 scripts/clickbench.py hits_1.parquet` | 22 s |
-| §4 | `cargo run --release --example codec_sizes` | 1 s |
-| §5 | `target/release/protium stats --no-values hits_1.protium` | 1 s |
+| [All formats on web analytics](PERFORMANCE.md#all-formats-on-web-analytics) | `PROTIUM_REPORT_MAX_ROWS=100000 cargo test --test format_comparison_report --release --all-features -- --nocapture` | 50 s |
+| [Against Parquet](PERFORMANCE.md#against-parquet) | `python3 scripts/vortex_comparison.py parquet "$DONEXT"` | 8 s |
+| [Without pcodec](PERFORMANCE.md#without-pcodec) | see [section 8](#8-without-pcodec) | 18 s each |
+| [Speed](PERFORMANCE.md#speed) | `python3 scripts/vortex_comparison.py parquet-speed "$DONEXT"` | 55 s |
+| [Against csv.zst and Avro](PERFORMANCE.md#against-csvzst-avro-and-orc) | `scripts/donext_benchmark_all.sh "$DONEXT" 100000` | 60 s |
+| [Against ORC](PERFORMANCE.md#against-csvzst-avro-and-orc) | `python3 scripts/donext_format_comparison.py "$DONEXT" 100000` | 13 s |
+| Against Vortex: [plain tables](PERFORMANCE.md#plain-tables) | `python3 scripts/vortex_comparison.py flat "$DONEXT"` | 9 s |
+| Against Vortex: [measurement reports](PERFORMANCE.md#measurement-reports) | `python3 scripts/vortex_comparison.py nested "$DONEXT"` | 22 s |
+| Against Vortex: [reading](PERFORMANCE.md#reading) | `python3 scripts/vortex_comparison.py read "$DONEXT"` | 25 s |
+| Against Vortex: [writing](PERFORMANCE.md#writing) | `python3 scripts/vortex_comparison.py write "$DONEXT"` | 85 s |
+| Against Vortex: [many small files](PERFORMANCE.md#many-small-files) | `python3 scripts/vortex_comparison.py small "$DONEXT"` | 45 s |
+| [Drive tests](PERFORMANCE.md#drive-tests-from-four-other-sources) | `python3 scripts/drive_tests.py "$DRIVE_TESTS"` | 26 s |
+| [SQL queries](PERFORMANCE.md#sql-queries), and [memory](PERFORMANCE.md#memory-and-size-by-rows-per-stripe) | `python3 scripts/clickbench.py hits_1.parquet` | 22 s |
+| [Single arrays](PERFORMANCE.md#single-arrays) | `cargo run --release --example codec_sizes` | 1 s |
+| [Size of the metadata](PERFORMANCE.md#size-of-the-metadata) | `target/release/protium convert hits_1.parquet -o hits_1.protium`, then `target/release/protium stats --no-values hits_1.protium` | 2 s |
 
 ## 7. Your own data
 
@@ -243,7 +245,7 @@ pip install -r scripts/requirements.txt
 python3 scripts/vortex_comparison.py parquet "$DONEXT"
 # Floats as they are, too, instead of their decimal digits:
 WITHOUT_DECIMALS=1 python3 scripts/vortex_comparison.py parquet "$DONEXT"
-# The same for §1.7:
+# The same for the drive tests:
 python3 scripts/drive_tests.py "$DRIVE_TESTS"
 ```
 
@@ -257,7 +259,8 @@ The scripts follow these rules. Please keep to them if you publish other numbers
    `--optimize` with a Parquet file that has default encodings.
 3. **The same rows** per stripe and row group, and the same types.
 4. **The same number of threads**, or CPU time.
-5. **Read the files back** and compare the values.
+5. **Read the files back** and compare the values. Only `donext_benchmark.sh` and
+   `donext_format_comparison.py` do not.
 6. **Name the versions.** pyarrow 27, for example, has data pages 2.0 as its default, which
    made these Parquet files up to 4 % larger. The scripts use 1.0, the smaller ones.
 

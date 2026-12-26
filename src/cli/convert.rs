@@ -66,7 +66,7 @@ impl Fmt {
             "protium" => Ok(Self::Protium),
             other => bail!(
                 "convert: unknown format '{other}'; \
-                 supported formats are: csv, json, parquet, avsc, avro, ber, protium"
+                 supported formats are: csv, json, ndjson, parquet, avro, ber, der, protium"
             ),
         }
     }
@@ -89,7 +89,7 @@ impl Fmt {
             other => bail!(
                 "convert: cannot infer format from extension '.{other}'; \
                  use --from or --to to specify the format. \
-                 Supported formats: csv, json, parquet, avsc, avro, ber, protium"
+                 Supported formats: csv, json, ndjson, parquet, avro, ber, der, protium"
             ),
         }
     }
@@ -223,18 +223,16 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
                 eprintln!("warning: --catalog has no effect when neither side is .protium");
             }
             bail!(
-                "convert: neither --from nor --to is .protium; specify direction \
-                 explicitly with --to protium or --from protium, or use a different tool for \
-                 format-to-format conversion (it would be lossy through Protium's \
-                 logical-type model)"
+                "convert: neither --from nor --to is .protium; convert to .protium first, and \
+                 then to the other format"
             )
         }
         (Fmt::Protium, to_fmt) => {
             // Export: .protium → external format.
             if schema_path.is_some() {
                 eprintln!(
-                    "warning: --schema is ignored when exporting from .protium \
-                     (schema is embedded in the .protium file)"
+                    "warning: --schema is ignored when exporting from .protium: \
+                     the file has its own schema"
                 );
             }
             if strict_schema {
@@ -610,10 +608,7 @@ fn export_protium(
                     .with_context(|| format!("writing Parquet to '{}'", output.display()))?;
             }
             Fmt::AvroSchema => {
-                bail!(
-                    "convert: --to avsc means schema only; use --to avro to export data \
-                 (--to avsc writes only a schema JSON, not an Avro data container file)"
-                );
+                bail!("convert: .avsc files have only a schema and no rows; use --to avro");
             }
             Fmt::Avro => {
                 protium::schema::write_avro_data(out.path(), &schema, &columns)

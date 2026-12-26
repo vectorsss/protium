@@ -3,9 +3,8 @@ use crate::core::coder::{Coder, CoderKind, ColumnData, DataType, MAX_RUN, NonBlo
 use crate::core::error::{ProtiumError, Result};
 
 /// Run-length encoding with interleaved `[value, count, value, count, …]`
-/// layout. Value and count share the column's physical type, so a run whose
-/// length overflows that type is rejected (pick a wider type or downstream
-/// dictionary if that happens).
+/// layout. Value and count share the column's physical type. A run that is
+/// longer than this type can count is stored as several pairs.
 pub struct Rle {
     data_type: DataType,
 }

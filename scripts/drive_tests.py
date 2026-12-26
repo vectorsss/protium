@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Compare Protium with Parquet and Vortex on 4G/5G drive tests from four other sources.
 
-Prints the tables of docs/PERFORMANCE.md §1.7. All rows of a table are measured, with
-100,000 rows per stripe and row group, and zstd at level 3. Every file is read back and
-compared with its input; a difference stops the script. Times are CPU time with one thread,
-the best of seven.
+Prints the tables of docs/PERFORMANCE.md, "Drive tests from four other sources". All rows
+of a table are measured, with 100,000 rows per stripe and row group, and zstd at level 3.
+Every file is read back and compared with its input; a difference stops the script. Times
+are CPU time with one thread, the best of seven.
 
 Usage:
   scripts/drive_tests.py                    the two tables in data/, no download

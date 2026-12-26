@@ -147,7 +147,7 @@ pub fn detect_format(path: &Path) -> anyhow::Result<Format> {
         "avro" => Ok(Format::Avro),
         "ber" | "der" => bail!(BER_NEEDS_MODULES),
         other => bail!(
-            "unsupported file extension '.{other}'; expected .csv / .json / .parquet / .avsc / .avro"
+            "unsupported file extension '.{other}'; expected .csv / .json / .ndjson / .parquet / .avsc / .avro"
         ),
     }
 }

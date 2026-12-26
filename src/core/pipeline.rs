@@ -111,10 +111,7 @@ impl Pipeline {
         Ok(current)
     }
 
-    /// Decode by walking the pipeline in reverse. Each stage decodes its own
-    /// input to exhaustion — intermediate row counts are not threaded through
-    /// this layer; that is a file-format concern and will be
-    /// added when the schema / stripe layer lands.
+    /// Decode by walking the pipeline in reverse.
     pub fn decode(&self, input: ColumnData) -> Result<ColumnData> {
         if input.data_type() != self.output_type {
             return Err(ProtiumError::RuntimeType {

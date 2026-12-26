@@ -1,13 +1,30 @@
-# scripts/
+# Scripts
 
-Reproducible benchmark tooling. Not part of the published crate (excluded
-from `cargo publish`).
+Downloads and measurements. The [benchmark guide](../docs/BENCHMARKS.md) says in which order to use
+them, and which table of the [performance report](../docs/PERFORMANCE.md) each of them makes. This
+page describes the single scripts. They are not in the package on crates.io.
 
-The guide to all measurements is [`../docs/BENCHMARKS.md`](../docs/BENCHMARKS.md). This page
-describes the single scripts. `pip install -r scripts/requirements.txt` installs the Python
-packages in the versions that were measured.
+| Script | What it does |
+|---|---|
+| [`fetch-fixtures.sh`](#fetch-fixturessh) | Downloads the data |
+| [`clickbench.py`](#clickbenchpy) | Memory, sizes and SQL queries on web analytics |
+| [`vortex_comparison.py`](#vortex_comparisonpy) | Compares with Vortex, Parquet and Avro on 5G measurements |
+| [`drive_tests.py`](#drive_testspy) | Compares with Parquet and Vortex on eight other 4G/5G tables |
+| [`donext_benchmark.sh`](#donext_benchmarksh) | Compares with `csv.zst` and Avro on one CSV file |
+| [`donext_benchmark_all.sh`](#donext_benchmark_allsh) | The same for all files of DoNext |
+| [`donext_format_comparison.py`](#donext_format_comparisonpy) | Compares with Parquet and ORC on all files of DoNext |
+| [`without-pcodec.patch`](#without-pcodecpatch) | Replaces pcodec, to measure what it contributes |
+| [`csv_to_avro.py`](#csv_to_avropy) | Writes a CSV file as Avro, for `donext_benchmark.sh` |
 
-## `fetch-fixtures.sh` — download the data
+Most of them need the program and some Python packages. `requirements.txt` names the versions
+that were measured:
+
+```bash
+cargo build --release --features cli,datafusion
+pip install -r scripts/requirements.txt
+```
+
+## `fetch-fixtures.sh`
 
 ```bash
 scripts/fetch-fixtures.sh                              # ClickBench, 175 MB → hits_1.parquet
@@ -16,158 +33,120 @@ scripts/fetch-fixtures.sh --donext <dir> H-Bahn/cell_data.csv      # single tabl
 scripts/fetch-fixtures.sh --drive-tests <dir>          # eight other 4G/5G tables, 47 MB → <dir>
 ```
 
-With `hits_1.parquet`, `PROTIUM_PARQUET_PATH=hits_1.parquet cargo test --release` also runs
-the tests on real data. If there is a release build of the CLI, the script converts the file
+With `hits_1.parquet`, `PROTIUM_PARQUET_PATH=hits_1.parquet cargo test --release --all-features`
+runs some of the tests on real data. If the program is already built, the script converts the file
 to `hits_1.protium` for the Arrow examples.
 
-## `clickbench.py` — memory, sizes and SQL queries
+## `clickbench.py`
 
-Prints the tables of `docs/PERFORMANCE.md` §2 and §3. Needs no Python packages:
+Measures how much memory `convert` needs, how large the files are, and how long SQL queries take.
+Needs no Python packages:
 
 ```bash
-cargo build --release --features cli,datafusion
 python3 scripts/clickbench.py hits_1.parquet
 ```
 
-## `without-pcodec.patch` — what pcodec contributes
+## `vortex_comparison.py`
 
-Replaces pcodec by deltas, split bytes and zstd, for measuring only. See the
-[guide](../docs/BENCHMARKS.md#8-without-pcodec).
+Compares Protium with Vortex, Parquet and Avro. All formats get the same table. Where sizes are
+measured, every Protium, Parquet and Vortex file is read back and compared with its input. The first
+argument says what to measure:
 
-## `donext_benchmark.sh` — real-data compression benchmark
-
-Runs an apples-to-apples compression comparison on a real telecom CSV:
-`csv.zst` vs `protium default` vs `protium optimized` vs `avro+zstd` /
-`avro+deflate`. Built around the **DoNext** open 5G/4G measurement dataset.
-
-### Easiest: `--fetch` (auto-download just the file it needs)
-
-The full DoNext set is ~4.8 GB, but the benchmark only needs one file —
-`H-Bahn/cell_data.csv` (~100 MB, the serving-cell Measurement-Report
-workload). `--fetch` gets exactly that file (kept in `target/donext/full/`,
-gitignored) and runs the benchmark on it:
+| Part | What it measures |
+|---|---|
+| `flat` | Sizes of the files of DoNext as plain tables, against Vortex and Parquet |
+| `nested` | Sizes of measurement reports: rows of the serving cell, each with a list of neighbour cells |
+| `small` | Sizes of many small files, with the schema inside and outside of the files |
+| `write` | Times for writing, against Vortex, with 1 and 8 threads |
+| `read` | Times for reading, against Vortex and Parquet: whole tables with 1 and 8 threads, and single rows |
+| `parquet` | Sizes against Parquet with the same compressor: zstd and lz4 with default encodings, and zstd with chosen encodings on both sides |
+| `parquet-speed` | Times for reading and writing, against Parquet with zstd and lz4, with default encodings and one thread |
 
 ```bash
-cargo build --release --features cli      # one-time
-scripts/donext_benchmark.sh --fetch        # downloads + benchmarks 100k rows
-scripts/donext_benchmark.sh --fetch 20000  # fewer rows = faster
+(cd python && maturin develop --release)       # pyprotium from this repository
+python3 scripts/vortex_comparison.py nested <DoNext directory>
 ```
 
-### Or point it at your own DoNext download
+## `drive_tests.py`
 
-The dataset is CC BY 4.0: <https://doi.org/10.17877/TUDODATA-2026-T6MYPO>.
-It is semicolon-separated CSV, split into `H-Bahn/`, `Mobile/`, `static/`
-× `{cell,neighboring,latency,datarate,iperf}_data.csv`. The `cell_data.csv`
-files are serving-cell Measurement Reports (RSRP / RSRQ / SINR / timestamp /
-GNSS — the MR-shaped workload); `neighboring_data.csv` is the neighbor table.
+Compares Protium with Parquet and Vortex on eight tables from four sources. Without an
+argument it takes the two in [`data/`](../data/README.md) and needs no download. It needs
+`pyprotium` too.
 
 ```bash
-cargo build --release --features cli
-scripts/donext_benchmark.sh /path/to/DoNext/H-Bahn/cell_data.csv 100000 ';'
+python3 scripts/drive_tests.py                          # two tables, from data/
+python3 scripts/drive_tests.py <dir>                    # all eight
+python3 scripts/drive_tests.py <dir> "Salzburg 4G"      # only this one
 ```
 
-Args: `--fetch [max_rows]`, or `<csv> [max_rows] [delimiter]` (delimiter
-defaults to `;`; max_rows defaults to 100000 with `--fetch`, whole file
-otherwise — 100k keeps `optimize-schema` fast).
+## `donext_benchmark.sh`
 
-The `avro+zstd` / `avro+deflate` rows model how 5G Measurement Reports are
-stored in production (Avro serialization, then the blob compressed). They
-require `python3` + `fastavro` (`pip install fastavro`); if absent, the
-script prints the other rows and notes the Avro rows were skipped.
+Compares the sizes of one CSV file as `csv.zst`, Protium and Avro. With `--fetch` it downloads the
+file `H-Bahn/cell_data.csv` of DoNext (100 MB) into `target/donext/full/` and measures its first
+100,000 rows:
 
-### Sample output (DoNext H-Bahn cell_data, 100k rows × 34 cols)
-
+```bash
+scripts/donext_benchmark.sh --fetch
+scripts/donext_benchmark.sh --fetch 20000             # fewer rows
+scripts/donext_benchmark.sh my.csv 100000 ','         # your own file: rows, separator
 ```
+
+Without the number of rows it takes the whole file. The separator is `;` by default. The rows for
+Avro need the Python package `fastavro` and are left out without it. The result for 100,000 rows of
+`H-Bahn/cell_data.csv`:
+
+```text
 format                          bytes     vs raw   vs csv.zst
 raw csv                      19697621      1.00x            -
 csv.zst (-3)                  4175073      4.72x        1.00x
 avro (deflate)                6105184      3.23x        0.68x
 avro (null)+zstd              5065593      3.89x        0.82x
-protium default                1653439     11.91x        2.53x
-protium optimized              1605892     12.27x        2.60x
+protium default                1661044     11.86x        2.51x
+protium optimized              1600679     12.31x        2.61x
 
 protium-optimized vs csv.zst:       +62%
 protium-optimized vs avro+zstd:     +68%
 round-trip verify (opt.protium):        OK
 ```
 
-## `donext_benchmark_all.sh` — comprehensive (all categories × types)
+"Avro + zstd" is how 5G measurement reports are often stored: Avro without compression, and then
+zstd over the whole file.
 
-Runs `donext_benchmark.sh` over **every** DoNext data CSV (H-Bahn / Mobile /
-static × cell / latency / iperf / datarate / neighboring) and prints one
-combined table — so you can see how protium fares across the whole dataset,
-not just `cell_data`.
+## `donext_benchmark_all.sh`
 
-```bash
-cargo build --release --features cli
-
-# Point it at a local DoNext download (the dir with H-Bahn/, Mobile/, static/):
-scripts/donext_benchmark_all.sh /path/to/DoNext 100000
-
-# …or let it download every *_data.csv first (388 MB, ~4.8 GB unpacked):
-scripts/donext_benchmark_all.sh --fetch-all 100000
-```
-
-Args: `<dataset_dir> [max_rows]` or `--fetch-all [max_rows]` (default 100000
-rows per file). The combined table prints to stdout and is saved to
-`target/donext-benchmark-all.md`. Results are in
-[`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.5.
-
-## `donext_format_comparison.py` — protium vs parquet vs orc vs zstd
-
-Writes the first N rows of every DoNext CSV as Protium (default and optimizer-chosen
-encodings), Parquet (pyarrow, zstd level 3), ORC (pyarrow, zstd), and `csv.zst`
-(raw zstd-3 baseline), all in a single row-group/stripe so the stripe size is
-identical across the three columnar formats. Prints a per-file table of
-compression ratios and Protium's size advantage vs Parquet/ORC.
+Runs `donext_benchmark.sh` for all 11 tables of DoNext and prints one table, which is also written
+to `target/donext-benchmark-all.md`:
 
 ```bash
-cargo build --release --features cli
-pip install -r scripts/requirements.txt     # there is no ORC writer in Rust
-python3 scripts/donext_format_comparison.py /path/to/DoNext 100000
+scripts/donext_benchmark_all.sh <DoNext directory> 100000
+scripts/donext_benchmark_all.sh --fetch-all 100000       # downloads DoNext before, 388 MB
 ```
 
-Args: `<dataset_dir> [n_rows=100000]`. Parquet and Protium use zstd level 3. pyarrow's ORC
-writer does not expose a zstd level, so the ORC column uses Apache ORC's default level.
-Results are in [`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.5.
+The number of rows per file is 100,000 if it is left out.
 
-## `vortex_comparison.py` — protium vs Vortex, Parquet and Avro
+## `donext_format_comparison.py`
 
-Compares sizes on the DoNext files as flat tables (`flat`), on nested
-Measurement Reports built from the serving-cell and neighbour tables (`nested`),
-and on many small files with the schema inside and outside the file (`small`).
-`write` and `read` compare times with the same number of threads for all formats.
-`parquet` and `parquet-speed` compare Protium and Parquet with the same compressor, zstd
-or lz4, and with default or chosen encodings on both sides.
-Results are in
-[`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.4 and §1.6.
+Writes the first rows of every table of DoNext as Protium, Parquet, ORC and `csv.zst`, with one
+stripe or row group in every file, and prints the sizes:
 
 ```bash
-cargo build --release --features cli
-pip install -r scripts/requirements.txt
-(cd python && maturin develop --release)       # pyprotium from this repository
-python3 scripts/vortex_comparison.py nested /path/to/DoNext
+python3 scripts/donext_format_comparison.py <DoNext directory> 100000
 ```
 
-## `drive_tests.py` — other 4G/5G tables
+Protium and Parquet use zstd level 3. pyarrow cannot set the level for ORC, so ORC has the default
+of its library.
 
-Compares Protium with Parquet and Vortex on eight tables from four sources. Without an
-argument it takes the two in [`../data/`](../data/README.md) and needs no download. Results
-are in [`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.7.
+## `without-pcodec.patch`
 
-```bash
-python3 scripts/drive_tests.py                          # two tables, from data/
-scripts/fetch-fixtures.sh --drive-tests <dir>
-python3 scripts/drive_tests.py <dir>                    # all eight
-python3 scripts/drive_tests.py <dir> "Salzburg 4G"      # only this one
-```
+Replaces pcodec by deltas, split bytes and zstd, for measuring only. The
+[benchmark guide](../docs/BENCHMARKS.md#8-without-pcodec) says how to use it.
 
 ## `csv_to_avro.py`
 
-Helper used by the benchmark to encode a CSV as Avro, mirroring a
-protium-inferred schema (so the comparison uses identical logical types).
-Requires `fastavro`. Standalone usage:
+Writes a CSV file as Avro, once with deflate and once without compression, with the types of a
+Protium schema:
 
 ```bash
-python3 scripts/csv_to_avro.py <input.csv> <protium_schema.json> <out_prefix> [delimiter]
+protium infer-schema data.csv --out data.schema.json
+python3 scripts/csv_to_avro.py data.csv data.schema.json <output prefix> ','
 ```

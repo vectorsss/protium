@@ -6,8 +6,8 @@
 //!
 //! # Supported column types
 //!
-//! Primitives (`I8`..`U64`, `F32`, `F64`), `Utf8`, `Binary`, `Date`, `Datetime`,
-//! `Decimal128`, and `Dictionary` and `Nullable` of these.
+//! All but `Struct`, `List`, `Map` and `Union`, and also `Dictionary` and `Nullable` of the
+//! supported ones. For `Binary` there are only the equality filters below.
 //! For every supported type the "meaningful" physical leaf is selected:
 //!
 //! | Logical type | Leaf used for min/max |
@@ -27,7 +27,7 @@
 //! # Equality filters
 //!
 //! `=` and `IN` also consult the per-stripe [`ContainmentFilter`]s, for every
-//! supported type except decimals. They are read from the
+//! supported type except booleans and decimals. They are read from the
 //! file the first time a query compares the column and kept for later queries.
 
 use std::collections::{HashMap, HashSet};

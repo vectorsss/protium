@@ -93,14 +93,8 @@ use super::row_view::RowView;
 /// in the resulting `Schema`. Nested Avro records become
 /// [`LogicalType::Struct`] values inside their parent column's type.
 ///
-/// Default encoding pipelines are assigned based on type:
-/// * Integer types (`int`, `long`, `boolean`): `delta → leb128 → zstd`
-///   (except `U8`/boolean which skips `delta`: `leb128 → zstd`).
-/// * Floating-point types (`float`, `double`): `gorilla → zstd`.
-/// * String and binary (`string`, `bytes`, `fixed`): `delta → leb128 → zstd`
-///   for offsets, `zstd` for data.
-/// * Composite headers (list offsets, map offsets, nullable present bitmaps,
-///   union tags): chosen per the inner column's physical type.
+/// Every column gets the [default encodings](crate::schema::encodings::default_encodings)
+/// of its type.
 ///
 /// # Errors
 ///
@@ -745,22 +739,7 @@ fn avro_variant_name(v: &serde_json::Value) -> String {
 /// and a [`HashMap`] of column name → [`LogicalColumn`] with the data for all
 /// rows.
 ///
-/// # Avro → Protium type mapping
-///
-/// | Avro type | Protium `LogicalType` |
-/// |---|---|
-/// | `record` | `Struct { fields }` |
-/// | `array` | `List { inner }` |
-/// | `map` | `Map { key: Utf8, value }` |
-/// | `["null", T]` / `[T, "null"]` | `Nullable { inner: T }` |
-/// | `["null", A, B, ...]` | `Nullable { inner: Union { variants } }` |
-/// | `[A, B, ...]` (no null) | `Union { variants }` |
-/// | `boolean` | `Bool` |
-/// | `int` / `long` | `Primitive(I32 / I64)` |
-/// | `float` / `double` | `Primitive(F32 / F64)` |
-/// | `bytes` / `fixed` | `Binary` |
-/// | `string` / `enum` | `Utf8` |
-/// | logical types | base physical type (metadata dropped) |
+/// The tables in the [module documentation](self) say which type becomes which.
 ///
 /// # Errors
 ///
@@ -817,19 +796,9 @@ pub fn read_avro_schema<P: AsRef<Path>>(path: P) -> Result<Schema> {
 
 /// Read an Avro Object Container Format (`.avro`) file in chunks.
 ///
-/// Invokes `on_chunk` once per chunk of up to `chunk_rows` records with a
-/// `(schema, columns)` pair.  The schema is the same for every chunk; only the
-/// column data differs.  This keeps peak memory proportional to
-/// `chunk_rows × column_count` rather than the full file size.
-///
-/// The returned schema is the Protium schema derived from the Avro writer
-/// schema embedded in the OCF header.
-///
-/// # Fallback
-///
-/// Unlike CSV/JSON, Avro already reads one record at a time internally (the
-/// library buffers one OCF *block* ≈ a few KB–few MB, not the whole file),
-/// so this function provides genuine streaming without an in-memory fallback.
+/// Calls `on_chunk` with the columns of up to `chunk_rows` records at a time, so that only
+/// these are in memory and not the whole file. Returns the schema of the file, which
+/// [`read_avro_schema`] gives before any records are read.
 ///
 /// # Errors
 ///

@@ -78,7 +78,7 @@ pub enum ProtiumError {
         reason: String,
     },
 
-    /// A file-format-level error (bad magic, truncated file, CRC mismatch, etc.).
+    /// A file-format-level error (bad magic, unknown version, truncated file, etc.).
     #[error("file format: {0}")]
     Format(String),
 
@@ -86,7 +86,7 @@ pub enum ProtiumError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// JSON serialisation or deserialisation error (schema / footer parsing).
+    /// JSON serialisation or deserialisation error (schemas).
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
 }

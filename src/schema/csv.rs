@@ -1,6 +1,6 @@
 //! CSV → Protium [`crate::Schema`] type inferrer.
 //!
-//! # Feature flag: `csv`
+//! # Feature flag: `schema-csv`
 //!
 //! ```toml
 //! protium = { version = "0.1", features = ["schema-csv"] }

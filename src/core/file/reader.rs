@@ -782,10 +782,9 @@ impl<R: Read + Seek> ProtiumReader<R> {
     /// Returns the `dst` sink (like
     /// [`ProtiumWriter::finish`](crate::ProtiumWriter::finish)).
     ///
-    /// **Zero-copy**: the already-encoded leaf bytes are copied verbatim — no
-    /// coder runs, and each leaf's stored CRC32C, min/max, null-count and
-    /// filters are reused from the source file (they cannot change when the
-    /// bytes don't). Only the byte offsets are recomputed.
+    /// The encoded bytes are copied as they are, so no coder runs. Checksums,
+    /// smallest and largest values, null counts and filters stay the same too.
+    /// Only the byte offsets are new.
     /// The columns of a group stay in it, also when only some of them are kept.
     /// Every leaf's CRC is re-checked against the source footer during the copy,
     /// so corruption surfaces here rather than being propagated. Works for every

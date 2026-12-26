@@ -5,8 +5,8 @@
 > It is here so that the description of [`.protium` files](../FORMAT.md#pcodec) is complete.
 > `.protium` files use the wrapped format, never the standalone one.
 >
-> Changed here: this note, two pictures left out, and what a decoder needs but the original
-> does not say. These additions are marked with **Added**, and were taken from pco's source.
+> Changed here: this note, two pictures left out, a link corrected, and what a decoder needs but
+> the original does not say. These additions are marked with **Added**, and were taken from pco's source.
 > `python/tests/pco_reader.py` is a small decoder of the wrapped format that does what this
 > text says, without pco.
 
@@ -18,7 +18,7 @@ Bit packing a component is completed by filling the rest of the byte with 0s.
 
 Let `dtype_size` be the number type's number of bits.
 A "raw" value for a number is a `dtype_size` value that maps to the number
-via [its `from_unsigned` function](#Modes).
+via [its `from_unsigned` function](#modes).
 
 ## Version Compatibility
 

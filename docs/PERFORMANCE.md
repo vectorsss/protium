@@ -10,8 +10,8 @@ explains where to get the data and which command makes which table.
 > for each column on both sides, it is 46 % (32 to 57 %) and 13 %. Protium is also smaller
 > than Vortex `compact` on every DoNext file (median 18 %). Reading takes 0.7 to
 > 1.1 times the CPU time of Parquet with zstd, and 0.9 to 1.4 times with lz4. On eight 4G/5G
-> tables from four other sources the files are 28 to 63 % smaller than Parquet with zstd
-> (§1.7).
+> tables from [four other sources](#drive-tests-from-four-other-sources) the files are 28 to
+> 63 % smaller than Parquet with zstd.
 
 ## How the comparisons are made
 
@@ -26,12 +26,14 @@ explains where to get the data and which command makes which table.
   `compact` always chooses encodings by itself.
 - **Every format with the encodings it has.** Vortex `compact` uses pcodec for numbers, as
   Protium does. Parquet has no pcodec, so its numbers get the best of dictionary, delta and
-  byte stream split. §1.4 also shows how much of the difference is due to pcodec. Parquet's
-  newer encoding for floats, ALP, stores decimal numbers as integers too. It is missing
-  here, because pyarrow 27 cannot write it. Parquet has data pages 1.0, because pyarrow 27
-  makes files that are up to 4 % larger with its default, 2.0.
+  byte stream split. [Without pcodec](#without-pcodec) shows how much of the difference is due
+  to it. Parquet's newer encoding for floats, ALP, stores decimal numbers as integers too. It
+  is missing here, because pyarrow 27 cannot write it. Parquet has data pages 1.0, because
+  pyarrow 27 makes files that are up to 4 % larger with its default, 2.0.
 - **The same data**, the same number of rows per stripe and row group, and the same number
-  of threads. For §1.4 and §1.6 every file is read back and compared with its input.
+  of threads. Under [Against Parquet](#against-parquet) and [Against Vortex](#against-vortex),
+  every Protium, Parquet and Vortex file whose size is given is read back and compared with its
+  input.
 
 The numbers in a Protium file are mostly stored with pcodec and `decimal_float`, which
 need no further compressor. zstd or lz4 only follow for texts, dictionaries and similar
@@ -48,9 +50,9 @@ columns. That is why the choice between them changes little on measurements.
 | Dataset | ClickBench `hits_1.parquet`, 1 M rows × 105 flat columns |
 | `protium` features | `cli,datafusion` |
 
-## 1. Compression ratios — Protium vs Parquet vs pure zstd / lz4
+## All formats on web analytics
 
-At 100,000 rows × 105 columns, all with default encodings unless it says optimized:
+ClickBench, 100,000 rows × 105 columns, all with default encodings unless it says optimized:
 
 | Format | none | zstd-3 | lz4 | snappy |
 |---|---:|---:|---:|---:|
@@ -62,7 +64,7 @@ At 100,000 rows × 105 columns, all with default encodings unless it says optimi
 | ndjson | 249.78 | 14.99 | | |
 
 Sizes in MB. Avro with deflate takes 15.90 MB. The Parquet files here are written by the
-Rust library, those in §1.4 by pyarrow.
+Rust library, those in the next section by pyarrow.
 
 - With zstd Protium is 17 % smaller than Parquet, with lz4 15 %.
 - The optimizer saves another 9 to 10 %, nearly all of it by storing columns that repeat
@@ -70,9 +72,10 @@ Rust library, those in §1.4 by pyarrow.
 - lz4 instead of zstd makes the files 37 to 38 % larger. Here most columns are texts and
   small integers.
 - Stripes of 10,000 rows cost 5 to 8 %. In return, queries can skip more.
-- In catalog mode a file is about 1 KB smaller, because the schema is stored elsewhere.
+- With [`--catalog`](CLI.md#catalog) a file is about 1 KB smaller, because the schema is stored
+  elsewhere.
 
-## 1.4 Protium vs Parquet with the same compressor
+## Against Parquet
 
 The first 100,000 rows of each table (or all, if it has fewer), sizes in MB. Parquet is
 written by pyarrow with one row group:
@@ -95,7 +98,9 @@ written by pyarrow with one row group:
 "Encodings chosen by size" is the smallest of dictionary, plain, delta and byte stream
 split for every column of the Parquet file, and Protium's optimizer.
 
-**Without pcodec.** Parquet does not have pcodec. To see what that means, every use of
+### Without pcodec
+
+Parquet does not have pcodec. To see what that means, every use of
 pcodec in Protium was replaced by what Parquet has too: deltas, bytes split by their
 place, and zstd-3, whichever is smallest
 ([`scripts/without-pcodec.patch`](../scripts/without-pcodec.patch)). Protium files are
@@ -113,7 +118,9 @@ chosen ones. Far more comes from `decimal_float`, which stores the digits of dec
 instead of their binary fractions: without that too, the median with default encodings falls
 from 47 to 20 % (range -2 to 80 %). ClickBench has no floats.
 
-**Speed.** CPU time with one thread and default encodings, for the first 1 M rows of each
+### Speed
+
+CPU time with one thread and default encodings, for the first 1 M rows of each
 table, and 500,000 rows of the measurement reports and of ClickBench:
 
 | table | compressor | Parquet: MB | read, ms | write, s | Protium: MB | read, ms | write, s |
@@ -141,7 +148,7 @@ table, and 500,000 rows of the measurement reports and of ClickBench:
 - On measurements, lz4 therefore has no advantage in Protium. On ClickBench it reads 10 %
   faster, for files that are 57 % larger.
 
-## 1.5 DoNext 5G/4G — vs csv.zst, Avro and ORC
+## Against csv.zst, Avro and ORC
 
 **DoNext** (TU Dortmund, doi:10.17877/TUDODATA-2026-T6MYPO, version 2, CC BY 4.0) holds
 5G/4G measurements as semicolon-separated CSV. "Avro + zstd" models how such reports are
@@ -165,17 +172,18 @@ each file (or all, if it has fewer), sizes in MB:
 
 - With its default encodings, Protium is the smallest on all 11 files: 44 to 86 % smaller
   than `csv.zst`, 51 to 80 % than Avro + zstd, 37 to 71 % than ORC. For Parquet see
-  §1.4. The optimizer saves another 1 to 28 % (median 4 %).
-- Most of the difference comes from floating-point columns (see §1.6).
+  [above](#against-parquet). The optimizer saves another 1 to 28 % (median 4 %).
+- Most of the difference comes from floating-point columns (see [Against Vortex](#against-vortex)).
 - pyarrow does not let ORC's level of zstd be set, so ORC has the default of its library.
 
-## 1.6 DoNext — vs Vortex
+## Against Vortex
 
 [Vortex](https://github.com/vortex-data/vortex) is the closest competitor on
 file size: its `compact` profile, like Protium, uses pcodec for numbers and zstd
 for text. Its `default` profile uses neither. Measured with `vortex-data` 0.99.0, 100 k rows
-per Protium stripe and Parquet row group. All formats get the same Arrow table,
-and every file is read back and compared with it.
+per Protium stripe and Parquet row group. All formats get the same Arrow table.
+
+### Plain tables
 
 **Protium is smaller on all 11 files.** First 100 k rows of each file, sizes
 in MB:
@@ -205,7 +213,9 @@ Most of the lead comes from floating-point columns. Loggers print numbers as dec
 text, often with six significant digits, and `decimal_float` stores those digits
 instead of the binary fraction. Averages repeat, so they go into dictionaries.
 
-**Measurement Reports** (nested): 500,000 serving-cell rows from `Mobile`, each
+### Measurement reports
+
+A nested table: 500,000 serving-cell rows from `Mobile`, each
 with the list of neighbour cells from the same scan (410,962 in total):
 
 | format | MB | vs vortex compact |
@@ -220,7 +230,9 @@ with the list of neighbour cells from the same scan (410,962 in total):
 "Avro + zstd-3" is how such reports are commonly stored; Protium needs 71 % less
 space.
 
-**Reading.** Wall time / CPU time in milliseconds for reading a whole table into Arrow,
+### Reading
+
+Wall time / CPU time in milliseconds for reading a whole table into Arrow,
 first 1 M rows of each file and 500,000 rows of the nested table. "One row" is the wall time
 for a single row with all its columns, on average for 20 random ones:
 
@@ -248,14 +260,16 @@ for a single row with all its columns, on average for 20 random ones:
 | measurement reports | protium optimized | 6.89 | 84 / 84 | 17 / 101 | 3.1 |
 
 - With one thread, optimized Protium takes 0.8 to 1.2 times the CPU time of Vortex
-  `compact`. For Parquet see §1.4.
+  `compact`. For Parquet see [above](#speed).
 - Vortex uses more than one thread even when limited to one, so its wall time is lower
   there.
 - For a single row, Protium reads one page of 16,384 rows in every column, and what the
   pages of a column share. It decodes numbers up to the row, and texts of the whole page.
   Vortex is 1.3 to 2.7 times as fast. pyarrow reads a whole row group of a Parquet file.
 
-**Writing.** Wall time / CPU time in seconds, with the same number of threads for
+### Writing
+
+Wall time / CPU time in seconds, with the same number of threads for
 both formats, first 1 M rows of each file and 500,000 rows of the nested table:
 
 | table | MB in memory | threads | vortex default | vortex compact | protium default | protium, schema given | protium optimized |
@@ -278,7 +292,9 @@ both formats, first 1 M rows of each file and 500,000 rows of the nested table:
   encodings once with `pyprotium.optimize_schema` and pass them as `schema`.
 - Vortex `default` uses more than one thread even when limited to one.
 
-**Many small files**, average bytes per file. The same nested table is cut into files
+### Many small files
+
+Average bytes per file. The same nested table is cut into files
 of the given number of rows. Protium has encodings that were chosen once, beforehand. The
 last three columns keep the schema outside the file:
 
@@ -299,9 +315,15 @@ last three columns keep the schema outside the file:
   embedded schema is compressed. It is also not unique to Protium: Vortex can leave
   its schema out too (`exclude_dtype` in Rust). Its Python package cannot, so that
   column subtracts the size of the schema from the file.
-- With 100 rows per file, Avro + zstd is smaller than every columnar format.
+- The first rows of the 11 DoNext tables, converted with the default encodings, against the same CSV
+  file with `zstd -3`: with 100 rows, Protium is 1.7 to 2.3 times as large, with 300 rows 0.7 to 2.0
+  times (median 1.0), with 500 rows 0.6 to 1.2 times (0.75), and with 1,000 rows 0.45 to 0.85 times
+  (0.56).
+- With 100 rows per file, Avro + zstd is smaller than every columnar format. For even fewer rows, a
+  dictionary made with `zstd --train` helps: rows of two DoNext tables as CSV, JSON and Avro got 18
+  to 38 % smaller with it in batches of 10 rows, and 10 to 19 % in batches of 32.
 
-## 1.7 Drive tests from four other sources
+## Drive tests from four other sources
 
 Eight tables of 4G/5G measurements from the TU Wien, Salzburg Research, University College
 Cork (UCC) and the Technical University of Denmark (DTU).
@@ -319,10 +341,12 @@ and row group, sizes in MB:
 | DTU 4G | 22,877 × 28 | 0.76 | 0.40 | **47 %** | 0.91 | 0.40 | **56 %** | 0.64 | 0.32 | **49 %** |
 | UCC, simulated 4G | 196,000 × 15 | 1.98 | 1.21 | **39 %** | 2.25 | 1.21 | **46 %** | 1.82 | 1.16 | **36 %** |
 
-**Without pcodec.** All three comparisons above have pcodec in the Protium files, for numbers;
+### Drive tests without pcodec
+
+All three comparisons above have pcodec in the Protium files, for numbers;
 zstd or lz4 only follow for texts and dictionaries. Protium is smaller than Parquet by, median
-and range, if pcodec is replaced as in §1.4, and if floats are also stored as they are instead
-of their decimal digits:
+and range, if pcodec is replaced as [above](#without-pcodec), and if floats are also stored as
+they are instead of their decimal digits:
 
 | compared with Parquet | Protium | without pcodec | also without `decimal_float` |
 |---|---:|---:|---:|
@@ -334,7 +358,9 @@ With chosen encodings, the files are 3 to 14 % larger without pcodec (median 9 %
 encodings it is not always the better choice: the two tables of phones in Vienna are 16 and 3 %
 smaller without it.
 
-Against Vortex `compact`, sizes in MB, and CPU time in milliseconds for reading a whole table
+### Drive tests against Vortex
+
+Sizes in MB, and CPU time in milliseconds for reading a whole table
 into Arrow with one thread:
 
 | table | Vortex compact | Protium default | Protium optimized | optimized smaller by | read: Parquet zstd-3 | Protium zstd-3 | Parquet lz4 | Protium lz4 | Vortex compact | Protium optimized |
@@ -356,7 +382,8 @@ into Arrow with one thread:
   AMD EPYC 7642. There, the system needs a good part of the time to clear new memory. pyarrow
   keeps its memory for the next read. Protium gives it back, but asks for pages of 2 MB, which
   take less time. Vortex gets pages of 4 KB again for every read. In the last column, the C
-  library keeps the memory, which helps Vortex most, see [`BENCHMARKS.md`](BENCHMARKS.md) §10.
+  library keeps the memory, which helps Vortex most, see the
+  [benchmark guide](BENCHMARKS.md#10-if-your-numbers-differ).
 
   | reading on the server, times as long, median and range | for every x86-64 CPU | with AVX2 | with AVX2, memory kept |
   |---|---:|---:|---:|
@@ -376,22 +403,23 @@ into Arrow with one thread:
   | DTU 4G | 5 | 7 | 8 | 22 | 4 | 5 | 5 |
 
   Wheels of the Python package contain both libraries and choose by the CPU. For other builds,
-  see [the README](../README.md#faster-builds-for-x86-64).
+  see the [command line guide](CLI.md#faster-builds-for-x86-64).
 - Protium was developed with some of these tables too: it knows the times of UCC, such as
   `2017.12.14_17.49.58`, and Vienna's columns that describe a cell were an example for storing
   columns that repeat together as one table.
 
-## 2. SQL query latency — DataFusion via `protium sql`
+## SQL queries
 
-Wall time of the whole command in milliseconds, median of 10 runs. Starting the program and
+Wall time of the whole command `protium sql` in milliseconds, on 1 M rows of ClickBench,
+median of 10 runs. Starting the program and
 planning a query takes 9 of them:
 
 | Query | 8 stripes (default) | 100 stripes | 1 stripe | What it reads |
 |---|---:|---:|---:|---|
 | `SELECT count(*) FROM hits` | 9 | 10 | 10 | only the footer |
 | `SELECT max(EventTime), min(EventTime) FROM hits` | 10 | 10 | 10 | only the footer and statistics |
-| `SELECT WatchID, EventTime FROM hits LIMIT 5` | 10 | 10 | 10 | one page of two columns |
-| `SELECT * FROM hits LIMIT 5` | 30 | 29 | 47 | one page of all 105 columns |
+| `SELECT WatchID, EventTime FROM hits LIMIT 5` | 10 | 10 | 10 | two columns: one page per thread |
+| `SELECT * FROM hits LIMIT 5` | 30 | 29 | 47 | all 105 columns: one page per thread |
 | `… count(*) … WHERE EventTime > 9999999999` | 10 | 11 | 10 | statistics: no stripe can match |
 | `… count(*) … WHERE RegionID = 9999999` | 11 | 11 | 10 | statistics: no stripe can match |
 | `… count(*) … WHERE EventTime > 1373893800` | 13 | 13 | 19 | one column; 22 % of the rows match |
@@ -405,8 +433,8 @@ planning a query takes 9 of them:
   but the footer and the statistics.
 - **Filters are read first.** Stripes whose minimum and maximum rule out a match are not
   read at all. In the others, the columns of the filter are read first, and further columns
-  only in pages with a match. That is why a single row with all 105 columns takes little
-  longer than one with two.
+  only in pages with a match. That is why a single row with all 105 columns takes only about
+  twice as long as one with two.
 - **A query uses as many threads as the session wants**, each with one stripe at a time. A
   file with a single stripe is read by one thread.
 - **Bloom filters help little here.** They let a lookup skip whole stripes, but on this file
@@ -414,10 +442,10 @@ planning a query takes 9 of them:
   `--bloom WatchID,UserID,URLHash` add 2.2 MB to a file of 101.6 MB. They pay off for files
   with many more rows.
 
-## 3. Memory and size by rows per stripe
+## Memory and size by rows per stripe
 
-`convert` reads and writes one stripe after the other, so its memory depends on the rows
-per stripe and not on the file:
+`convert` reads a Parquet file and writes one stripe after the other, so its memory depends on
+the rows per stripe and not on the file:
 
 | `--stripe-rows` | Peak RSS | Wall-clock | File |
 |---|---:|---:|---:|
@@ -433,9 +461,10 @@ More rows per stripe do not always give a smaller file: encodings that adapt to 
 such as dictionaries, start again with every stripe.
 
 With one stripe all rows must fit in memory, here about 15 times the size of the Parquet
-file. JSON files that are one large array are always read as a whole.
+file. CSV and JSON files are first read as a whole to find the types, unless `--schema` has
+them. A JSON file that is one large array is always read as a whole.
 
-## 4. Standalone codec API
+## Single arrays
 
 ```rust
 use protium::{ColumnData, compress, decompress};
@@ -462,7 +491,7 @@ Sizes with the default pipelines, 10,000 values of 8 bytes (80,000 bytes) each:
 | measurements with two decimals, 300 different ones in random order (f64) | `decimal_float` | 10.4 KB | 7.7 × |
 | random u64 | `pcodec` | 80 KB | 1 × |
 
-## 5. File-format overhead reference
+## Size of the metadata
 
 For a 1 M-row × 105-column `.protium` file with default writer settings:
 
@@ -471,18 +500,17 @@ For a 1 M-row × 105-column `.protium` file with default writer settings:
 | Schema header (zstd-compressed JSON) | 1.1 KB | < 0.01 % | `METADATA_ZSTD_LEVEL = 3` |
 | Body (encoded column data) | 97.1 MB | > 99 % | Per-column pipeline output |
 | Footer and metadata blocks | 86 KB; 67 KB with one stripe, 0.27 MB with 100 | < 0.3 % | Where the pages are, minima, maxima and small sets of distinct values |
-| Per-stripe min/max stats | included in footer | — | a few bytes per leaf |
-| Per-stripe distinct values | included in footer | — | At most 256 values and 8 KB of text per column per stripe |
-| Bloom filters | 0 by default | — | Opt-in per column; ~1.2 bytes per distinct value per stripe, outside the footer |
+| Per-stripe min/max stats | included above | — | a few bytes per leaf |
+| Per-stripe distinct values | included above | — | At most 256 values and 8 KB of text per column per stripe |
+| Bloom filters | 0 by default | — | Opt-in per column; ~1.2 bytes per distinct value per stripe, between the data and the metadata |
 
-`protium stats --no-values` on the file with 100 stripes takes 10 ms: sizes, minima and
-maxima come from the footer. Only files without statistics are read completely.
+`protium stats` on the file with 100 stripes takes 13 ms: sizes, minima and maxima come from the
+metadata. Data is only read for columns without statistics.
 
-## 6. Known limitations / where protium is slow
-
-Honest accounting of where the current implementation underperforms:
+## Limits
 
 - **All coders are scalar.** Bit-packing with SIMD instructions (the TurboPFor family) is not
   implemented.
-- **Single rows** take longer than with Vortex, because pages are larger (§1.6).
-- **No external storage backend.** Local filesystem only; `object_store` (S3 / GCS) is a follow-up.
+- **Single rows** take longer than with Vortex, because pages are larger ([times](#reading)).
+- **Only local files.** The program cannot open files in S3 or similar stores. The library reads
+  everything that has `Read` and `Seek`.

@@ -9,8 +9,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 ## [Unreleased]
 
 ### Changed
-- Reading takes 8 to 14 % less CPU time with default encodings. Bits are unpacked faster, and
-  the pages of a column are decoded into one buffer. The files stay the same.
+- Reading takes 5 to 15 % less CPU time with default encodings (nine tables). Bits are unpacked
+  faster, and the pages of a column are decoded into one buffer. The files stay the same.
 - On Linux, the first read of a table in Python takes 19 to 42 % less CPU time (four tables).
   Numbers are decoded straight into the arrays, whose memory comes in large blocks with pages
   of 2 MB. The process needs no more memory than before, and gives nearly all of it back.
@@ -18,13 +18,14 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   that is needed, not to the end of the page.
 - The CLI is half as large: 58 instead of 114 MB with SQL, and 8 MB without.
 - The repository is at <https://github.com/protium-data/protium>. The old address leads there.
-- The supported systems are Linux and macOS, on x86-64 and ARM. Windows is not tested, and
-  there are no Python wheels for it.
+- The supported systems are Linux and macOS, on x86-64 and ARM. Windows is not supported.
+- The README is short. [`docs/CLI.md`](docs/CLI.md) describes the program, and
+  [`docs/LIBRARY.md`](docs/LIBRARY.md) the library. The help of the program is easier to read.
 
 ### Added
-- Python wheels for x86-64 contain a second library for CPUs with AVX2, which reads about 20 %
-  faster. `import pyprotium` chooses the right one.
-- The README says how to compile the CLI and your own programs for CPUs with AVX2.
+- Python wheels for x86-64 contain a second library for CPUs with AVX2, which can read about 20 %
+  faster, depending on the data. `import pyprotium` chooses the right one.
+- The guides say how to compile the CLI and your own programs for CPUs with AVX2.
 - `BlockCoder::decode_joined`, `decode_into` and `decode_start`, which a coder can implement to
   save copies, or to stop early.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
