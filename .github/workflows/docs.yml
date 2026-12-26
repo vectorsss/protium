@@ -30,6 +30,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
+        id: rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Restore the cache of the tests
@@ -39,9 +40,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-${{ steps.rust.outputs.cachekey }}-
 
       - name: Programs in the README and the library guide
         run: cargo test --all-features --doc

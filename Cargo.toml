@@ -11,20 +11,15 @@ readme = "README.md"
 repository = "https://github.com/protium-data/protium"
 keywords = ["compression", "columnar", "parquet", "datafusion", "arrow"]
 categories = ["compression", "encoding", "database-implementations"]
-# Skip large data fixtures and the python/duckdb subtrees from the published
-# crate tarball. The crate is the Rust library + CLI; bindings live in their
-# own subdirs and are not on crates.io.
+# The crate is the library and the program. The Python package and the DuckDB extension are
+# not on crates.io.
 exclude = [
-    "hits_1.parquet",
-    "hits_1.protium",
-    "python/",
-    "duckdb/",
-    "plan_backup/",
     ".github/",
-    "scripts/",
-    "target/",
     "/data/",
-    "tests/measurements.rs",
+    "/duckdb/",
+    "/python/",
+    "/scripts/",
+    "/tests/measurements.rs",
 ]
 
 # docs.rs shows the optional modules too.
