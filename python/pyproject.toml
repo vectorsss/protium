@@ -55,6 +55,10 @@ before-build = "pip install maturin && python {package}/build_avx2.py --release"
 test-requires = ["pytest", "pyarrow>=14", "pandas>=1.5"]
 test-command = "pytest {project}/python/tests -q"
 
+[tool.cibuildwheel.macos]
+# The oldest version that Rust supports on x86-64. On ARM, cibuildwheel takes 11.0 instead.
+environment = { MACOSX_DEPLOYMENT_TARGET = "10.12" }
+
 [tool.cibuildwheel.linux]
 # A Rust toolchain must exist inside the manylinux/musllinux container.
 before-all = "curl -sSf https://sh.rustup.rs | sh -s -- -y"
