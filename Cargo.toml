@@ -3,6 +3,8 @@ name = "protium"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
+# `benches/datasets.rs` is a part of the others and no program.
+autobenches = false
 license = "MIT"
 description = "Columnar compression framework with a typed coder pipeline, JSON-driven schemas, a versioned .protium file format, and a DataFusion TableProvider for SQL queries on .protium files."
 readme = "README.md"
@@ -109,10 +111,15 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 codegen-units = 1
 strip = true
 
+# The unit tests do not know the options of criterion, so `cargo bench` leaves them out.
+[lib]
+bench = false
+
 [[bin]]
 name = "protium"
 path = "src/main.rs"
 required-features = ["cli"]
+bench = false
 
 [[example]]
 name = "datafusion_smoke"
@@ -136,4 +143,28 @@ harness = false
 
 [[bench]]
 name = "slice"
+harness = false
+
+# These print tables.
+[[bench]]
+name = "avro_5g_mr_report"
+harness = false
+required-features = ["schema-avro"]
+
+[[bench]]
+name = "compression_report"
+harness = false
+
+[[bench]]
+name = "format_comparison_report"
+harness = false
+required-features = ["cli"]
+
+[[bench]]
+name = "sqlite_comparison_report"
+harness = false
+required-features = ["datafusion"]
+
+[[bench]]
+name = "starrocks_report"
 harness = false

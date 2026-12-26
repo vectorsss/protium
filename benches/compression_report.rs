@@ -6,8 +6,7 @@
 //! protium ratio for datasets where we have a principled lower bound —
 //! these catch regressions without depending on exact numbers.
 //!
-//! Run with `cargo test --test compression_report -- --nocapture` to see
-//! the tables on stdout.
+//! Run with `cargo bench --bench compression_report`.
 
 use std::fmt::Write as _;
 use std::io::{Read, Write as _};
@@ -1073,8 +1072,7 @@ fn write_decode_throughput_table(out: &mut String, rows: &[Row]) {
 // The test
 // ===========================================================================
 
-#[test]
-fn compression_report_10k_and_100k() {
+fn main() {
     let mut report = String::new();
     writeln!(&mut report, "# protium compression report").unwrap();
     writeln!(
@@ -1093,8 +1091,7 @@ fn compression_report_10k_and_100k() {
         \nNumbers are medians of multiple iterations.\
         \n\n**Every entry is round-trip verified** — encode then decode is\
         \nasserted byte- (or value-) identical to the input before the timing\
-        \nloop runs. A broken coder would fail the test rather than silently\
-        \nproduce pretty numbers.\n"
+        \nloop runs.\n"
     )
     .unwrap();
 

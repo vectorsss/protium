@@ -33,15 +33,9 @@
 //! External formats are verified non-empty (the writer did not error).
 //!
 //! Run:
-//!   cargo test --test format_comparison_report --release --all-features -- --nocapture
+//!   cargo bench --features cli --bench format_comparison_report
 //!
 //! Output: stdout + target/format-comparison.md
-
-#![cfg(all(
-    feature = "schema-csv",
-    feature = "schema-json",
-    feature = "schema-parquet"
-))]
 
 use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
@@ -67,7 +61,7 @@ use protium::{
 
 const DEFAULT_MAX_ROWS: usize = 10_000;
 
-/// Row cap for the report. Default 10k keeps the test under ~5 minutes.
+/// Row cap for the report. The default is 10,000.
 /// Override with `PROTIUM_REPORT_MAX_ROWS=1000000` (or any value) to measure
 /// the full dataset. Set to e.g. `usize::MAX` for "no cap" (use file's row count).
 fn max_rows() -> usize {
@@ -1832,11 +1826,10 @@ fn rust_version() -> String {
 }
 
 // ---------------------------------------------------------------------------
-// THE TEST
+// The report
 // ---------------------------------------------------------------------------
 
-#[test]
-fn format_comparison_report() {
+fn main() {
     let dataset = load_dataset();
     eprintln!(
         "Dataset: {} (row_count={}, col_count={})",
@@ -2331,96 +2324,6 @@ fn format_comparison_report() {
             fmt_bytes(multi),
             pct,
         ));
-    }
-
-    // ---- New isolation bullets ----
-
-    // 1. What does protium's columnar shaping buy?
-    // Compare pure-zstd (no schema) vs protium self-contained default (default pipelines + zstd terminal).
-    {
-        let pure = pure_zstd_bytes.len();
-        let shaped = protium_sc_default.file_bytes;
-        if shaped < pure {
-            let pct = 100.0 * (pure - shaped) as f64 / pure as f64;
-            bullets.push(format!(
-                "**Protium columnar shaping contribution**: protium default ({}) is {:.1}% \
-                 smaller than pure-zstd on raw bytes ({}). That fraction of compression \
-                 comes from Protium's pipelines (delta / gorilla / leb128 / dict), not from \
-                 zstd itself.",
-                fmt_bytes(shaped),
-                pct,
-                fmt_bytes(pure),
-            ));
-        } else {
-            let pct = 100.0 * (shaped - pure) as f64 / pure as f64;
-            bullets.push(format!(
-                "**Protium columnar shaping contribution**: protium default ({}) is {:.1}% \
-                 *larger* than pure-zstd on raw bytes ({}). The per-column framing overhead \
-                 of Protium exceeds what the pipelines save on this dataset — zstd alone on \
-                 raw bytes beats the default pipeline configuration.",
-                fmt_bytes(shaped),
-                pct,
-                fmt_bytes(pure),
-            ));
-        }
-    }
-
-    // 2. What does the terminal compressor choice matter?
-    // Compare protium self-contained default (zstd) vs protium self-contained default (lz4 terminal).
-    {
-        let zstd_sz = protium_sc_default.file_bytes;
-        let lz4_sz = protium_sc_default_lz4.file_bytes;
-        let pct = 100.0 * (lz4_sz as f64 - zstd_sz as f64) / zstd_sz as f64;
-        bullets.push(format!(
-            "**Terminal compressor choice**: protium default with zstd ({}) vs lz4 ({}) — \
-             lz4 terminal is {:.1}% {} in file size. After delta/gorilla/leb128 shaping, \
-             zstd vs lz4 difference {}.",
-            fmt_bytes(zstd_sz),
-            fmt_bytes(lz4_sz),
-            pct.abs(),
-            if lz4_sz > zstd_sz {
-                "larger"
-            } else {
-                "smaller"
-            },
-            if pct.abs() < 5.0 {
-                "is under 5% — shaping has already removed most of the entropy that \
-                 differentiates these two compressors"
-            } else {
-                "is material — zstd extracts measurably more compression after shaping"
-            },
-        ));
-    }
-
-    // 3. Is the file-format framing free?
-    // Compare pure-zstd (no framing) vs protium self-contained default (zstd terminal; minimal shaping).
-    {
-        let pure = pure_zstd_bytes.len();
-        let framed = protium_sc_default.file_bytes;
-        let diff = framed as i64 - pure as i64;
-        let pct = 100.0 * diff as f64 / pure as f64;
-        if diff > 0 {
-            bullets.push(format!(
-                "**File-format framing overhead**: pure-zstd on raw bytes ({}) vs \
-                 protium default ({}) — the per-column/per-stripe framing costs {:+} bytes \
-                 ({:+.1}%). This is the net difference between what zstd achieves on a flat \
-                 byte stream vs what Protium's pipeline structure adds or removes.",
-                fmt_bytes(pure),
-                fmt_bytes(framed),
-                diff,
-                pct,
-            ));
-        } else {
-            bullets.push(format!(
-                "**File-format framing overhead**: pure-zstd on raw bytes ({}) vs \
-                 protium default ({}) — Protium's columnar shaping more than pays for its \
-                 framing: net saving {:+} bytes ({:+.1}%).",
-                fmt_bytes(pure),
-                fmt_bytes(framed),
-                diff,
-                pct,
-            ));
-        }
     }
 
     for b in &bullets {

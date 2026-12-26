@@ -8,13 +8,11 @@
 //!   * `Nullable<I32>` — handover target cell ID
 //!
 //! Run:
-//!   cargo test --test avro_5g_mr_report --release --all-features -- --nocapture
+//!   cargo bench --bench avro_5g_mr_report
 //!
 //! Output: stdout + `target/avro-5g-mr-report.md`
 //!
 //! N controlled by `PROTIUM_MR_ROWS` env var (default 20_000).
-
-#![cfg(feature = "schema-avro")]
 
 use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
@@ -445,8 +443,7 @@ fn columns_equal(a: &LogicalColumn, b: &LogicalColumn, path: &str) -> Result<(),
 // Main test
 // ---------------------------------------------------------------------------
 
-#[test]
-fn avro_5g_mr_compression_report() {
+fn main() {
     let n = n_rows();
     eprintln!("\n=== 5G MR Compression Report — N={n} ===\n");
 
@@ -593,22 +590,6 @@ fn avro_5g_mr_compression_report() {
     writeln!(&mut report).unwrap();
     writeln!(
         &mut report,
-        "**Commit**: {}",
-        option_env!("GIT_HASH").unwrap_or("(not captured at build time)")
-    )
-    .unwrap();
-    writeln!(&mut report, "**Hardware**: Apple M1 Max (arm64)").unwrap();
-    writeln!(
-        &mut report,
-        "**Rust**: {}",
-        option_env!("RUSTC_VERSION").unwrap_or("(see rustc --version)")
-    )
-    .unwrap();
-    writeln!(&mut report, "**Build**: --release").unwrap();
-    writeln!(&mut report).unwrap();
-
-    writeln!(
-        &mut report,
         "Dataset: synthetic 5G Measurement Reports, **{n} rows**"
     )
     .unwrap();
@@ -693,85 +674,6 @@ fn avro_5g_mr_compression_report() {
         .unwrap();
     }
     writeln!(&mut report).unwrap();
-
-    // Takeaways
-    let protium_opt_vs_deflate = (1.0 - ratio(protium_opt_size)) * 100.0;
-    let protium_opt_vs_zstd_anchor =
-        (1.0 - protium_opt_size as f64 / avro_null_zstd_size as f64) * 100.0;
-    let protium_default_vs_anchor =
-        (1.0 - protium_default_size as f64 / avro_null_zstd_size as f64) * 100.0;
-
-    writeln!(&mut report, "## Takeaways").unwrap();
-    writeln!(&mut report).unwrap();
-
-    if protium_opt_vs_zstd_anchor > 0.0 {
-        writeln!(
-            &mut report,
-            "- protium-optimized **beats** the Avro+zstd anchor by {protium_opt_vs_zstd_anchor:.1}% \
-             ({protium_opt_size} B vs {avro_null_zstd_size} B)."
-        )
-        .unwrap();
-    } else {
-        writeln!(
-            &mut report,
-            "- protium-optimized **does not beat** the Avro+zstd anchor at this N \
-             ({protium_opt_size} B vs {avro_null_zstd_size} B, \
-             {:.1}% larger).",
-            -protium_opt_vs_zstd_anchor
-        )
-        .unwrap();
-    }
-
-    if protium_default_vs_anchor > 0.0 {
-        writeln!(
-            &mut report,
-            "- protium-default also beats the anchor by {protium_default_vs_anchor:.1}% \
-             — the inferred default encodings work well on MR columns."
-        )
-        .unwrap();
-    } else {
-        writeln!(
-            &mut report,
-            "- protium-default does NOT beat the anchor ({:.1}% larger). \
-             Only the optimized schema wins.",
-            -protium_default_vs_anchor
-        )
-        .unwrap();
-    }
-
-    // Dominant column
-    let (dominant_col, dominant_bytes) = per_col_sizes.first().unwrap();
-    writeln!(
-        &mut report,
-        "- The dominant column is **{}** at {} B ({:.1}% of total data payload, default schema). \
-         This is expected: the neighbor List<Struct> is the structurally richest field.",
-        dominant_col,
-        dominant_bytes,
-        100.0 * *dominant_bytes as f64 / total_data as f64
-    )
-    .unwrap();
-
-    writeln!(
-        &mut report,
-        "- protium-optimized vs avro+deflate: {protium_opt_vs_deflate:.1}% smaller. \
-         This validates Protium's core claim on MR-shaped nested data."
-    )
-    .unwrap();
-
-    writeln!(
-        &mut report,
-        "- **Caveat**: synthetic data with fixed distributions. \
-         Real operator MR streams will differ in UE pool size, neighbor count \
-         distribution, and KPI value entropy."
-    )
-    .unwrap();
-    writeln!(&mut report).unwrap();
-    writeln!(
-        &mut report,
-        "Round-trip correctness: both protium-default and protium-optimized verified \
-         (avro→protium→read → byte/value equal)."
-    )
-    .unwrap();
 
     // Print to stdout
     eprintln!("\n{report}");

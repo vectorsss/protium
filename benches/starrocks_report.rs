@@ -1,16 +1,10 @@
 //! Offline compression comparison: Protium pipelines vs StarRocks' best
-//! per-column config — the decision input for whether a Protium coder is worth
-//! prototyping inside StarRocks' BE.
+//! per-column config.
 //!
 //! - For each column shape, runs the StarRocks best-achievable baseline
 //!   (BIT_SHUFFLE + ZSTD for numerics, DICT + ZSTD for strings, RLE + ZSTD for
 //!   bool), the four generic baselines (gzip / lz4 / zstd / pcodec), and one or
 //!   two Protium pipelines chosen per column.
-//! - A decision summary scores Protium's best pipeline against the StarRocks
-//!   baseline on two thresholds — compression-ratio gain ≥ 15% AND decode
-//!   throughput ≥ 70% of baseline — to decide which columns justify a C++
-//!   prototype. Float/timestamp columns are the strongest case (StarRocks'
-//!   BIT_SHUFFLE is weakest there; pcodec/gorilla win).
 //! - Every entry is round-trip verified before the timing loop.
 //! - Emits a Markdown report to `target/starrocks-report.md`.
 //!
@@ -18,11 +12,10 @@
 //! - If `PROTIUM_PARQUET_PATH` is set, the ClickBench-shape columns are loaded
 //!   from that Parquet file. (ClickBench has no float columns, so the
 //!   time-series float/timestamp columns are always synthetic.)
-//! - Otherwise (the default, what CI runs), a deterministic synthetic dataset
-//!   is used — realistic per-column distributions but ~100× smaller so the
-//!   test stays fast.
+//! - Otherwise a deterministic synthetic dataset is used — realistic per-column
+//!   distributions but ~100× smaller.
 //!
-//! Run: `cargo test --test starrocks_report --release -- --nocapture`.
+//! Run: `cargo bench --bench starrocks_report`.
 
 use std::fmt::Write as _;
 use std::io::{Read, Write as _};
@@ -1656,78 +1649,7 @@ fn row_event_ts(values: &[i64]) -> Row {
     }
 }
 
-// ============================================================================
-// Decision summary — the number the go/no-go rests on
-// ============================================================================
-
-/// For each column, take Protium's **best** pipeline (higher compression ratio
-/// of the two variants) and score it against the StarRocks (enc+ZSTD) baseline
-/// on two thresholds: ratio gain ≥ 15% AND decode-throughput retention ≥ 70%
-/// (i.e. ≤ 30% slowdown). This is the table that says whether a column is worth
-/// a C++ prototype.
-fn write_decision_summary(out: &mut String, rows: &[Row]) {
-    writeln!(out, "\n## Decision summary\n").unwrap();
-    writeln!(
-        out,
-        "Protium's best pipeline per column vs StarRocks (enc+ZSTD). \
-         **PASS** = compression-ratio gain ≥ 15% **and** decode throughput ≥ 70% of baseline.\n"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "| Column | sr ratio | best protium | h. ratio | ratio gain | sr decode MB/s | h. decode MB/s | decode kept | verdict |"
-    )
-    .unwrap();
-    writeln!(out, "|---|---:|---|---:|---:|---:|---:|---:|:--:|").unwrap();
-
-    let mut passes = 0usize;
-    for r in rows {
-        let sr_ratio = ratio(r.raw_bytes, r.starrocks.encoded);
-        let sr_dec = mbps(r.raw_bytes, r.starrocks.decode_ns);
-
-        // Pick the higher-ratio Protium variant.
-        let mut best = (r.protium, r.protium_label.clone());
-        if let (Some(p), Some(pl)) = (r.protium_pco, r.protium_pco_label.as_deref())
-            && ratio(r.raw_bytes, p.encoded) > ratio(r.raw_bytes, best.0.encoded)
-        {
-            best = (p, pl.to_string());
-        }
-        let h_ratio = ratio(r.raw_bytes, best.0.encoded);
-        let h_dec = mbps(r.raw_bytes, best.0.decode_ns);
-        let gain = (h_ratio / sr_ratio - 1.0) * 100.0;
-        let kept = (h_dec / sr_dec) * 100.0;
-        let pass = gain >= 15.0 && kept >= 70.0;
-        if pass {
-            passes += 1;
-        }
-        writeln!(
-            out,
-            "| {} | {:.1}x | {} | {:.1}x | {:+.0}% | {:.0} | {:.0} | {:.0}% | {} |",
-            r.column,
-            sr_ratio,
-            best.1,
-            h_ratio,
-            gain,
-            sr_dec,
-            h_dec,
-            kept,
-            if pass { "✅ PASS" } else { "—" },
-        )
-        .unwrap();
-    }
-    writeln!(
-        out,
-        "\n**{passes}/{} columns clear both thresholds.** These are the prototype candidates — \
-         float/timestamp columns are expected to dominate (StarRocks' BIT_SHUFFLE is weakest there). \
-         Decode retention is the risk signal to watch: scalar Protium decode that already lags badly \
-         here will lag worse in StarRocks' vectorised scan.\n",
-        rows.len()
-    )
-    .unwrap();
-}
-
-#[test]
-fn starrocks_report() {
+fn main() {
     let parquet_path = std::env::var("PROTIUM_PARQUET_PATH").ok();
 
     let mut rows = Vec::new();
@@ -1814,11 +1736,7 @@ fn starrocks_report() {
     }
 
     let mut report = String::new();
-    writeln!(
-        &mut report,
-        "# StarRocks offline compression report (decision-grade)"
-    )
-    .unwrap();
+    writeln!(&mut report, "# StarRocks offline compression report").unwrap();
     writeln!(
         &mut report,
         "\nCompares Protium pipelines against StarRocks' **best-achievable** per-column \
@@ -1828,15 +1746,12 @@ fn starrocks_report() {
         (pcodec's main case).\n\
         \n\
         StarRocks ships LZ4 by default; baselining against ZSTD makes any Protium win \
-        **conservative**. The decision summary below applies two thresholds \
-        (compression-ratio gain ≥ 15% AND decode-throughput retention ≥ 70% of the \
-        StarRocks baseline) to decide which columns justify a C++ prototype.\n\
+        **conservative**.\n\
         \n\
-        **Every entry is round-trip verified** before timing — a broken coder fails \
-        the test rather than producing pretty numbers.\n\
+        **Every entry is round-trip verified** before timing.\n\
         \n\
         Dataset: {}\
-        \n\n_PoC caveat: byte-shuffle stands in for the upstream bit-shuffle library \
+        \n\n_Byte-shuffle stands in for the upstream bit-shuffle library \
         (no extra dep); ratio error versus real StarRocks is typically under 10%._",
         parquet_path
             .as_deref()
@@ -1844,7 +1759,6 @@ fn starrocks_report() {
     )
     .unwrap();
 
-    write_decision_summary(&mut report, &rows);
     write_ratio_table(&mut report, &rows);
     write_throughput_table(&mut report, &rows, "Encode", |m| m.encode_ns);
     write_throughput_table(&mut report, &rows, "Decode", |m| m.decode_ns);

@@ -8,9 +8,7 @@
 //! accepted.
 //!
 //! Run:
-//!   cargo test --test sqlite_comparison_report --release --all-features -- --nocapture
-
-#![cfg(feature = "datafusion")]
+//!   cargo bench --features datafusion --bench sqlite_comparison_report
 
 use std::fmt::Write as FmtWrite;
 use std::path::Path;
@@ -517,8 +515,7 @@ fn assert_results_match(q: &Query, protium_r: &QResult, sqlite_r: &QResult, vari
 // Main test
 // ---------------------------------------------------------------------------
 
-#[test]
-fn sqlite_comparison_report() {
+fn main() {
     let commit_hash = std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
         .output()
@@ -630,14 +627,16 @@ fn sqlite_comparison_report() {
     // 4. Build report
     // ------------------------------------------------------------------
     let mut report = String::new();
-    writeln!(
-        &mut report,
-        "# Protium vs SQLite query-latency comparison — 2026-05-06"
-    )
-    .unwrap();
+    writeln!(&mut report, "# Protium vs SQLite query-latency comparison").unwrap();
     writeln!(&mut report).unwrap();
     writeln!(&mut report, "**Commit**: {commit_hash}").unwrap();
-    writeln!(&mut report, "**Hardware**: Apple Silicon (arm64)").unwrap();
+    writeln!(
+        &mut report,
+        "**Hardware**: {}/{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+    .unwrap();
     writeln!(&mut report, "**Rust**: {rustc_version}").unwrap();
     writeln!(&mut report, "**Build**: --release").unwrap();
     writeln!(
@@ -783,79 +782,6 @@ fn sqlite_comparison_report() {
         .unwrap();
     }
 
-    writeln!(&mut report).unwrap();
-
-    writeln!(&mut report, "## Takeaways").unwrap();
-    writeln!(&mut report).unwrap();
-    writeln!(
-        &mut report,
-        "**Where SQLite wins.** At 10 000 rows, SQLite's in-process, \
-        row-store architecture has practically zero per-query overhead. \
-        A simple `count(*)` or `max()` on a 10 k-row table fits entirely \
-        in L2 cache; SQLite completes it in single-digit milliseconds with \
-        no async scheduling or Arrow conversion cost. \
-        For OLTP-style queries (single-row lookup, small aggregates, \
-        transactional writes), SQLite at this scale will almost always \
-        beat a column-store engine with a DataFusion query planner on top."
-    )
-    .unwrap();
-    writeln!(&mut report).unwrap();
-    writeln!(
-        &mut report,
-        "**Where Protium wins.** Protium's column-store format means that \
-        queries touching only a subset of columns read far fewer bytes from \
-        disk (or page cache) than SQLite's row scan. \
-        The multi-stripe variant demonstrates stripe-level pruning: when a \
-        WHERE predicate can be evaluated against per-stripe min/max statistics \
-        (as built into Protium's footer), entire stripes are skipped without \
-        decompressing any data. \
-        At 10 k rows this advantage is modest; at 100 M rows with 50+ columns \
-        the gap reverses decisively — Protium reads O(1 column × selected stripes) \
-        while SQLite reads O(all columns × all rows)."
-    )
-    .unwrap();
-    writeln!(&mut report).unwrap();
-    writeln!(
-        &mut report,
-        "**Honest middle ground.** The results above show SQLite faster on \
-        most queries at 10 k rows. This is expected and is not a defect in \
-        Protium: the Tokio async runtime, DataFusion query planning, and \
-        Arrow batch construction each carry fixed overheads measured in \
-        milliseconds, which dominate at small row counts. \
-        The architectural trade-off flips somewhere in the range of \
-        100 k–10 M rows (dataset-dependent) where: \
-        (a) Protium's column pruning saves more decode work than the planner overhead costs; \
-        (b) multi-stripe statistics enable skipping large fractions of the file; \
-        (c) compressed columns need less I/O than SQLite's uncompressed pages. \
-        For SQLite's sweet spots — mutable, transactional, small-dataset workloads — \
-        SQLite remains the right choice. \
-        For append-only analytical workloads with wide schemas and selective column access, \
-        Protium's columnar layout becomes the decisive advantage."
-    )
-    .unwrap();
-    writeln!(&mut report).unwrap();
-
-    writeln!(&mut report, "## Reproduction").unwrap();
-    writeln!(&mut report).unwrap();
-    writeln!(&mut report, "```bash").unwrap();
-    writeln!(
-        &mut report,
-        "cargo test --test sqlite_comparison_report --release --all-features -- --nocapture"
-    )
-    .unwrap();
-    writeln!(
-        &mut report,
-        "# With real ClickBench data (10 k rows from Parquet):"
-    )
-    .unwrap();
-    writeln!(&mut report, "PROTIUM_PARQUET_PATH=hits_1.parquet \\").unwrap();
-    writeln!(
-        &mut report,
-        "  cargo test --test sqlite_comparison_report --release --all-features -- --nocapture"
-    )
-    .unwrap();
-    writeln!(&mut report, "```").unwrap();
-
     // ------------------------------------------------------------------
     // 5. Print and persist
     // ------------------------------------------------------------------
@@ -865,7 +791,7 @@ fn sqlite_comparison_report() {
     std::fs::write("target/sqlite-comparison.md", &report).expect("write report");
 
     // ------------------------------------------------------------------
-    // 6. Fail the test if correctness checks failed
+    // 6. Fail if a result was wrong
     // ------------------------------------------------------------------
     if !correctness_failures.is_empty() {
         panic!(
