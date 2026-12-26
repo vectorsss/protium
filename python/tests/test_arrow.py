@@ -559,6 +559,14 @@ def test_empty_table(tmp_path):
 # Error paths
 # ---------------------------------------------------------------------------
 
+def test_an_old_pyarrow_is_an_error_that_says_so(tmp_path, monkeypatch):
+    # What pyarrow 15 does not have.
+    monkeypatch.delattr(pa.types, "is_string_view")
+    monkeypatch.setattr(pa, "__version__", "15.0.2")
+    with pytest.raises(ImportError, match="pyarrow 16 or later, but 15.0.2 is installed"):
+        pyprotium.write_table(str(tmp_path / "x.protium"), pa.table({"x": [1]}))
+
+
 def test_write_table_bad_input_raises(tmp_path):
     with pytest.raises(TypeError):
         pyprotium.write_table(str(tmp_path / "x.protium"), 42)
@@ -647,7 +655,7 @@ def test_nested_dictionary_without_values(tmp_path):
 @pytest.mark.parametrize(
     "arrow_type, values",
     [
-        (pa.float16(), [0.5, None, -2.0]),
+        (pa.float16(), [np.float16(0.5), None, np.float16(-2.0)]),
         (pa.decimal256(60, 2), [decimal.Decimal("-1.25"), None, decimal.Decimal(10**57)]),
         (pa.time32("s"), [1, None, 86_399]),
         (pa.time64("ns"), [1_000, None, 86_399_999_999_000]),

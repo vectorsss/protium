@@ -19,9 +19,9 @@ classifiers = [
 [project.optional-dependencies]
 # Arrow / pandas interop (write_table / read_table). pyarrow is only needed at
 # runtime for those two functions; the numpy API works without it.
-arrow = ["pyarrow>=14"]
-pandas = ["pyarrow>=14", "pandas>=1.5"]
-dev = ["pytest>=7.0", "pyarrow>=14", "pandas>=1.5"]
+arrow = ["pyarrow>=16"]
+pandas = ["pyarrow>=16", "pandas>=1.5"]
+dev = ["pytest>=7.0", "pyarrow>=16", "pandas>=1.5"]
 # What the second reader in tests/format_reader.py and its tests need. Without these packages
 # the tests are skipped.
 format = ["blake3", "crc32c", "lz4", "pcodec>=1.1", "python-snappy", "zstandard"]
@@ -52,7 +52,7 @@ archs = ["native"]
 build-frontend = "build"
 # Adds the library for CPUs with AVX2 to the wheels for x86-64.
 before-build = "pip install maturin && python {package}/build_avx2.py --release"
-test-requires = ["pytest", "pyarrow>=14", "pandas>=1.5"]
+test-requires = ["pytest", "pyarrow>=16", "pandas>=1.5"]
 test-command = "pytest {project}/python/tests -q"
 
 [tool.cibuildwheel.macos]

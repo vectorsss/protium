@@ -30,7 +30,9 @@ use arrow::datatypes::{
 };
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use numpy::{PyArray1, PyReadonlyArray1};
-use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyImportError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
@@ -608,6 +610,12 @@ fn coerce_to_batches(
     target: Option<&Schema>,
 ) -> PyResult<(Arc<ArrowSchema>, Vec<RecordBatch>)> {
     let pa = py.import("pyarrow")?;
+    if !py.import("pyarrow.types")?.hasattr("is_string_view")? {
+        let version = pa.getattr("__version__")?;
+        return Err(PyImportError::new_err(format!(
+            "pyprotium needs pyarrow 16 or later, but {version} is installed"
+        )));
+    }
     let table_cls = pa.getattr("Table")?;
     let batch_cls = pa.getattr("RecordBatch")?;
 
