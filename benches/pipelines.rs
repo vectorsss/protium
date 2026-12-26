@@ -1,5 +1,5 @@
 //! End-to-end pipeline benchmarks: encode + decode on realistic column shapes.
-//! Also prints compression ratios for each pipeline to stdout on first run.
+//! Also prints compression ratios for each pipeline to stderr on first run.
 
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
 use protium::{

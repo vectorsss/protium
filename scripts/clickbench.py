@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Measure the protium command on the ClickBench table: memory, sizes and SQL queries.
 
-Prints the tables of docs/PERFORMANCE.md sections 2 and 3. Times are those of whole
-commands, with starting the program; queries are run 10 times and the median counts.
+Prints the tables "SQL queries" and "Memory and size by rows per stripe" of
+docs/PERFORMANCE.md. Times are those of whole commands, with starting the program;
+queries are run 10 times and the median counts.
 
 Usage:
   python3 scripts/clickbench.py <hits_1.parquet>

@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Encode a CSV file as Avro, mirroring a protium-inferred schema.
 
-Used by donext_benchmark.sh to produce the "Avro + zstd" baseline that
-models how 5G Measurement Reports are stored in production (Avro
-serialization, then the whole blob compressed with zstd).
+Used by donext_benchmark.sh for its rows "avro + zstd" and "avro (deflate)". 5G
+measurement reports are often stored as Avro files that are compressed with zstd as
+a whole.
 
-Column types/nullability come from a protium schema JSON (produced by
-`protium infer-schema <csv> --delimiter ...`), so the Avro file carries
-the same logical types protium uses — an apples-to-apples comparison.
+The types of the columns come from a Protium schema (made by
+`protium infer-schema <csv> --delimiter ...`), so both formats store the same types.
 
 Requires: fastavro  (pip install fastavro)
 

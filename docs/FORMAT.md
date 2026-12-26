@@ -206,7 +206,9 @@ blocks with locations, and the other kinds may be missing.
 For all kinds but the column groups, a block has the number of columns that the footer says.
 The first one of its kind starts with the first column, and the others go on where the one
 before stopped. Together they have all columns. The entries of the columns follow each other
-without anything in between.
+without anything in between. The writer decides how many columns a block has. This library ends
+a block after the column with which it reaches 32 KB, counted before compression, so that a reader
+that needs one of many columns has little to read.
 
 ### Kind 128: locations
 

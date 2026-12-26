@@ -4,15 +4,15 @@
 #
 # Compares, on a real telecom CSV:
 #   - csv.zst             (plain zstd on the raw CSV)
-#   - protium default      (Tier-1 inferred schema)
-#   - protium optimized    (measured-optimal schema)
-#   - avro + zstd         (5G "Avro+zstd" storage anchor; needs python+fastavro)
-#   - avro + deflate      (Avro's native codec)
+#   - protium default     (the encodings that every type has by default)
+#   - protium optimized   (encodings chosen by measuring)
+#   - avro + zstd         (how such reports are often stored; needs python3 + fastavro)
+#   - avro + deflate      (Avro's own compression)
 #
 # The DoNext dataset (CC BY 4.0) is published on TU Dortmund's Dataverse:
 #   https://doi.org/10.17877/TUDODATA-2026-T6MYPO
 # The full set is ~4.8 GB, but this benchmark only needs one file —
-# H-Bahn/cell_data.csv (~100 MB, the serving-cell Measurement-Report workload).
+# H-Bahn/cell_data.csv (~100 MB, the signal of the serving cell).
 # `--fetch` downloads exactly that file (cached under target/donext/) and runs
 # the benchmark on it, so no manual download is required.
 #
@@ -64,7 +64,7 @@ DELIM="${3:-;}"
 
 if [[ ! -f "$SRC" ]]; then
     echo "input CSV not found: $SRC" >&2
-    echo "download DoNext from https://doi.org/10.17877/TUDODATA-2026-T6MYPO" >&2
+    echo "scripts/fetch-fixtures.sh --donext <dir> downloads DoNext" >&2
     exit 1
 fi
 
