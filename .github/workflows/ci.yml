@@ -35,6 +35,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
+        id: rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -49,9 +50,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-${{ steps.rust.outputs.cachekey }}-
 
       # Smoke check: feature gating is sound — default-features-off must compile.
       # Doesn't run tests because most are gated on schema-* / arrow / datafusion.
@@ -94,6 +95,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
+        id: rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo + binding targets
@@ -106,15 +108,11 @@ jobs:
             target
             duckdb/target
             python/target
-          key: ${{ runner.os }}-bindings-${{ hashFiles('duckdb/Cargo.toml', 'python/Cargo.toml', 'Cargo.toml', 'duckdb/smoke.sh') }}
+          key: ${{ runner.os }}-bindings-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('*/Cargo.lock', 'duckdb/smoke.sh') }}
           restore-keys: |
-            ${{ runner.os }}-bindings-
+            ${{ runner.os }}-bindings-${{ steps.rust.outputs.cachekey }}-
 
       # The duckdb extension is a separate crate (path-dep on protium).
-      # duckdb-rs needs libclang for its bindgen build.
-      - name: Install libclang (duckdb-rs bindgen)
-        run: sudo apt-get update && sudo apt-get install -y libclang-dev
-
       - name: Build duckdb extension
         run: cargo build --release --locked --manifest-path duckdb/Cargo.toml
 
