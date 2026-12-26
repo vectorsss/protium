@@ -6,7 +6,7 @@
 //! No data round-trip needed — this is a schema-only measurement.
 //!
 //! Run:
-//!   cargo test --test schema_overhead --release -- --nocapture
+//!   cargo test --test file_format schema_overhead:: -- --nocapture
 
 use protium::{CoderSpec, ColumnSpec, DataType, FieldSpec, LogicalType, Schema};
 

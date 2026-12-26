@@ -2,7 +2,7 @@
 //!
 //! Requires all three features:
 //! ```
-//! cargo test --test inferrers --features schema-csv,schema-json,schema-parquet
+//! cargo test --test import_export --features schema-csv,schema-json,schema-parquet inferrers::
 //! ```
 //! (Or `--all-features` which also enables `schema-avro`.)
 

@@ -26,8 +26,8 @@ Until then the format may change with a new minor version, such as from 0.1 to 0
 with a patch, such as from 0.1.0 to 0.1.1. If a change makes older files unreadable, then the
 version in the header goes up. So these files are refused, and never read wrongly, and the
 version of the library that wrote them can still convert them. The changelog says when this
-happens. `tests/files/` has files with every type and every coder. They only change together
-with the version in the header, and `tests/archive.rs` reads them. So does
+happens. `tests/fixtures/archive/` has files with every type and every coder. They only change
+together with the version in the header, and `tests/file_format/archive.rs` reads them. So does
 `python/tests/format_reader.py`, a second reader that was written from this description alone.
 
 Older versions read newer files as far as they can, which is not a promise either. A file says
@@ -608,7 +608,7 @@ and not promises.
   schema that the older one has made. Kinds of metadata from 128 on, apart from the locations,
   are only written if the schema or the caller asks for what needs them.
 - A new coder is described in this repository completely, and a version that writes something
-  new adds a file with it to `tests/files/`.
+  new adds a file with it to `tests/fixtures/archive/`.
 - A program that copies a file leaves out what it does not know. It must not copy it,
   because it cannot tell whether it is still true.
 - Names with a dot, such as `com.example.shiny`, belong to others and never get a meaning

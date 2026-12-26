@@ -5,7 +5,7 @@
 //! (write → read → assert value equality) before bytes are counted.
 //!
 //! Run:
-//!   cargo test --test nested_schema_parity --release -- --nocapture
+//!   cargo test --test types nested_schema_parity:: -- --nocapture
 
 use std::io::Cursor;
 

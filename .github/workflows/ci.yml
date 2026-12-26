@@ -157,7 +157,7 @@ jobs:
             target
           key: ubuntu-latest-cargo-report-${{ hashFiles('**/Cargo.lock') }}
       - name: Run format-comparison report (synthetic dataset)
-        run: cargo test --test format_comparison_report --release --all-features -- --nocapture
+        run: cargo bench --features cli --bench format_comparison_report
       - name: Upload report artifact
         uses: actions/upload-artifact@v4
         with:

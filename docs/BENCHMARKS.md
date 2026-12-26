@@ -172,9 +172,9 @@ For work on Protium itself, there are measurements of single coders and pipeline
 generated data. They need no download:
 
 ```bash
-cargo bench                                                   # all, with criterion
-cargo bench --bench pipelines -- timestamps                   # one group
-cargo test --test compression_report --release -- --nocapture # ratio and MB/s per coder
+cargo bench                                   # all, some minutes
+cargo bench --bench pipelines -- timestamps   # one group
+cargo bench --bench compression_report        # ratio and MB/s per coder
 ```
 
 ## 6. Which command makes which table
@@ -183,7 +183,7 @@ The times are for an Apple M1 Max, without building.
 
 | In `PERFORMANCE.md` | Command | Time |
 |---|---|---:|
-| [All formats on web analytics](PERFORMANCE.md#all-formats-on-web-analytics) | `PROTIUM_REPORT_MAX_ROWS=100000 cargo test --test format_comparison_report --release --all-features -- --nocapture` | 50 s |
+| [All formats on web analytics](PERFORMANCE.md#all-formats-on-web-analytics) | `PROTIUM_REPORT_MAX_ROWS=100000 cargo bench --features cli --bench format_comparison_report` | 50 s |
 | [Against Parquet](PERFORMANCE.md#against-parquet) | `python3 scripts/vortex_comparison.py parquet "$DONEXT"` | 8 s |
 | [Without pcodec](PERFORMANCE.md#without-pcodec) | see [section 8](#8-without-pcodec) | 18 s each |
 | [Speed](PERFORMANCE.md#speed) | `python3 scripts/vortex_comparison.py parquet-speed "$DONEXT"` | 55 s |
