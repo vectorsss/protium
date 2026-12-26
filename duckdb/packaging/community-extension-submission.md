@@ -51,7 +51,7 @@ the submission commit.
        - <your-github-handle>
 
    repo:
-     github: vectorsss/protium
+     github: protium-data/protium
      ref: <commit-sha-or-tag>          # the pinned ref from the step above
      # The extension crate lives in a subdirectory of the repo.
      subdirectory: duckdb

@@ -6,7 +6,7 @@ rust-version = "1.88"
 license = "MIT"
 description = "Columnar compression framework with a typed coder pipeline, JSON-driven schemas, a versioned .protium file format, and a DataFusion TableProvider for SQL queries on .protium files."
 readme = "README.md"
-repository = "https://github.com/vectorsss/protium"
+repository = "https://github.com/protium-data/protium"
 keywords = ["compression", "columnar", "parquet", "datafusion", "arrow"]
 categories = ["compression", "encoding", "database-implementations"]
 # Skip large data fixtures and the python/duckdb subtrees from the published

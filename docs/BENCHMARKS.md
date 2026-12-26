@@ -21,7 +21,7 @@ Run all commands in the root of the repository. No path is fixed: the data can b
 ## Quick start
 
 ```bash
-git clone https://github.com/vectorsss/protium && cd protium
+git clone https://github.com/protium-data/protium && cd protium
 cargo build --release --features cli,datafusion
 
 # Two tables of 4G measurements are in the repository:

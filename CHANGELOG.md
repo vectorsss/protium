@@ -17,6 +17,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - Reading a single row takes up to 30 % less time. Numbers are decoded only up to the last row
   that is needed, not to the end of the page.
 - The CLI is half as large: 58 instead of 114 MB with SQL, and 8 MB without.
+- The repository is at <https://github.com/protium-data/protium>. The old address leads there.
 
 ### Added
 - Python wheels for x86-64 contain a second library for CPUs with AVX2, which reads about 20 %
