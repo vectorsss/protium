@@ -30,7 +30,8 @@ loads on every CPython >= 3.9 — no per-minor-version wheel needed.
   platform: Linux and macOS, each on x86-64 and ARM.
   `[tool.cibuildwheel]` in `pyproject.toml` configures the build, installs a Rust
   toolchain inside the Linux containers, and runs the test suite against each
-  wheel. The wheels for Linux need glibc 2.28 (2018) or musl 1.2.
+  wheel. The wheels for Linux need glibc 2.28 (2018) or musl 1.2, those for macOS
+  version 10.12 on x86-64 and 11 on ARM.
 
 - **CI workflow.** `.github/workflows/pyprotium-wheels.yml` runs the matrix on
   demand (`workflow_dispatch`) and on a `pyprotium-v*` tag. It builds wheels +
