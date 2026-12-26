@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "DuckDB loadable extension — read_protium(path) table function for .protium files"
 license = "MIT"
-repository = "https://github.com/vectorsss/protium"
+repository = "https://github.com/protium-data/protium"
 
 [lib]
 name = "protium_duckdb"

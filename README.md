@@ -1,6 +1,6 @@
 # Protium
 
-[![CI](https://github.com/vectorsss/protium/actions/workflows/ci.yml/badge.svg)](https://github.com/vectorsss/protium/actions/workflows/ci.yml)
+[![CI](https://github.com/protium-data/protium/actions/workflows/ci.yml/badge.svg)](https://github.com/protium-data/protium/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/protium.svg)](https://crates.io/crates/protium)
 [![docs.rs](https://img.shields.io/docsrs/protium)](https://docs.rs/protium)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-DEA584.svg?logo=rust)](Cargo.toml)

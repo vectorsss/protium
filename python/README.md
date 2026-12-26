@@ -1,6 +1,6 @@
 # pyprotium
 
-Python bindings for the [Protium](https://github.com/vectorsss/protium)
+Python bindings for the [Protium](https://github.com/protium-data/protium)
 columnar compression library.
 
 Two complementary APIs:
