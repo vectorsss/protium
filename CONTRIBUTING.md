@@ -57,6 +57,12 @@ pip install blake3 crc32c lz4 "pcodec>=1.1" python-snappy zstandard   # for test
 bash duckdb/smoke.sh
 ```
 
+### Dependencies
+
+`Cargo.lock` says which version of every dependency the tests and `cargo install` use. A change of
+`Cargo.toml` can change it, so commit both. `cargo update` takes the latest versions. A run on GitHub
+tries them every week.
+
 ### Tests
 
 - Every fix and every new feature gets a test that fails without it.

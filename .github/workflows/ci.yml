@@ -55,8 +55,9 @@ jobs:
 
       # Smoke check: feature gating is sound — default-features-off must compile.
       # Doesn't run tests because most are gated on schema-* / arrow / datafusion.
+      # `--locked` fails if Cargo.toml was changed and Cargo.lock was not.
       - name: cargo build --no-default-features
-        run: cargo build --no-default-features --verbose
+        run: cargo build --no-default-features --locked --verbose
 
       # Each feature must compile without the others.
       - name: cargo check, one feature at a time
@@ -74,6 +75,17 @@ jobs:
       # acceptance bar.
       - name: cargo clippy --all-targets --all-features
         run: cargo clippy --all-targets --all-features -- -D warnings
+
+  oldest-rust:
+    name: Rust 1.88
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The version that Cargo.toml promises in `rust-version`.
+      - uses: dtolnay/rust-toolchain@1.88
+
+      - run: cargo check --all-features --locked
 
   bindings:
     name: Bindings (python + duckdb)
