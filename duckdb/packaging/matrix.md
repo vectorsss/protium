@@ -16,12 +16,12 @@ appended. Two axes determine whether it loads into a given DuckDB:
 
 | DuckDB platform | OS / arch         | Runner            |
 |-----------------|-------------------|-------------------|
-| `osx_arm64`     | macOS Apple Silicon | `macos-14`       |
+| `osx_arm64`     | macOS Apple Silicon | `macos-15`       |
 | `osx_amd64`     | macOS Intel       | `macos-15-intel`  |
 | `linux_amd64`   | Linux x86-64      | `ubuntu-latest`   |
 | `linux_arm64`   | Linux aarch64     | `ubuntu-24.04-arm`|
 
-There is no Windows build yet.
+There is no build for Windows.
 
 Build each with:
 

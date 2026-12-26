@@ -9,7 +9,7 @@
 //! Nothing is kept for later: the system gets a block back when no array uses it any more.
 //!
 //! Only Linux gets blocks. macOS has larger pages, and its allocator keeps some memory, so
-//! that reading a second time took about a tenth longer with blocks. Windows was not measured.
+//! that reading a second time took about a tenth longer with blocks.
 
 use std::ops::Range;
 

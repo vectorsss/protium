@@ -27,7 +27,7 @@ loads on every CPython >= 3.9 — no per-minor-version wheel needed.
   An x86-64 wheel is 7 MB with both libraries, and there is one package on PyPI.
 
 - **Wheel matrix.** `.github/workflows/pyprotium-wheels.yml` has one runner per
-  platform: Linux and macOS, each on x86-64 and ARM, and Windows on x86-64.
+  platform: Linux and macOS, each on x86-64 and ARM.
   `[tool.cibuildwheel]` in `pyproject.toml` configures the build, installs a Rust
   toolchain inside the Linux containers, and runs the test suite against each
   wheel. The wheels for Linux need glibc 2.28 (2018) or musl 1.2.
