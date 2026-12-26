@@ -18,6 +18,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   that is needed, not to the end of the page.
 - The CLI is half as large: 58 instead of 114 MB with SQL, and 8 MB without.
 - The repository is at <https://github.com/protium-data/protium>. The old address leads there.
+- The supported systems are Linux and macOS, on x86-64 and ARM. Windows is not tested, and
+  there are no Python wheels for it.
 
 ### Added
 - Python wheels for x86-64 contain a second library for CPUs with AVX2, which reads about 20 %

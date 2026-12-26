@@ -56,6 +56,8 @@ the data, and which command makes which table.
 > **Status:** pre-1.0. The API and the file format may change between 0.x minor versions,
 > so keep the originals of your data for now. Files of stable versions, from 1.0 on, will
 > stay readable for the long term. [`docs/FORMAT.md`](docs/FORMAT.md) describes every byte.
+>
+> **Systems:** Linux and macOS, on x86-64 and ARM. Windows is not supported.
 
 ---
 

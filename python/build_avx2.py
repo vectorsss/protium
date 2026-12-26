@@ -39,7 +39,7 @@ def main():
         subprocess.run(command + sys.argv[1:], cwd=HERE, env=env, check=True)
         [wheel] = Path(out).glob("*.whl")
         with zipfile.ZipFile(wheel) as z:
-            # `_pyprotium.abi3.so`, or `_pyprotium.pyd` on Windows.
+            # `_pyprotium.abi3.so`
             [library] = [n for n in z.namelist() if n.startswith("pyprotium/_pyprotium.")]
             name = library.replace("/_pyprotium.", "/_pyprotium_avx2.")
             target = HERE / "python" / name

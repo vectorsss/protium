@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -60,7 +60,6 @@ jobs:
           for feature in schema-avro schema-csv schema-json schema-parquet schema-asn1 arrow; do
             cargo check --no-default-features --features "$feature"
           done
-        shell: bash
 
       # Full test suite. --all-features pulls in datafusion + arrow + every
       # schema adapter.
