@@ -8,19 +8,19 @@ the best of seven.
 
 Usage:
   scripts/drive_tests.py                    the two tables in data/, no download
-  scripts/drive_tests.py <dir>              all tables; get them before with
+  scripts/drive_tests.py <dir>              all eight tables; get them before with
                                             scripts/fetch-fixtures.sh --drive-tests <dir>
-  scripts/drive_tests.py --rebuild <dir>    write the files in data/ again, from
-                                            <dir>/ucc/<movement>/*.csv and <dir>/dtu.csv
+  scripts/drive_tests.py <dir> "DTU 4G" …   only these tables
+  scripts/drive_tests.py --rebuild <dir>    write the files in data/ again, from those in <dir>
 
 Requires the same as vortex_comparison.py: the packages of scripts/requirements.txt,
 pyprotium built from python/, and the protium CLI.
 """
-import glob
 import multiprocessing
 import os
 import statistics
 import sys
+import tarfile
 import tempfile
 
 import pyarrow as pa
@@ -35,10 +35,18 @@ DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data")
 
 # --- input ------------------------------------------------------------------
 
-def read_csv(path, nulls=("",)):
+def original(root, name):
+    """The bytes of a file as it was published, without the compression of <dir>."""
+    path = os.path.join(root, name + ".zst")
+    if not os.path.exists(path):
+        sys.exit(f"no file {path}")
+    return pa.input_stream(path, compression="zstd")
+
+
+def read_csv(source, nulls=("",)):
     """Read a CSV. Columns without any value become text columns."""
     table = pacsv.read_csv(
-        path,
+        source,
         read_options=pacsv.ReadOptions(block_size=1 << 28),  # Types come from all rows.
         convert_options=pacsv.ConvertOptions(null_values=list(nulls), strings_can_be_null=True))
     columns = [c.cast(pa.string()) if pa.types.is_null(c.type) else c for c in table.columns]
@@ -46,17 +54,14 @@ def read_csv(path, nulls=("",)):
     return pa.table(columns, names=[name or "row" for name in table.column_names])
 
 
-def read_traces(root, pattern, nulls):
-    """Join files. A new first column says which file a row is from. Columns that a file does
-    not have are null."""
-    paths = sorted(glob.glob(os.path.join(root, pattern)))
-    if not paths:
-        sys.exit(f"no files {os.path.join(root, pattern)}")
+def read_traces(archive, nulls):
+    """Join the files of an archive. A new first column says which file a row is from. Columns
+    that a file does not have are null."""
     tables = []
-    for path in paths:
-        table = read_csv(path, nulls)
-        trace = os.path.relpath(path, root).replace(os.sep, "/")
-        tables.append(table.add_column(0, "trace", pa.array([trace] * table.num_rows)))
+    with tarfile.open(fileobj=archive, mode="r|") as files:
+        for file in files:
+            table = read_csv(pa.BufferReader(files.extractfile(file).read()), nulls)
+            tables.append(table.add_column(0, "trace", pa.array([file.name] * table.num_rows)))
     names = list(dict.fromkeys(name for table in tables for name in table.column_names))
     columns = []
     for name in names:
@@ -74,41 +79,24 @@ def read_traces(root, pattern, nulls):
     return pa.table(columns, names=names)
 
 
-def one_csv(pattern):
-    def load(root):
-        paths = glob.glob(os.path.join(root, pattern))
-        if len(paths) != 1:
-            sys.exit(f"{len(paths)} files {os.path.join(root, pattern)} instead of one")
-        return read_csv(paths[0])
-    return load
-
-
-def in_repository(name):
-    return lambda _: pq.read_table(os.path.join(DATA, name))
-
-
-INCLUDED = {
-    "UCC 4G": in_repository("ucc-4g.parquet"),
-    "DTU 4G": in_repository("dtu-4g.parquet"),
-}
 TABLES = {
-    "Vienna, phone, 4G": one_csv("*/phone/phone_data_lte.csv"),
-    "Vienna, phone, 5G": one_csv("*/phone/phone_data_5g.csv"),
-    "Vienna, scanner, 4G": one_csv("*/scanner/scanner_data_lte.csv"),
-    "Vienna, scanner, 5G": one_csv("*/scanner/scanner_data_5g.csv"),
-    "Salzburg 4G": one_csv("SRFG-v1.csv"),
-    **INCLUDED,
-    "UCC, simulated 4G": lambda root: read_traces(
-        os.path.join(root, "ucc-ns3"), "sampling_interval/250ms/*.csv", ["", "nan"]),
+    "Vienna, phone, 4G": lambda root: read_csv(original(root, "vienna-phone-4g.csv")),
+    "Vienna, phone, 5G": lambda root: read_csv(original(root, "vienna-phone-5g.csv")),
+    "Vienna, scanner, 4G": lambda root: read_csv(original(root, "vienna-scanner-4g.csv")),
+    "Vienna, scanner, 5G": lambda root: read_csv(original(root, "vienna-scanner-5g.csv")),
+    "Salzburg 4G": lambda root: read_csv(original(root, "salzburg-4g.csv")),
+    "UCC 4G": lambda root: read_traces(original(root, "ucc-4g.tar"), ["", "-"]),
+    "DTU 4G": lambda root: read_csv(original(root, "dtu-4g.csv")),
+    "UCC, simulated 4G": lambda root: read_traces(original(root, "ucc-simulated-4g.tar"),
+                                                  ["", "nan"]),
 }
+# The same tables in data/, which need no download.
+INCLUDED = {"UCC 4G": "ucc-4g.parquet", "DTU 4G": "dtu-4g.parquet"}
 
 
 def rebuild(root):
-    tables = {
-        "ucc-4g.parquet": read_traces(os.path.join(root, "ucc"), "*/*.csv", ["", "-"]),
-        "dtu-4g.parquet": read_csv(os.path.join(root, "dtu.csv")),
-    }
-    for name, table in tables.items():
+    for table, name in INCLUDED.items():
+        table = TABLES[table](root)
         path = os.path.join(DATA, name)
         pq.write_table(table, path, compression="zstd", compression_level=19)
         formats.check(name, table, pq.read_table(path))
@@ -119,7 +107,8 @@ def rebuild(root):
 # --- measurement ------------------------------------------------------------
 
 def measure(name, root, results):
-    table = TABLES[name](root).combine_chunks()
+    table = TABLES[name](root) if root else pq.read_table(os.path.join(DATA, INCLUDED[name]))
+    table = table.combine_chunks()
     pa.set_cpu_count(1)
     formats.set_worker_threads(0)
     tuned = formats.parquet_encodings(table)
@@ -163,7 +152,7 @@ def print_table(head, rows):
     print()
 
 
-def compare(names, root):
+def compare(names, root=None):
     context = multiprocessing.get_context("spawn")
     results = {}
     for name in names:
@@ -212,11 +201,11 @@ def compare(names, root):
 def main():
     arguments = sys.argv[1:]
     if not arguments:
-        compare(INCLUDED, None)
-    elif len(arguments) == 1 and not arguments[0].startswith("-"):
-        compare(TABLES, arguments[0])
-    elif len(arguments) == 2 and arguments[0] == "--rebuild":
+        compare(INCLUDED)
+    elif arguments[0] == "--rebuild" and len(arguments) == 2:
         rebuild(arguments[1])
+    elif os.path.isdir(arguments[0]) and all(name in TABLES for name in arguments[1:]):
+        compare(arguments[1:] or TABLES, arguments[0])
     else:
         sys.exit(__doc__)
 
