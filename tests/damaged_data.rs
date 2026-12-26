@@ -1,6 +1,7 @@
 //! Damaged data gives errors, or other values where nothing can tell. It never panics and
 //! never asks for much more memory than the data can need.
 
+#[path = "common/random.rs"]
 mod random;
 
 use std::alloc::{GlobalAlloc, Layout, System};

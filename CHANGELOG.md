@@ -36,6 +36,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - Python: `write_table` with a `schema` whose units of time or decimal scales differ from those
   of the table wrote wrong values: 5 seconds became 5 milliseconds. They are converted now,
   and it is an error if that would change a value.
+- Python: with pyarrow 14 and 15, `write_table` failed with an `AttributeError`. The package
+  needs pyarrow 16 or later, and says so if it finds an older one.
 
 ## [0.1.0] - 2026-12-25
 

@@ -1,5 +1,6 @@
 //! The documents agree with the program: the `console` examples print what the documents show,
 //! `docs/CLI.md` describes the commands and options that there are, and links point to something.
+//! And no file of the tests is forgotten.
 //!
 //! The Rust examples are documentation tests, see the end of `src/lib.rs`.
 #![cfg(all(feature = "cli", feature = "datafusion"))]
@@ -92,7 +93,8 @@ fn comparable(line: &str) -> Vec<&str> {
     kept.map(|i| words[i]).collect()
 }
 
-/// Runs the examples of a document in an empty folder, one after the other.
+/// Runs the examples of a document in an empty folder, one after the other. Those that show an
+/// error must fail, and all others succeed.
 fn run_examples(document: &str) {
     let folder = tempfile::tempdir().unwrap();
     let calls: Vec<u8> = (0..CALLS.len())
@@ -126,8 +128,12 @@ fn run_examples(document: &str) {
             .lines()
             .map(comparable)
             .eq(shown.iter().map(|line| comparable(line)));
-        if !same {
-            problems.push(format!("{document}:{line}: `{command}` prints\n{printed}"));
+        let fails = shown.iter().any(|line| line.starts_with("error:"));
+        if !same || output.status.success() == fails {
+            let status = output.status;
+            problems.push(format!(
+                "{document}:{line}: `{command}` ends with {status} and prints\n{printed}"
+            ));
         }
     }
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
@@ -287,4 +293,26 @@ fn links_between_the_documents_point_to_a_file_and_a_heading() {
         }
     }
     assert!(broken.is_empty(), "{broken:#?}");
+}
+
+// --- Tests ------------------------------------------------------------------
+
+/// The tests in a file that `main.rs` does not name would never run.
+#[test]
+fn every_file_of_the_tests_belongs_to_a_program() {
+    let mut forgotten = Vec::new();
+    for folder in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")).unwrap() {
+        let folder = folder.unwrap().path();
+        let Ok(program) = std::fs::read_to_string(folder.join("main.rs")) else {
+            continue;
+        };
+        for file in std::fs::read_dir(&folder).unwrap() {
+            let file = file.unwrap().path();
+            let name = file.file_stem().unwrap().to_str().unwrap();
+            if name != "main" && !program.contains(&format!("\nmod {name};\n")) {
+                forgotten.push(file);
+            }
+        }
+    }
+    assert!(forgotten.is_empty(), "{forgotten:#?}");
 }

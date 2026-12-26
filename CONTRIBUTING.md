@@ -41,11 +41,11 @@ cargo test --all-features
 cargo build --no-default-features
 ```
 
-One test file, or one test of it:
+The tests of one topic, or some of them:
 
 ```bash
-cargo test --all-features --test roundtrip
-cargo test --all-features --test roundtrip -- delta
+cargo test --all-features --test types
+cargo test --all-features --test types lists::
 ```
 
 After a change of the library, also check the Python package and the DuckDB extension.
@@ -62,9 +62,11 @@ bash duckdb/smoke.sh
 - Every fix and every new feature gets a test that fails without it.
 - Test with no rows, with one row, with nulls, with equal values, and with the smallest and the
   largest values of a type.
-- `tests/roundtrip.rs` and `tests/file_format.rs` are good examples to start from.
-- `tests/datafusion_pruning_equivalence.rs` runs queries with and without statistics. Extend it if
-  a new type or condition can skip data.
+- Every folder in `tests/` is one program for one topic, such as `tests/types/`. Its `main.rs` names
+  the files, so a new file needs a line there.
+- `tests/coders/roundtrip.rs` and `tests/file_format/roundtrip.rs` are good examples to start from.
+- `tests/sql/pruning_equivalence.rs` runs queries with and without statistics. Extend it if a new
+  type or condition can skip data.
 - `PROTIUM_PARQUET_PATH=hits_1.parquet cargo test --release --all-features` runs some of the tests
   on real data. `scripts/fetch-fixtures.sh` downloads the file.
 
@@ -110,8 +112,9 @@ are in every file, so they never get another meaning. A change needs:
 1. the new description in `docs/FORMAT.md`;
 2. the same change in `python/tests/format_reader.py`, a second reader that was written from this
    description alone;
-3. a file with it in `tests/files/`: add it to `samples()` in `tests/samples/mod.rs`, then
-   `cargo test --test archive -- --ignored` writes the file. Those that are there stay as they are;
+3. a file with it in `tests/fixtures/archive/`: add it to `samples()` in `tests/common/samples.rs`,
+   then `cargo test --test file_format -- --ignored` writes the file. Those that are there stay as
+   they are;
 4. a line in the changelog. If older files cannot be read any more, the version in the header goes
    up, and the line says so.
 
@@ -123,7 +126,7 @@ program. A coder that becomes part of Protium also needs:
 1. a name that is not used yet, registered in `src/core/registry.rs`. A coder with other parameters
    that a reader needs is another coder, with another name;
 2. its bytes in `docs/FORMAT.md`, as above;
-3. tests with random values in `tests/coder_properties.rs`, and with damaged bytes in
+3. tests with random values in `tests/coders/properties.rs`, and with damaged bytes in
    `tests/damaged_data.rs`;
 4. measurements on real tables that show what it is better for, and how fast it is.
 
@@ -145,18 +148,18 @@ cargo bench --bench pipelines -- timestamps   # one group
 cargo bench --bench coders --bench pipelines --bench slice -- --quick   # a few seconds
 ```
 
-These reports are tests that print tables, and also write them into `target/`:
+These print tables, and also write them into `target/`:
 
-| Test | What it compares |
+| Benchmark | What it compares |
 |---|---|
-| `compression_report` | Coders with gzip, lz4, zstd and pcodec on 12 generated columns: size, and speed in both directions. It fails if a ratio falls below a fixed limit. Most limits are far below the present ratios, so compare the tables too |
+| `compression_report` | Coders with gzip, lz4, zstd and pcodec on 12 generated columns: size, and speed in both directions |
 | `format_comparison_report` | The size of files with Parquet, Avro, CSV and JSON |
 | `avro_5g_mr_report` | Nested measurement reports with Avro |
 | `sqlite_comparison_report` | Queries with SQLite |
 | `starrocks_report` | Coders with those of StarRocks |
 
 ```bash
-cargo test --release --all-features --test compression_report -- --nocapture
+cargo bench --all-features --bench compression_report
 ```
 
 ## Pull requests
