@@ -33,11 +33,11 @@ columns and values of the CSV file.
 
 ## Making the files again
 
-`scripts/drive_tests.py --rebuild <dir>` writes both files from the CSV files of the sources.
-With the versions in `scripts/requirements.txt` the result is the same, byte by byte. The
-directory needs:
+The CSV files as they were published, and more tables, are in
+[benchmark-data](https://github.com/protium-data/benchmark-data). These commands write both files again.
+With the versions in `scripts/requirements.txt` the result is the same, byte by byte:
 
-```text
-<dir>/ucc/{bus,car,pedestrian,static,train}/*.csv     from LTE_Dataset.zip
-<dir>/dtu.csv                                         from IEEE Dataport, needs an account
+```bash
+scripts/fetch-fixtures.sh --drive-tests <dir>
+python3 scripts/drive_tests.py --rebuild <dir>
 ```

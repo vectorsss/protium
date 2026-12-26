@@ -11,7 +11,7 @@
 #
 # The DoNext dataset (CC BY 4.0) is published on TU Dortmund's Dataverse:
 #   https://doi.org/10.17877/TUDODATA-2026-T6MYPO
-# The full set is ~4.6 GB, but this benchmark only needs one file —
+# The full set is ~4.8 GB, but this benchmark only needs one file —
 # H-Bahn/cell_data.csv (~100 MB, the serving-cell Measurement-Report workload).
 # `--fetch` downloads exactly that file (cached under target/donext/) and runs
 # the benchmark on it, so no manual download is required.
@@ -20,7 +20,7 @@
 #   scripts/donext_benchmark.sh --fetch [max_rows]            # auto-download + run
 #   scripts/donext_benchmark.sh <path/to/data.csv> [max_rows] [delimiter]
 #
-#   --fetch    download H-Bahn/cell_data.csv from Dataverse, then benchmark it
+#   --fetch    download H-Bahn/cell_data.csv, then benchmark it
 #              (max_rows defaults to 100000 in this mode; delimiter is ';').
 #   max_rows   optional — take only the first N rows (default: whole file).
 #              Recommended: 100000 — keeps `optimize-schema` fast.

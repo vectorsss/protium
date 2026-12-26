@@ -42,8 +42,7 @@ steps below.
 | Rust 1.88 or later | everything |
 | Python 3.12 or later | the comparisons with other formats |
 | `curl` | the downloads |
-| `unzip` | the drive tests (§1.7) |
-| `zstd` (the command) | the comparison with `csv.zst` (§1.5) |
+| `zstd` (the command) | DoNext, and the comparison with `csv.zst` (§1.5) |
 | 6 GB of disk space, and 5 GB more for all of DoNext | builds and data |
 | 8 GB of memory | one table at a time is in memory |
 
@@ -54,12 +53,12 @@ The scripts run on Linux and macOS.
 | Data | What it is | Size | License | Source |
 |---|---|---:|---|---|
 | ClickBench `hits_1.parquet` | web analytics: 1 M rows, 105 columns, mostly integers and texts | 175 MB | see [ClickBench](https://github.com/ClickHouse/ClickBench) | [download](https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_1.parquet) |
-| DoNext | 5G/4G measurements of TU Dortmund: 11 CSV tables, many decimal numbers | 4.8 GB | CC BY 4.0 | [doi.org/10.17877/TUDODATA-2026-T6MYPO](https://doi.org/10.17877/TUDODATA-2026-T6MYPO) |
-| UCC | 4G traces of a phone, University College Cork | 1.3 MB | CC BY 4.0 | in [`data/`](../data/README.md) |
-| DTU | 4G signals around a campus, Technical University of Denmark | 0.7 MB | CC BY 4.0 | in [`data/`](../data/README.md) |
-| Vienna | 4G/5G drive tests with phones and a scanner, TU Wien: 4 tables | 754 MB | CC BY 4.0 | [doi.org/10.5281/zenodo.21372657](https://doi.org/10.5281/zenodo.21372657) |
-| Salzburg | 4G drive tests, Salzburg Research | 47 MB | Apache-2.0 | [mherlich/wireless-data-set](https://github.com/mherlich/wireless-data-set) |
-| UCC, simulated | 4G simulation with ns-3, University College Cork | 4 MB | CC BY 4.0 | [doi.org/10.5281/zenodo.1219679](https://doi.org/10.5281/zenodo.1219679) |
+| DoNext | 5G/4G measurements of TU Dortmund: 11 CSV tables, many decimal numbers | 4.8 GB, 388 MB to download | CC BY 4.0 | [benchmark-data](https://github.com/protium-data/benchmark-data) |
+| UCC | 4G traces of a phone, University College Cork | 1.5 MB | CC BY 4.0 | [benchmark-data](https://github.com/protium-data/benchmark-data) |
+| DTU | 4G signals around a campus, Technical University of Denmark | 0.5 MB | CC BY 4.0 | [benchmark-data](https://github.com/protium-data/benchmark-data) |
+| Vienna | 4G/5G drive tests with phones and a scanner, TU Wien: 4 tables | 36 MB | CC BY 4.0 | [benchmark-data](https://github.com/protium-data/benchmark-data) |
+| Salzburg | 4G drive tests, Salzburg Research | 6 MB | Apache-2.0 | [benchmark-data](https://github.com/protium-data/benchmark-data) |
+| UCC, simulated | 4G simulation with ns-3, University College Cork | 2.5 MB | CC BY 4.0 | [benchmark-data](https://github.com/protium-data/benchmark-data) |
 
 ```bash
 scripts/fetch-fixtures.sh                       # ClickBench → hits_1.parquet
@@ -68,16 +67,20 @@ export DONEXT="$HOME/DoNext"                    # any directory
 scripts/fetch-fixtures.sh --donext "$DONEXT"    # all 11 tables of DoNext
 
 export DRIVE_TESTS="$HOME/drive-tests"          # any directory
-scripts/fetch-fixtures.sh --drive-tests "$DRIVE_TESTS"   # Vienna, Salzburg, UCC simulated
+scripts/fetch-fixtures.sh --drive-tests "$DRIVE_TESTS"   # Vienna, Salzburg, UCC, DTU
 ```
 
-Every download must have the SHA-256 that is written in the script. Files that are complete are
+[benchmark-data](https://github.com/protium-data/benchmark-data) has the tables as they were published,
+but compressed, and names their authors and sources. Those of UCC and DTU are also in
+[`data/`](../data/README.md), as Parquet files for the tests.
+
+Every file must have the SHA-256 that is written in the script. Files that are complete are
 kept, so the command can be repeated after an interruption.
 
 To start with less, name single tables. `flat` and `parquet` below use the tables they find:
 
 ```bash
-scripts/fetch-fixtures.sh --donext "$DONEXT" H-Bahn/cell_data.csv Mobile/iperf_data.csv   # 185 MB
+scripts/fetch-fixtures.sh --donext "$DONEXT" H-Bahn/cell_data.csv Mobile/iperf_data.csv   # 30 MB
 ```
 
 All numbers here are for version 2 of DoNext, of July 2026. Version 1 has other files for

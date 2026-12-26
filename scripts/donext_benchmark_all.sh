@@ -11,8 +11,8 @@
 #
 #   <dataset_dir>  a local DoNext download — the dir containing H-Bahn/, Mobile/,
 #                  static/ with their *_data.csv files.
-#   --fetch-all    download every *_data.csv (~4.8 GB) from TU Dortmund's
-#                  Dataverse into target/donext/full/ first, then benchmark.
+#   --fetch-all    download every *_data.csv (388 MB, ~4.8 GB unpacked) into
+#                  target/donext/full/ first, then benchmark.
 #   max_rows       per-file row cap (default 100000; keeps optimize-schema fast).
 #
 # Requires: release protium (cargo build --release --features cli), zstd, and

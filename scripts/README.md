@@ -11,9 +11,9 @@ packages in the versions that were measured.
 
 ```bash
 scripts/fetch-fixtures.sh                              # ClickBench, 175 MB → hits_1.parquet
-scripts/fetch-fixtures.sh --donext <dir>               # all of DoNext, 4.8 GB → <dir>
+scripts/fetch-fixtures.sh --donext <dir>               # all of DoNext, 388 MB → <dir>, 4.8 GB
 scripts/fetch-fixtures.sh --donext <dir> H-Bahn/cell_data.csv      # single tables
-scripts/fetch-fixtures.sh --drive-tests <dir>          # Vienna, Salzburg, UCC simulated, 806 MB
+scripts/fetch-fixtures.sh --drive-tests <dir>          # eight other 4G/5G tables, 47 MB → <dir>
 ```
 
 With `hits_1.parquet`, `PROTIUM_PARQUET_PATH=hits_1.parquet cargo test --release` also runs
@@ -42,11 +42,10 @@ Runs an apples-to-apples compression comparison on a real telecom CSV:
 
 ### Easiest: `--fetch` (auto-download just the file it needs)
 
-The full DoNext set is ~4.6 GB, but the benchmark only needs one file —
+The full DoNext set is ~4.8 GB, but the benchmark only needs one file —
 `H-Bahn/cell_data.csv` (~100 MB, the serving-cell Measurement-Report
-workload). `--fetch` downloads exactly that file from TU Dortmund's
-Dataverse (kept in `target/donext/full/`, gitignored) and runs the
-benchmark on it:
+workload). `--fetch` gets exactly that file (kept in `target/donext/full/`,
+gitignored) and runs the benchmark on it:
 
 ```bash
 cargo build --release --features cli      # one-time
@@ -105,7 +104,7 @@ cargo build --release --features cli
 # Point it at a local DoNext download (the dir with H-Bahn/, Mobile/, static/):
 scripts/donext_benchmark_all.sh /path/to/DoNext 100000
 
-# …or let it download every *_data.csv (~4.8 GB) from Dataverse first:
+# …or let it download every *_data.csv first (388 MB, ~4.8 GB unpacked):
 scripts/donext_benchmark_all.sh --fetch-all 100000
 ```
 
@@ -157,9 +156,10 @@ argument it takes the two in [`../data/`](../data/README.md) and needs no downlo
 are in [`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.7.
 
 ```bash
-python3 scripts/drive_tests.py                  # two tables
+python3 scripts/drive_tests.py                          # two tables, from data/
 scripts/fetch-fixtures.sh --drive-tests <dir>
-python3 scripts/drive_tests.py <dir>            # all eight
+python3 scripts/drive_tests.py <dir>                    # all eight
+python3 scripts/drive_tests.py <dir> "Salzburg 4G"      # only this one
 ```
 
 ## `csv_to_avro.py`
