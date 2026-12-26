@@ -1,9 +1,9 @@
 //! Parquet schema → Protium [`crate::Schema`] translator.
 //!
-//! # Feature flag: `parquet`
+//! # Feature flag: `schema-parquet`
 //!
 //! ```toml
-//! protium = { features = ["schema-parquet"] }
+//! protium = { version = "0.1", features = ["schema-parquet"] }
 //! ```
 //!
 //! # Overview

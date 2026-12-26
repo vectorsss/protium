@@ -1,7 +1,9 @@
 //! Named, pre-fabricated compression pipelines via [`TypedCodec`].
 //!
-//! Instead of building a `Pipeline` by hand, pick a named recipe that matches
-//! your column shape. Each constructor returns a `TypedCodec` whose
+//! These pipelines are fixed. [`compress`](crate::compress) chooses one by the type of the
+//! data, and makes smaller buffers in most cases, so try it first.
+//!
+//! Each constructor returns a `TypedCodec` whose
 //! `compress` / `decompress` methods use the self-describing PTC0 format, so
 //! round-trips work even without keeping the codec object alive between calls.
 

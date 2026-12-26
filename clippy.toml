@@ -1,5 +1,6 @@
-# unwrap/expect/panic are denied in library + binary code (see [lints] in
-# Cargo.toml) but allowed in test code, where a panic IS the failure signal.
+# unwrap/expect/panic are denied in library + binary code (see `#![deny(...)]` in
+# src/lib.rs and src/main.rs) but allowed in test code, where a panic IS the
+# failure signal.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true

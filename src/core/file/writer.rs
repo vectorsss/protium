@@ -57,9 +57,9 @@ pub(super) fn file_pipelines(spec: &ColumnSpec, registry: &CoderRegistry) -> Res
 /// Writes a `.protium` file column-by-column, stripe-by-stripe.
 ///
 /// Obtain one via [`ProtiumWriter::new`]. Call [`write_column`] for every
-/// column in every stripe, then [`finish_stripe`] between stripes, and
-/// finally [`finish`] to flush the footer. Writing columns out of order or
-/// omitting a column raises an error at [`finish_stripe`] time.
+/// column in every stripe, in any order, then [`finish_stripe`] between stripes,
+/// and finally [`finish`] to write the footer. If a column is missing,
+/// [`finish_stripe`] gives an error.
 ///
 /// [`write_column`]: ProtiumWriter::write_column
 /// [`finish_stripe`]: ProtiumWriter::finish_stripe
@@ -380,8 +380,8 @@ impl<W: Write> ProtiumWriter<W> {
     /// # Errors
     ///
     /// Returns [`ProtiumError::Schema`] if a column is not in the schema, or if
-    /// its type has no single value per row to compare: nested types other than
-    /// `Nullable` and `Dictionary`, and `Decimal128`.
+    /// its type cannot have a filter: booleans, decimals, and nested types other
+    /// than `Nullable` and `Dictionary`.
     ///
     /// [`write_column`]: ProtiumWriter::write_column
     /// [`with_filters_disabled`]: ProtiumWriter::with_filters_disabled

@@ -79,20 +79,15 @@ pub enum CoderKind {
     Block,
 }
 
-/// Whether an algorithm supports independent per-element decoding.
+/// Whether an algorithm can decode a value without those before it.
 ///
-/// This is a property of the **algorithm**, not of the current decode API.
-/// The framework today always decodes the whole column; this enum is exposed
-/// so:
-/// - schemas can declare "this column must support point queries"
-/// - pipeline composition can statically check the property is preserved
-///   (weakest-link: any `SequentialOnly` stage downgrades the whole chain)
-/// - a future `decode_at` / `read_range` reader API can drop in without
-///   touching coder trait signatures
+/// This is a property of the algorithm, for programs that choose coders by it. Files do not
+/// depend on it: they have pages, and
+/// [`ProtiumReader::read_rows`](crate::ProtiumReader::read_rows) decodes only those that it
+/// needs.
 ///
-/// Rule for combining across a pipeline: every stage must be `RandomAccess`
-/// for the pipeline to be `RandomAccess`. A single `SequentialOnly` stage
-/// (delta, leb128, zstd, …) forces sequential decode of the entire chain.
+/// A pipeline is `RandomAccess` only if all of its stages are. A single `SequentialOnly`
+/// stage, such as delta, leb128 or zstd, makes the whole pipeline sequential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AccessPattern {
     /// Must decode from the start to reach element `i`.
@@ -382,8 +377,7 @@ pub trait Coder: Send + Sync {
 
 /// Per-element (streaming) coder.
 ///
-/// `encode` and `decode` operate element-by-element — the output length
-/// equals the input length for most transformations (delta, leb128, rle).
+/// `encode` and `decode` work through the values one after the other.
 /// Must come before all [`BlockCoder`]s in a [`Pipeline`](crate::Pipeline).
 pub trait NonBlockCoder: Coder {
     /// Encode `input`, producing a new column of possibly different type.
@@ -399,17 +393,18 @@ pub(crate) const MAX_RUN: usize = 1 << 24;
 
 /// Whole-buffer coder (compressor / decompressor).
 ///
-/// `encode_block` and `decode_block` consume the entire input buffer at once.
-/// Block coders always produce and consume [`DataType::Bytes`].
+/// `encode_block` and `decode_block` consume the entire input buffer at once. Some take
+/// bytes, such as `zstd`, and others numbers, such as `pcodec`. Nearly all of them produce
+/// [`DataType::Bytes`].
 /// Must come after all [`NonBlockCoder`]s in a [`Pipeline`](crate::Pipeline).
 ///
 /// The columns of a file are cut into pages that can be read on their own. By default
 /// every page is a block. A coder that can do better keeps what the pages have in
 /// common in a place of its own.
 pub trait BlockCoder: Coder {
-    /// Compress the entire `input` buffer into a `Bytes` output.
+    /// Encode the entire `input` buffer.
     fn encode_block(&self, input: &ColumnData) -> Result<ColumnData>;
-    /// Decompress the `input` `Bytes` buffer.
+    /// Decode the output of [`encode_block`](BlockCoder::encode_block).
     fn decode_block(&self, input: &ColumnData) -> Result<ColumnData>;
 
     /// Compress pages. If they share nothing, every page must be a block.

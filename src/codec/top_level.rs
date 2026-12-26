@@ -9,7 +9,7 @@ use super::default::{build_pipeline, default_pipeline_for};
 use super::header::{Ptc0Header, read_header, write_header};
 
 // ---------------------------------------------------------------------------
-// Tier 1 — self-describing with default pipeline
+// The default pipeline of the type
 // ---------------------------------------------------------------------------
 
 /// Compress typed column data into a self-describing PTC0 byte buffer.
@@ -60,7 +60,7 @@ pub fn decompress(bytes: &[u8]) -> Result<ColumnData> {
 }
 
 // ---------------------------------------------------------------------------
-// Tier 2 — custom pipeline, still self-describing
+// Another pipeline, with the same header
 // ---------------------------------------------------------------------------
 
 /// Compress typed column data using a caller-chosen pipeline.
@@ -103,7 +103,7 @@ pub fn compress_with(data: ColumnData, pipeline: &Pipeline) -> Result<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// Tier 3 — bare bytes (expert path, caller must supply pipeline at decode time)
+// Only the encoded bytes: the caller must know the pipeline to decode them
 // ---------------------------------------------------------------------------
 
 /// Compress typed column data through an explicit pipeline — **no header**.
@@ -357,7 +357,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Tier 2: compress_with (self-describing with custom pipeline)
+    // compress_with: another pipeline, with the same header
     // -----------------------------------------------------------------------
 
     #[test]
@@ -384,7 +384,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Tier 3: compress_with_pipeline / decompress_with_pipeline (bare bytes)
+    // compress_with_pipeline / decompress_with_pipeline: only the encoded bytes
     // -----------------------------------------------------------------------
 
     #[test]

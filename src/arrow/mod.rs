@@ -50,14 +50,9 @@
 //! Columns without nulls hand over their buffers: numbers, texts and byte
 //! strings are not copied.
 //!
-//! `from_arrow_array` on an array with a null buffer always produces the
-//! recursive `Nullable { present, value }` form. The inner `value` is
-//! **compact** — only valid rows extracted.
-//!
-//! # Inverse direction note
-//!
-//! `from_arrow_array` always produces **recursive-shaped** `LogicalColumn`
-//! variants (`Nullable`, `List`, etc.).
+//! `from_arrow_array` gives a `Nullable` column if the type that it is asked for
+//! is `Nullable`, also if the array has no nulls. Its values are **compact** again.
+//! For any other type, a null in the array is an error.
 
 pub mod from_arrow;
 mod memory;

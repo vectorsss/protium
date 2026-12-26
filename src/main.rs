@@ -1,19 +1,19 @@
-//! `protium` — columnar compression toolkit binary.
+//! `protium` — converts, queries and checks `.protium` files.
 //!
 //! # Subcommands
 //!
 //! | Subcommand | Description |
 //! |---|---|
-//! | `convert` | Convert CSV / JSON / Parquet / Avro ↔ `.protium`, and BER → `.protium` |
-//! | `infer-schema` | Emit a Tier-1 default schema for the given input file |
-//! | `optimize-schema` | Emit a measured-optimal schema (runs optimizer) |
-//! | `compare` | Compression-rate table across codec terminals |
+//! | `convert` | Convert CSV, JSON, Parquet and Avro to `.protium` and back, and read BER |
+//! | `infer-schema` | Write the schema that a file gets by default |
+//! | `optimize-schema` | Write a schema with encodings chosen by measuring |
+//! | `compare` | Compare zstd, lz4 and snappy on the data of a file |
 //! | `slice` | Copy some columns of a `.protium` file into a new one |
-//! | `stats` | Sizes and value ranges of the columns of a `.protium` file |
-//! | `verify` | Read all columns from a `.protium` file and verify integrity |
-//! | `catalog list` | List all BLAKE3 hashes registered in a catalog directory |
-//! | `catalog verify` | Verify catalog directory consistency |
-//! | `sql` | Run a SQL query against one or more `.protium` files (requires `datafusion` feature) |
+//! | `stats` | Show the size, the smallest and the largest value of every column |
+//! | `verify` | Read a whole `.protium` file and check it |
+//! | `catalog list` | List the schemas in a catalog |
+//! | `catalog verify` | Check the schemas in a catalog |
+//! | `sql` | Run an SQL query on `.protium` files (needs the feature `datafusion`) |
 
 // Safety-first: deny panicking unwrap/expect/panic in binary code too (the
 // library is covered by the same deny in lib.rs). See lib.rs for rationale.
@@ -42,14 +42,45 @@ fn parse_delimiter(s: &str) -> anyhow::Result<u8> {
 }
 
 // ---------------------------------------------------------------------------
+// Examples for `--help`. In doc comments, clap would join the lines.
+// ---------------------------------------------------------------------------
+
+const CONVERT_EXAMPLES: &str = "\
+Examples:
+  protium convert data.csv -o data.protium
+  protium convert data.csv -o data.protium --optimize
+  protium convert data.csv -o data.protium --delimiter ';' --null-value -
+  protium convert data.txt -o data.protium --from csv
+  protium convert data.csv -o data.protium --schema data.schema.json --strict-schema
+  protium convert data.protium -o data.parquet
+  protium convert cdr.ber -o cdr.protium --asn1 GPRSChargingDataTypes.asn --asn1 modules/";
+
+const OPTIMIZE_SCHEMA_EXAMPLES: &str = "\
+Examples:
+  protium optimize-schema events.csv --out events.schema.json
+  protium optimize-schema day*.csv --out events.schema.json";
+
+const SLICE_EXAMPLES: &str = "\
+Examples:
+  protium slice events.protium -o subset.protium --columns ts,user_id
+  protium slice events.protium -o subset.protium --columns ts --catalog schemas/";
+
+#[cfg(feature = "datafusion")]
+const SQL_EXAMPLES: &str = "\
+Examples:
+  protium sql \"SELECT count(*) FROM events\" events.protium
+  protium sql \"SELECT a.id, b.label FROM a JOIN b ON a.id = b.id\" a.protium b.protium
+  protium sql \"SELECT * FROM january LIMIT 5\" january=2026-01.protium";
+
+// ---------------------------------------------------------------------------
 // CLI definitions
 // ---------------------------------------------------------------------------
 
-/// Protium columnar-compression toolkit.
+/// Converts, queries and checks `.protium` files.
 #[derive(Parser)]
 #[command(
     name    = "protium",
-    about   = "Protium columnar-compression toolkit",
+    about   = "Converts, queries and checks .protium files",
     version,
     propagate_version = true,
     // No-args invocation prints help instead of clap's terse error.
@@ -65,40 +96,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Convert between `.protium` and external formats (CSV / JSON / Parquet / Avro).
+    /// Convert CSV, JSON, Parquet and Avro files to `.protium` and back.
     ///
-    /// Direction is inferred from the file extensions of `input` and `-o`.
-    /// Use `--from` and `--to` to override extension-based detection.
-    /// `--catalog DIR` opts into catalog-mode output, or supplies the
-    /// resolver when reading a catalog-mode input. `--delimiter` sets the CSV
-    /// field separator (e.g. `;` for European CSV).
+    /// The extensions of the two files say which formats they have. If they do not, use
+    /// `--from` and `--to`. One of the two must be a `.protium` file.
     ///
-    /// Supported format names: `csv`, `json`, `parquet`, `avro`, `avsc`, `ber`, `protium`.
-    /// `.avro` (Object Container) is read/write data; `.avsc` is an Avro
-    /// schema only — it provides a schema for an external→`.protium` import but
-    /// carries no rows, so `--to avsc` is rejected (use `--to avro`).
-    /// `.ber` and `.der` are records in the encodings BER and DER of ASN.1, such as
-    /// the charging records of telecom networks. They can only be read, and need the
-    /// ASN.1 modules that describe them.
-    ///
-    /// Examples:
-    ///   protium convert data.csv -o data.protium
-    ///   protium convert data.protium  -o out.csv
-    ///   protium convert data.protium  -o out.avro
-    ///   protium convert data.txt -o data.protium --from csv --to protium
-    ///   protium convert euro.csv -o euro.protium --delimiter ';'
-    ///   protium convert data.csv -o data.protium --optimize
-    ///   protium convert data.csv -o data.protium --catalog /path/to/catalog
-    ///   protium convert cdr.ber -o cdr.protium --asn1 GPRSChargingDataTypes.asn --asn1 modules/
-    #[command(arg_required_else_help = true)]
+    /// Files with the extensions .ber and .der have records in the encodings BER and DER of
+    /// ASN.1, such as the charging records of mobile networks. They can only be read, and
+    /// need the ASN.1 modules that describe them.
+    #[command(arg_required_else_help = true, after_long_help = CONVERT_EXAMPLES)]
     Convert(Box<ConvertArgs>),
 
-    /// Infer a Tier-1 default schema from an input file and emit it as JSON.
+    /// Write the schema that a file gets by default, as JSON.
     ///
-    /// Writes to `--out` file if specified, otherwise to stdout.
+    /// Also reads schemas without data: Avro schemas (.avsc) and ASN.1 modules (.asn, .asn1).
     #[command(arg_required_else_help = true)]
     InferSchema {
-        /// Input file (.csv / .json / .parquet / .avro / .avsc / .asn / .asn1)
+        /// Input file (.csv, .json, .ndjson, .parquet, .avro, .avsc, .asn or .asn1)
         input: PathBuf,
         /// The ASN.1 type to convert: a SEQUENCE, SET or CHOICE. Only for .asn / .asn1
         /// inputs. Not needed if the input has only one type that no other type uses.
@@ -108,11 +122,10 @@ enum Commands {
         /// .asn / .asn1 files. Can be given several times.
         #[arg(long = "import", value_name = "PATH")]
         imports: Vec<PathBuf>,
-        /// Write schema JSON to this file (stdout if omitted)
+        /// Write the schema to this file instead of standard output
         #[arg(long, value_name = "SCHEMA.json")]
         out: Option<PathBuf>,
-        /// CSV field delimiter (single ASCII character). Default: ','.
-        /// Use ';' for European-style CSV. Ignored for non-CSV inputs.
+        /// The character between the fields of CSV files, such as `;`
         #[arg(long, value_name = "CHAR", default_value = ",")]
         delimiter: String,
         /// A text in CSV inputs that means null, such as `-` or `-999`, so that a column
@@ -123,32 +136,24 @@ enum Commands {
         null_value: Vec<String>,
     },
 
-    /// Produce a measured-optimal schema by running the optimizer.
+    /// Write a schema with encodings that are chosen by measuring, as JSON.
     ///
-    /// Picks per-column encodings by measuring them on a representative prefix
-    /// of the data (the default `--sample-rows 131072`), then emits the schema
-    /// as JSON. Apply it to the full dataset with `convert --schema`. Use
-    /// `--sample-rows 0` to measure on the whole file (slow on large inputs:
-    /// the picker is O(rows × candidate encodings)).
-    /// Writes to `--out` file if specified, otherwise to stdout.
+    /// Tries several encodings for every column on the first rows, and takes the smallest.
+    /// Use the schema with `convert --schema`, for these files and for others of the same
+    /// kind.
     ///
     /// With several files, the types fit all values of all of them, and the encodings
-    /// are those that make the files smallest together. Notes say which files made a
-    /// column text or nullable.
-    ///
-    /// Examples:
-    ///   protium optimize-schema events.csv --out events.schema.json
-    ///   protium optimize-schema day*.csv --out events.schema.json
-    #[command(arg_required_else_help = true)]
+    /// are those that make the files smallest together. Notes say which file made a type
+    /// wider.
+    #[command(arg_required_else_help = true, after_long_help = OPTIMIZE_SCHEMA_EXAMPLES)]
     OptimizeSchema {
-        /// Input files (.csv / .json / .parquet / .avro), all in the same format
+        /// Input files (.csv, .json, .ndjson, .parquet or .avro), all in the same format
         #[arg(required = true, value_name = "INPUT")]
         inputs: Vec<PathBuf>,
-        /// Write schema JSON to this file (stdout if omitted)
+        /// Write the schema to this file instead of standard output
         #[arg(long, value_name = "SCHEMA.json")]
         out: Option<PathBuf>,
-        /// CSV field delimiter (single ASCII character). Default: ','.
-        /// Use ';' for European-style CSV. Ignored for non-CSV inputs.
+        /// The character between the fields of CSV files, such as `;`
         #[arg(long, value_name = "CHAR", default_value = ",")]
         delimiter: String,
         /// A text in CSV inputs that means null, such as `-` or `-999`, so that a column
@@ -157,116 +162,108 @@ enum Commands {
         /// texts, so `convert --schema` needs no option for them.
         #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         null_value: Vec<String>,
-        /// Rows to sample when measuring encodings, in all files together. 0 = all rows.
-        /// The types always fit all rows.
+        /// How many rows to measure, in all files together. 0 means all rows, which takes
+        /// longer. The types always fit all rows.
         #[arg(long, value_name = "N", default_value_t = cli::optimize_schema::SAMPLE_ROWS)]
         sample_rows: usize,
-        /// zstd compression level for all columns (1–22). Without it, the level is 3, or
-        /// 7 for columns that get more than 3 % smaller with it. Higher levels take longer
-        /// to write, but not to read.
+        /// The level where zstd is used, 1 to 22. Without this option it is 3, or 7 for
+        /// columns that get more than 3 % smaller with it. Higher levels take longer to
+        /// write, but not to read.
         #[arg(long, value_name = "LEVEL")]
         zstd_level: Option<i32>,
     },
 
-    /// Compare compression ratios for different codec terminals on input data.
+    /// Compare zstd, lz4 and snappy on the data of a file.
     ///
-    /// Emits a Markdown table with one row per codec.
+    /// Chooses the encodings of every column once with each of them, and prints the sizes as
+    /// a table in Markdown. Writes no file.
     #[command(arg_required_else_help = true)]
     Compare {
-        /// Input file (.csv / .json / .parquet / .avro)
+        /// Input file (.csv, .json, .ndjson, .parquet or .avro)
         input: PathBuf,
-        /// Comma-separated codec names (default: zstd,lz4,snappy)
+        /// What to compare, comma-separated
         #[arg(long, default_value = "zstd,lz4,snappy", value_name = "CODEC,...")]
         codecs: String,
-        /// CSV field delimiter (single ASCII character). Default: ','.
-        /// Use ';' for European-style CSV. Ignored for non-CSV inputs.
+        /// The character between the fields of CSV files, such as `;`
         #[arg(long, value_name = "CHAR", default_value = ",")]
         delimiter: String,
     },
 
-    /// Slice (project) a subset of columns from a `.protium` file into a new `.protium` file.
+    /// Copy some columns of a `.protium` file into a new one.
     ///
-    /// The output is a fresh self-contained file containing only the
-    /// listed columns, in the given order, preserving each column's encodings
-    /// and the source's stripe boundaries. Columns are decoded and re-encoded
-    /// (not a raw byte copy).
-    ///
-    /// Examples:
-    ///   protium slice events.protium -o subset.protium --columns ts,user_id,label
-    ///   protium slice events.protium -o subset.protium --columns ts --catalog ./catalog
-    #[command(arg_required_else_help = true)]
+    /// Copies the stored bytes as they are, after comparing their checksums. So this is fast,
+    /// and the columns keep their encodings, stripes and statistics. The new file has its
+    /// schema inside, also if the old one needs a catalog.
+    #[command(arg_required_else_help = true, after_long_help = SLICE_EXAMPLES)]
     Slice {
-        /// Input `.protium` file.
+        /// Input `.protium` file
         input: PathBuf,
-        /// Output `.protium` file path.
+        /// Output `.protium` file
         #[arg(short = 'o', long, value_name = "OUTPUT")]
         output: PathBuf,
-        /// Comma-separated column names to keep, in output order.
+        /// The columns to copy, comma-separated, in the order of the new file
         #[arg(long, value_name = "COL,...", value_delimiter = ',', required = true)]
         columns: Vec<String>,
-        /// Catalog directory for resolving a catalog-mode input.
+        /// The directory with the schema of the input, if it was written with `--catalog`
         #[arg(long, value_name = "DIR")]
         catalog: Option<PathBuf>,
     },
 
-    /// Verify a `.protium` file: read all columns and check CRC integrity.
+    /// Read a whole `.protium` file and check it.
+    ///
+    /// Compares all checksums and decodes every value.
     #[command(arg_required_else_help = true)]
     Verify {
-        /// `.protium` file to verify
+        /// The `.protium` file to check
         file: PathBuf,
-        /// Catalog directory for resolving catalog-mode files
+        /// The directory with the schema of the file, if it was written with `--catalog`
         #[arg(long, value_name = "DIR")]
         catalog: Option<PathBuf>,
     },
 
-    /// File-size and value statistics for a `.protium` file.
+    /// Show the size, the smallest and the largest value of every column.
     ///
-    /// By default reads each column to compute min/max — pass --no-values
-    /// to skip the data scan and only show the size breakdown.
+    /// All of this is stored in the file next to the data, so it is fast for large files too.
     #[command(arg_required_else_help = true)]
     Stats {
-        /// Path to the `.protium` file.
+        /// The `.protium` file
         file: PathBuf,
-        /// Skip min/max computation (only show byte sizes).
+        /// Show only the sizes
         #[arg(long)]
         no_values: bool,
-        /// Emit machine-readable JSON instead of a markdown table.
+        /// Print JSON for other programs instead of a table in Markdown
         #[arg(long)]
         json: bool,
-        /// Catalog directory for catalog-mode files.
+        /// The directory with the schema of the file, if it was written with `--catalog`
         #[arg(long, value_name = "DIR")]
         catalog: Option<PathBuf>,
     },
 
-    /// Catalog (shared-schema) administration.
+    /// List or check the schemas in a catalog.
     ///
-    /// Manages the directory-backed schema catalog used by catalog-mode
-    /// `.protium` files.
+    /// A catalog is a directory with schemas. Files that were written with
+    /// `convert --catalog` have only the hash of their schema, and cannot be read without
+    /// the catalog.
     #[command(arg_required_else_help = true, subcommand_required = true)]
     Catalog {
         #[command(subcommand)]
         op: CatalogOp,
     },
 
-    /// Run a SQL query against one or more `.protium` files via DataFusion.
+    /// Run an SQL query on one or more `.protium` files.
     ///
-    /// Each input file is registered as a DataFusion table. By default the
-    /// table name is the filename without the `.protium` extension. To override,
-    /// use `name=path.protium` syntax.
+    /// Every file is a table with the name of the file, without folder and extension. For
+    /// another name, write `name=path`. The SQL is that of Apache DataFusion. Without
+    /// ORDER BY, the rows come in any order.
     ///
-    /// Examples:
-    ///   protium sql "SELECT count(*) FROM hits_1" hits_1.protium
-    ///   protium sql "SELECT a.id, b.label FROM a JOIN b ON a.id = b.id" a.protium b.protium
-    ///   protium sql "SELECT * FROM events LIMIT 5" events=2026-01.protium
-    ///
-    /// Requires building with --features datafusion.
+    /// Files that were written with `convert --catalog` cannot be queried directly. Copy
+    /// their columns with `protium slice` first.
     #[cfg(feature = "datafusion")]
-    #[command(arg_required_else_help = true)]
+    #[command(arg_required_else_help = true, after_long_help = SQL_EXAMPLES)]
     Sql {
-        /// SQL query to execute.
+        /// The query, in quotes
         query: String,
-        /// One or more `.protium` files. Each becomes a registered table.
-        /// Use `name=path.protium` to override the default table name.
+        /// The files, as `path` or `name=path`
         #[arg(required = true)]
         files: Vec<String>,
     },
@@ -277,7 +274,8 @@ enum Commands {
 struct ConvertArgs {
     /// Input file
     input: PathBuf,
-    /// JSON schema file to use for encoding (inferred if omitted; only applies when converting TO .protium)
+    /// A schema with the types and encodings of the columns, from `infer-schema` or
+    /// `optimize-schema`. Only for writing .protium
     ///
     /// If a value does not fit its type in the schema, the column gets a type that
     /// all values fit, and a warning says so. Columns that the schema does not have
@@ -294,35 +292,38 @@ struct ConvertArgs {
     /// files of the same kind, run `optimize-schema` once instead.
     /// Also finds columns that repeat together, as if given with `--group`, if that
     /// makes the sample at least 0.5 % smaller.
-    /// Has no effect when exporting from .protium.
+    /// Only for writing .protium.
     #[arg(long, conflicts_with = "schema")]
     optimize: bool,
-    /// Output file path
+    /// Output file
     #[arg(short = 'o', long, value_name = "OUTPUT")]
     output: PathBuf,
-    /// Override the source format (csv, json, parquet, avro, avsc, ber, protium)
+    /// Format of the input: csv, json, ndjson, parquet, avro, ber, der or protium.
+    /// Without this option, the extension of the file says it
     #[arg(long, value_name = "FMT")]
     from: Option<String>,
-    /// Override the destination format (csv, json, parquet, avro, protium)
+    /// Format of the output: csv, json, ndjson, parquet, avro or protium.
+    /// Without this option, the extension of the file says it
     #[arg(long, value_name = "FMT")]
     to: Option<String>,
-    /// Catalog directory for catalog-mode output or resolving a catalog-mode input
+    /// A directory for schemas. The output gets only the hash of its schema, and the schema
+    /// goes there. Also needed to read a .protium file that was written with this option
     #[arg(long, value_name = "DIR")]
     catalog: Option<PathBuf>,
-    /// CSV-only: error on List/Map/Union types instead of JSON-stringifying them.
-    /// Struct types always flatten to dotted columns regardless of this flag.
+    /// Only for writing CSV: fail if a column has lists, maps or unions, instead of writing
+    /// them as JSON text. A struct is always written as one column per field.
     #[arg(long)]
     csv_strict: bool,
     /// Split the output into stripes of at most N rows each. The default is 131072.
-    /// With 0 all rows are in one stripe, which needs memory for all of them. Has no
-    /// effect when exporting from .protium.
+    /// With 0 all rows are in one stripe, which needs memory for all of them. Only for
+    /// writing .protium.
     #[arg(long, value_name = "N")]
     stripe_rows: Option<usize>,
     /// Columns to write Bloom filters for, comma-separated. SQL queries of the
     /// form `WHERE col = x` then skip stripes without the value. Worth it for
     /// columns with many distinct values that are looked up by value, such as
-    /// subscriber IDs; costs about 1.2 bytes per distinct value per stripe.
-    /// Only when converting TO .protium.
+    /// subscriber IDs; costs about 1.2 bytes per distinct value per stripe. Booleans,
+    /// decimals and nested types cannot have one. Only for writing .protium.
     #[arg(long, value_name = "COLUMNS", value_delimiter = ',')]
     bloom: Vec<String>,
     /// Columns that repeat together, comma-separated, such as
@@ -330,17 +331,16 @@ struct ConvertArgs {
     /// with a number per row, in the stripes where that is smaller. Can be given
     /// several times, for other columns. Replaces the groups that `--optimize`
     /// or `--schema` has. Reading one of the columns alone gets a
-    /// little slower. Only for converting TO .protium.
+    /// little slower. Only for writing .protium.
     #[arg(long, value_name = "COLUMNS")]
     group: Vec<String>,
-    /// CSV field delimiter (single ASCII character). Default: ','.
-    /// Use ';' for European-style CSV. Ignored for non-CSV inputs.
+    /// The character between the fields of CSV files, such as `;`, in the input or the output
     #[arg(long, value_name = "CHAR", default_value = ",")]
     delimiter: String,
     /// A text in CSV inputs that means null, such as `-` or `-999`, so that a column
     /// of numbers stays one. Can be given several times. Replaces the default, which
     /// is NULL, null and NA, or the texts that `--schema` has. The empty text always
-    /// means null. Nulls are exported as the empty text.
+    /// means null, but not in text columns that are not nullable in the schema.
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     null_value: Vec<String>,
     /// ASN.1 modules that describe a BER input: a file, or a directory of .asn /
@@ -370,24 +370,23 @@ struct ConvertArgs {
     split: bool,
 }
 
-/// Operations on a schema catalog directory.
+/// What can be done with a catalog.
 #[derive(Subcommand)]
 enum CatalogOp {
-    /// List the BLAKE3 hashes of all schemas registered in <DIR>.
+    /// Print the hashes of the schemas in a catalog, one per line.
     ///
-    /// Prints one 64-char lowercase hex hash per line, sorted lexicographically.
+    /// They are sorted. The schema with the hash `<hash>` is in the file `<hash>.json`.
     #[command(arg_required_else_help = true)]
     List {
-        /// Catalog directory
+        /// The directory with the schemas
         dir: PathBuf,
     },
-    /// Verify that every <hash>.json in <DIR> hashes to its filename.
+    /// Check that no schema in a catalog was changed.
     ///
-    /// Exits 0 with `OK: {n} schema(s) registered — {dir}` on success.
-    /// Exits non-zero with an error message on any inconsistency.
+    /// Compares the hash of every schema with the name of its file.
     #[command(arg_required_else_help = true)]
     Verify {
-        /// Catalog directory
+        /// The directory with the schemas
         dir: PathBuf,
     },
 }

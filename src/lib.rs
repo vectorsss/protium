@@ -19,6 +19,11 @@
 //! - [`Schema`] + [`CoderRegistry`] — a declarative, JSON-serializable schema.
 //! - [`ProtiumWriter`] / [`ProtiumReader`] — a versioned `.protium` file format.
 //!
+//! The [library guide](https://github.com/protium-data/protium/blob/main/docs/LIBRARY.md) explains
+//! them with complete programs, and [the format of the files][format] is described byte by byte.
+//!
+//! [format]: https://github.com/protium-data/protium/blob/main/docs/FORMAT.md
+//!
 //! # Feature flags
 //!
 //! | Feature | Module | Description |
@@ -27,6 +32,7 @@
 //! | `schema-csv` | `schema::csv` | CSV files |
 //! | `schema-json` | `schema::json` | JSON and NDJSON files |
 //! | `schema-parquet` | `schema::parquet` | Parquet files |
+//! | `schema-asn1` | `schema::asn1` | Records in BER and DER, with the ASN.1 modules that describe them |
 //! | `cli` | — | Enables the `protium` binary |
 //! | `arrow` | `arrow` | Arrow `ArrayRef` ↔ `LogicalColumn` bridge |
 //! | `datafusion` | `sql` | DataFusion `TableProvider` for `.protium` files |
