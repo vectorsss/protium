@@ -1,12 +1,13 @@
 name: CI
 
-# Not for changes of documents alone: docs.yml checks them.
+# Not for changes of documents alone: docs.yml checks them. Only the examples of the Python
+# package need its build.
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", "docs/**"]
+    paths: ["**", "!**.md", "!docs/**", "python/README.md"]
   pull_request:
-    paths-ignore: ["**.md", "docs/**"]
+    paths: ["**", "!**.md", "!docs/**", "python/README.md"]
   workflow_dispatch:
 
 env:
