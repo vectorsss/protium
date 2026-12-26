@@ -93,7 +93,8 @@ fn comparable(line: &str) -> Vec<&str> {
     kept.map(|i| words[i]).collect()
 }
 
-/// Runs the examples of a document in an empty folder, one after the other.
+/// Runs the examples of a document in an empty folder, one after the other. Those that show an
+/// error must fail, and all others succeed.
 fn run_examples(document: &str) {
     let folder = tempfile::tempdir().unwrap();
     let calls: Vec<u8> = (0..CALLS.len())
@@ -127,8 +128,12 @@ fn run_examples(document: &str) {
             .lines()
             .map(comparable)
             .eq(shown.iter().map(|line| comparable(line)));
-        if !same {
-            problems.push(format!("{document}:{line}: `{command}` prints\n{printed}"));
+        let fails = shown.iter().any(|line| line.starts_with("error:"));
+        if !same || output.status.success() == fails {
+            let status = output.status;
+            problems.push(format!(
+                "{document}:{line}: `{command}` ends with {status} and prints\n{printed}"
+            ));
         }
     }
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
